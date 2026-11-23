@@ -235,7 +235,11 @@ fn env_path(key: &str) -> Option<PathBuf> {
 /// is). Business setups sometimes keep the folder elsewhere.
 fn default_detect_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Some(profile) = env_path("USERPROFILE") {
+    #[cfg(windows)]
+    let profile = env_path("USERPROFILE");
+    #[cfg(not(windows))]
+    let profile = env_path("HOME");
+    if let Some(profile) = profile {
         roots.push(profile.clone());
         roots.push(profile.join("Downloads"));
     }
@@ -253,6 +257,15 @@ fn default_detect_roots() -> Vec<PathBuf> {
 /// be told, the drive is scanned rather than silently dropped.
 ///
 /// Unused until `detect_notes_full_scan` is listed in `lib.rs`.
+/// Other platforms have no drive letters; an empty list makes the caller fall
+/// back to the profile roots.
+#[cfg(not(windows))]
+#[allow(dead_code)]
+fn fixed_drive_roots() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[cfg(windows)]
 #[allow(dead_code)]
 fn fixed_drive_roots() -> Vec<PathBuf> {
     use windows::core::PCWSTR;
@@ -1499,6 +1512,13 @@ fn stage_attachments_work(note_paths: &[String]) -> Result<StagedFiles, String> 
 
 /// One Chrome DevTools Protocol call in a pane. Unlike page script, input sent this way
 /// counts as the user's own, so the chat accepts the files.
+/// The DevTools Protocol is a WebView2 feature; WKWebView on macOS has no equivalent.
+#[cfg(not(windows))]
+async fn cdp(_view: &tauri::Webview, _method: &str, _params: serde_json::Value) -> Result<serde_json::Value, String> {
+    Err("The chat pane is only available on Windows for now.".into())
+}
+
+#[cfg(windows)]
 async fn cdp(view: &tauri::Webview, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
     let (tx, rx) = std::sync::mpsc::channel::<Result<serde_json::Value, String>>();
     let (method, params) = (method.to_string(), params.to_string());
@@ -2807,9 +2827,37 @@ fn plain_path(path: &std::path::Path) -> String {
     } else {
         std::env::current_dir().unwrap_or_default().join(path)
     };
-    abs.to_string_lossy().trim_start_matches(r"\\?\").replace('/', "\\")
+    #[cfg(windows)]
+    return abs.to_string_lossy().trim_start_matches(r"\\?\").replace('/', "\\");
+    #[cfg(not(windows))]
+    return abs.to_string_lossy().into_owned();
 }
 
+/// Puts file URLs on the general pasteboard, as Finder's Copy does.
+#[cfg(target_os = "macos")]
+fn copy_files_to_clipboard(paths: &[String]) -> anyhow::Result<()> {
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::{NSPasteboard, NSPasteboardWriting};
+    use objc2_foundation::{NSArray, NSString, NSURL};
+
+    let urls: Vec<_> = paths.iter().map(|p| NSURL::fileURLWithPath(&NSString::from_str(p))).collect();
+    let items: Vec<&ProtocolObject<dyn NSPasteboardWriting>> =
+        urls.iter().map(|u| ProtocolObject::from_ref(&**u)).collect();
+    let array = NSArray::from_slice(&items);
+    let board = NSPasteboard::generalPasteboard();
+    board.clearContents();
+    if !board.writeObjects(&array) {
+        anyhow::bail!("pasteboard refused the files");
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn copy_files_to_clipboard(_paths: &[String]) -> anyhow::Result<()> {
+    anyhow::bail!("copying files is not supported on this platform")
+}
+
+#[cfg(windows)]
 fn copy_files_to_clipboard(paths: &[String]) -> anyhow::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::HANDLE;

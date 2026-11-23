@@ -33,6 +33,15 @@ anyhow = "1"
 include_dir = "0.7"
 url = "2"
 walkdir = "2"
+ureq = { version = "2", features = ["json"] }
+printpdf = { version = "0.12", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+trash = "5"
+clap = { version = "4", features = ["derive"] }
+tauri-plugin-process = "2"
+tauri-plugin-updater = "2"
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Data_Pdf",
     "Foundation",
@@ -49,15 +58,25 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-ureq = { version = "2", features = ["json"] }
 # Same version as Tauri's WebView2 backend, so the controller type matches.
 webview2-com = "0.39"
-printpdf = { version = "0.12", default-features = false }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
-trash = "5"
-clap = { version = "4", features = ["derive"] }
-tauri-plugin-process = "2"
-tauri-plugin-updater = "2"
+
+# Same major versions as Tauri's macOS backend, so no second copy is built.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFData", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGBitmapContext",
+    "CGColorSpace",
+    "CGContext",
+    "CGDataProvider",
+    "CGImage",
+    "CGPDFDocument",
+    "CGPDFPage",
+] }
 
 [features]
 default = []
