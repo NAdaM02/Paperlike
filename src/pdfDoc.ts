@@ -1,7 +1,7 @@
 import * as pdfjs from "pdfjs-dist";
 import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
 import { PDFDocument } from "pdf-lib";
-import { b64ToBytes } from "./ui";
+import { mediaBytes, mediaUrl } from "./media";
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL(
   "pdfjs-dist/build/pdf.worker.min.mjs",
@@ -18,32 +18,50 @@ function wasmUrl(): string {
   return new URL("pdfjs/wasm/", document.baseURI).href;
 }
 
-function loadPdf(data: Uint8Array) {
-  return pdfjs.getDocument({ data, wasmUrl: wasmUrl() });
+/** Files up to this size load whole; larger ones page by page, by byte range. */
+const WHOLE_UP_TO = 2 * 1024 * 1024;
+
+/** pdf.js asks for byte ranges; they come from the `plmedia` protocol. No full download. */
+class RangeTransport extends pdfjs.PDFDataRangeTransport {
+  constructor(
+    private url: string,
+    length: number,
+  ) {
+    super(length, null);
+  }
+  override requestDataRange(begin: number, end: number) {
+    const get = () => fetch(this.url, { headers: { Range: `bytes=${begin}-${end - 1}` } }).then((r) => r.arrayBuffer());
+    // One retry: a range can fail while the note is being saved over.
+    void get()
+      .catch(get)
+      .then((b) => this.onDataRange(begin, new Uint8Array(b)))
+      .catch(() => {});
+  }
 }
 
-/** One parsed document per media key. The bytes stay the source of truth. */
-export function openPdf(media: string, b64: string): Promise<PDFDocumentProxy> {
-  let pending = docs.get(media);
+/** One parsed document per media key (content-addressed, so it never goes stale). */
+export function openPdf(key: string, size: number): Promise<PDFDocumentProxy> {
+  let pending = docs.get(key);
   if (!pending) {
-    const data = b64ToBytes(b64);
-    pending = loadPdf(data).promise.catch((err) => {
-      docs.delete(media);
+    const task = async () => {
+      if (size > WHOLE_UP_TO) {
+        const range = new RangeTransport(mediaUrl(key), size);
+        return pdfjs.getDocument({ range, wasmUrl: wasmUrl(), disableAutoFetch: true, rangeChunkSize: 262144 }).promise;
+      }
+      return pdfjs.getDocument({ data: await mediaBytes(key), wasmUrl: wasmUrl() }).promise;
+    };
+    pending = task().catch((err) => {
+      docs.delete(key);
       throw err;
     });
-    docs.set(media, pending);
+    docs.set(key, pending);
   }
   return pending;
 }
 
-export async function pdfAspects(data: Uint8Array): Promise<number[]> {
-  const task = loadPdf(data);
-  const doc = await task.promise;
-  try {
-    return await pageAspects(doc);
-  } finally {
-    await task.destroy();
-  }
+/** Page height/width of every page. */
+export async function pdfAspects(key: string, size: number): Promise<number[]> {
+  return pageAspects(await openPdf(key, size));
 }
 
 /** Page height/width. A page that cannot be measured keeps the previous page's shape. */
@@ -67,11 +85,11 @@ async function pageAspects(doc: PDFDocumentProxy): Promise<number[]> {
 
 /** Aspects plus a JPEG of page 1, using the shared document cache so the note can paint it next. */
 export async function pdfPlacement(
-  media: string,
-  b64: string,
+  key: string,
+  size: number,
   pageWidth: number,
 ): Promise<{ aspects: number[]; preview: string }> {
-  const doc = await openPdf(media, b64);
+  const doc = await openPdf(key, size);
   const aspects = await pageAspects(doc);
   let preview = "";
   try {

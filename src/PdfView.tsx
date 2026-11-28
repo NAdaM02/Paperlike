@@ -154,7 +154,7 @@ function sampleMaskColor(canvas: HTMLCanvasElement | null, m: { x: number; y: nu
  */
 export function PdfView({
   obj,
-  b64,
+  size,
   active,
   chosen,
   zoom,
@@ -178,9 +178,11 @@ export function PdfView({
   onReorder,
   onDropPage,
   onMasks,
+  stamp = false,
 }: {
   obj: PdfObject;
-  b64: string;
+  /** Bytes of the PDF file (0 when its media is missing); the file loads by key. */
+  size: number;
   /** The joined object is the canvas selection. */
   active: boolean;
   chosen: number[];
@@ -210,6 +212,9 @@ export function PdfView({
   onDropPage?: (page: number, pages: number[], aspects: number[]) => void;
   /** New printed-number masks; with `numbering`, also switch the page numbering. */
   onMasks?: (masks: PdfMask[] | undefined, numbering?: "default" | "custom") => void;
+  /** Export: leave the page empty and mark where it goes; the file's own page is placed there as vector
+   *  graphics afterwards (src-tauri/src/pdfstamp.rs). */
+  stamp?: boolean;
 }) {
   const [preview, setPreview] = useState<Preview | null>(null);
   const shown: PdfObject = preview
@@ -251,12 +256,16 @@ export function PdfView({
     const wanted = visible.map((i) => slots[i]).filter((s): s is PdfSlot => !!s);
     (async () => {
       if (obj.pending) return;
-      if (!b64) {
+      if (!size) {
         setFailed(true);
         return;
       }
+      if (stamp) {
+        for (const slot of wanted) canvasRefs.current[slot.page]?.classList.add("ready");
+        return;
+      }
       try {
-        const doc = await openPdf(obj.media, b64);
+        const doc = await openPdf(obj.media, size);
         for (const slot of wanted) {
           if (cancel) return;
           try {
@@ -310,7 +319,7 @@ export function PdfView({
     };
     // slots identity changes every render; key the work on the layout inputs and which pages are mounted.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [obj.media, obj.pending, b64, obj.pageWidth, obj.layout, obj.gap, obj.pages.join(","), mountKey, zoom]);
+  }, [obj.media, obj.pending, size, obj.pageWidth, obj.layout, obj.gap, obj.pages.join(","), mountKey, zoom, stamp]);
 
   useEffect(() => {
     if (!picked) return;
@@ -462,9 +471,9 @@ export function PdfView({
   const custom = pdfCustomNumbers(obj);
   /** Find the PDF's printed page numbers so custom numbering can cover them. */
   const findPrintedNumbers = async () => {
-    if (!b64 || obj.pages.length < 2) return;
+    if (!size || obj.pages.length < 2) return;
     try {
-      const doc = await openPdf(obj.media, b64);
+      const doc = await openPdf(obj.media, size);
       const pages: { page: number; runs: Run[]; vw: number; vh: number }[] = [];
       for (let i = 0; i < obj.pages.length; i++) {
         const pageNo = obj.pages[i];
@@ -491,14 +500,14 @@ export function PdfView({
   const autoNum = useRef<string | null>(null);
   useEffect(() => {
     if (autoNum.current === obj.id) return;
-    if (!editable || !pdfCustomNumbers(obj) || obj.masks?.length || !b64 || obj.pages.length < 2) return;
+    if (!editable || !pdfCustomNumbers(obj) || obj.masks?.length || !size || obj.pages.length < 2) return;
     const id = obj.id;
     const t = window.setTimeout(() => {
       autoNum.current = id;
       void findPrintedNumbers();
     }, 400);
     return () => window.clearTimeout(t);
-  }, [obj.id, b64, obj.numbering, obj.masks, editable, obj.pages.length]);
+  }, [obj.id, size, obj.numbering, obj.masks, editable, obj.pages.length]);
 
   return (
     <div
@@ -521,7 +530,9 @@ export function PdfView({
         return (
           <div
             key={`${basisIndex}:${slot.page}`}
-            className={`pdf-page ${chosen.includes(slot.page) ? "chosen" : ""} ${lifted ? "pdf-lift" : ""}`}
+            className={`pdf-page ${chosen.includes(slot.page) ? "chosen" : ""} ${lifted ? "pdf-lift" : ""} ${stamp ? "pdf-stamp" : ""}`}
+            data-stamp={stamp ? `${obj.media}|${slot.page}` : undefined}
+            data-slot={stamp ? `${obj.x + slot.x},${obj.y + slot.y},${slot.w},${slot.h}` : undefined}
             style={{
               width: slot.w,
               height: slot.h,

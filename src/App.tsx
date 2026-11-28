@@ -1,3 +1,4 @@
+import { startMoodleLog } from "./moodleLog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { actionsFor, isCapturing, keyChord, mouseChord } from "./controls";
 import { invoke } from "@tauri-apps/api/core";
@@ -17,6 +18,7 @@ import { BriefView, QuizStart } from "./BriefView";
 import { openStudyMenu, QuizSetupDialog, setStudyActions, StudyMenu } from "./StudyMenu";
 import { QuizResultsDialog } from "./QuizResults";
 import { openQuizNote } from "./quizHistory";
+import { resumePodcasts } from "./podcast";
 import { chatQuizPrompt, QuizPrefs } from "./quiz";
 import { renderNoteArea } from "./noteRender";
 import { GlobalSearchModal, HomeView } from "./HomeView";
@@ -34,7 +36,7 @@ import "./styles.css";
 
 type Route =
   | { view: "home" }
-  | { view: "notebook"; path: string; notePath?: string; find?: string }
+  | { view: "notebook"; path: string; notePath?: string; find?: string; exportAll?: boolean }
   | { view: "standalone"; path: string; find?: string };
 
 type Toast = { id: number; msg: string };
@@ -204,27 +206,69 @@ export default function App() {
   } | null>(null);
   const [calOpen, setCalOpen] = useState(false);
   const [calFloating, setCalFloating] = useState(() => calendarStartsFloating());
+  const [nbOpen, setNbOpen] = useState(false);
+  const [nbFloating, setNbFloating] = useState(() => calendarStartsFloating("notebook"));
   /* Calendar and Ask share the right side; opening one closes the other. */
+  useEffect(() => {
+    resumePodcasts();
+  }, []);
   useEffect(() => {
     const onToggle = () =>
       setCalOpen((open) => {
-        if (!open) setAsk(null);
+        if (!open) {
+          setAsk(null);
+          setNbOpen(false);
+        }
         return !open;
       });
+    const onNb = () =>
+      setNbOpen((open) => {
+        if (!open) {
+          setAsk(null);
+          setCalOpen(false);
+        }
+        return !open;
+      });
+    const onNbOpen = () =>
+      setNbOpen((open) => {
+        if (!open) {
+          setAsk(null);
+          setCalOpen(false);
+        }
+        return true;
+      });
     window.addEventListener("pl:calendar", onToggle);
-    return () => window.removeEventListener("pl:calendar", onToggle);
+    window.addEventListener("pl:notebook", onNb);
+    window.addEventListener("pl:notebook-open", onNbOpen);
+    return () => {
+      window.removeEventListener("pl:calendar", onToggle);
+      window.removeEventListener("pl:notebook", onNb);
+      window.removeEventListener("pl:notebook-open", onNbOpen);
+    };
   }, []);
   useEffect(() => {
-    if (ask) setCalOpen(false);
+    if (ask) {
+      setCalOpen(false);
+      setNbOpen(false);
+    }
   }, [ask]);
   const calendarOn = settings?.calendar_enabled !== false;
   useEffect(() => {
     setCalendarAvailable(calendarOn);
     if (!calendarOn) setCalOpen(false);
   }, [calendarOn]);
-  const [askWidth, setAskWidth] = useState(() =>
-    clampAskWidth(Number(localStorage.getItem("pl.ask.width")) || ASK_DEFAULT_W),
-  );
+  /* Each side pane remembers its own width; a new one starts at the Ask pane's. */
+  const [paneW, setPaneW] = useState(() => {
+    const read = (key: string, fallback: number) => clampAskWidth(Number(localStorage.getItem(key)) || fallback);
+    const ask = read("pl.ask.width", ASK_DEFAULT_W);
+    return { ask, calendar: read("pl.calendar.width", ask), notebook: read("pl.notebook.width", ask) };
+  });
+  const activePane: "ask" | "calendar" | "notebook" = ask ? "ask" : nbOpen ? "notebook" : "calendar";
+  const askWidth = paneW[activePane];
+  const setPaneWidth = (pane: "ask" | "calendar" | "notebook", w: number, done: boolean) => {
+    setPaneW((cur) => ({ ...cur, [pane]: w }));
+    if (done) localStorage.setItem(`pl.${pane}.width`, String(w));
+  };
   const saveOpenNote = useRef<(() => Promise<void>) | null>(null);
   /** Open answer cards; each stays on its note until closed. */
   const [quicks, setQuicks] = useState<QuickSeed[]>([]);
@@ -278,6 +322,19 @@ export default function App() {
     setToasts((t) => [...t, { id, msg }]);
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3200);
   }, []);
+
+  // Moodle downloads of the last 14 days, kept so Study can offer them as sources.
+  useEffect(() => startMoodleLog(), []);
+
+  // A note that has grown past what GitHub likes (50 MB), told once while sync is on.
+  useEffect(() => {
+    const off = listen<{ name: string; mb: number }>("git-big-note", ({ payload }) =>
+      toast(`${payload.name} is ${payload.mb} MB. GitHub warns above 50 MB; consider splitting the note.`),
+    );
+    return () => {
+      void off.then((f) => f());
+    };
+  }, [toast]);
 
   const openQuick = (seed: QuickSeed) => {
     if (premiumOff()) {
@@ -626,7 +683,7 @@ export default function App() {
   }, [beginUpdateFetch]);
 
   useEffect(() => {
-    const onResize = () => setAskWidth((w) => clampAskWidth(w));
+    const onResize = () => setPaneW((cur) => ({ ask: clampAskWidth(cur.ask), calendar: clampAskWidth(cur.calendar), notebook: clampAskWidth(cur.notebook) }));
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
@@ -810,6 +867,17 @@ export default function App() {
     } else {
       navigate({ view: "standalone", path: hit.note_path, find: query });
     }
+    // A hit on a lecture PDF page: once the note has opened, bring that PDF into view.
+    const key = hit.pdf_key;
+    if (key) {
+      let tries = 0;
+      const show = () => {
+        let done = false;
+        window.dispatchEvent(new CustomEvent("pl:show-pdf", { detail: { key, done: (ok: boolean) => (done = ok) } }));
+        if (!done && ++tries < 16) window.setTimeout(show, 250);
+      };
+      window.setTimeout(show, 250);
+    }
   };
 
   const switchTo = (p: string, kind: "notebook" | "note") => {
@@ -935,7 +1003,7 @@ export default function App() {
   }
 
   // Floating calendar is an overlay; only the docked pane reserves the right side.
-  const sidePane = !!ask || (calOpen && !calFloating);
+  const sidePane = !!ask || (calOpen && !calFloating) || (nbOpen && !nbFloating);
 
   return (
     <>
@@ -991,6 +1059,7 @@ export default function App() {
             refreshTiles();
             navigate({ view: "notebook", path });
           }}
+          onExportNotebook={(path) => navigate({ view: "notebook", path, exportAll: true })}
           onOpenStandalone={(path) => {
             refreshTiles();
             navigate({ view: "standalone", path });
@@ -1036,6 +1105,7 @@ export default function App() {
           onNoteOpened={replaceNotePath}
           onNoteUserOpen={pushNotePath}
           initialFind={route.find}
+          initialExport={route.view === "notebook" && !!route.exportAll}
           onQuickAsk={openQuick}
           onCalc={openCalc}
           onAnalyze={openAnalyze}
@@ -1144,10 +1214,7 @@ export default function App() {
           startUrl={ask.url ?? undefined}
           width={askWidth}
           beforeSend={() => saveOpenNote.current?.() ?? Promise.resolve()}
-          onWidth={(w, done) => {
-            setAskWidth(w);
-            if (done) localStorage.setItem("pl.ask.width", String(w));
-          }}
+          onWidth={(w, done) => setPaneWidth("ask", w, done)}
           onHost={(host) => {
             rememberHost(host);
             setAsk({ ...ask, host });
@@ -1160,11 +1227,18 @@ export default function App() {
           width={askWidth}
           floating={calFloating}
           onFloating={setCalFloating}
-          onWidth={(w, done) => {
-            setAskWidth(w);
-            if (done) localStorage.setItem("pl.ask.width", String(w));
-          }}
+          onWidth={(w, done) => setPaneWidth("calendar", w, done)}
           onClose={() => setCalOpen(false)}
+        />
+      )}
+      {nbOpen && !ask && (
+        <CalendarPane
+          host="notebook"
+          width={askWidth}
+          floating={nbFloating}
+          onFloating={setNbFloating}
+          onWidth={(w, done) => setPaneWidth("notebook", w, done)}
+          onClose={() => setNbOpen(false)}
         />
       )}
       {recovery.length > 0 && (

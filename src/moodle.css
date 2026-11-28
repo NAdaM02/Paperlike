@@ -296,3 +296,12 @@
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
+
+/* Recent downloads (not added to a note yet), under the bar's history button. */
+.moodle-recent-anchor { position: relative; }
+.moodle-recent { left: auto; right: 0; width: 360px; max-width: calc(100vw - 24px); min-width: 0; padding: 4px; }
+.moodle-recent-row .btn { flex: none; padding: 2px 8px; font-size: 12px; }
+.moodle-recent-row { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: var(--r-sm); font-size: 12.5px; }
+.moodle-recent-row:hover { background: var(--surface-2); }
+.moodle-recent-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.moodle-recent-size { color: var(--ink-3); font-size: 11.5px; }

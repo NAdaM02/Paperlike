@@ -133,16 +133,13 @@ export const messages = {
     auth: "The remote didn't accept your sign-in. Push once from a terminal to sign in, then Paperlike can sync too.",
     offline: "Couldn't reach the remote. Paperlike tries again next time.",
     rejected: "The remote refused the push. Paperlike tries again next time.",
+    "too-big": "GitHub refused a file over its size limit. Undo the unpushed commit, and the big file stays out of the sync.",
     stage: "Git couldn't add some files. A repository inside the folder can cause this.",
     commit: "Git couldn't make a commit. Check that user.name and user.email are set.",
     merge: "Git couldn't merge the remote changes.",
     other: "Sync didn't finish.",
   },
-  gitSyncChipSyncing: "Syncing",
-  gitSyncChipDone: "Synced",
-  gitSyncChipError: "Sync didn't finish",
-  gitSyncChipConflict: "Sync conflict",
-  gitSyncChipHide: "Hide",
+  gitSyncDone: "Synced",
   gitSyncConflictTitle: "Pick a version",
   gitSyncConflictIntro:
     "These files changed on this computer and in the repository since the last sync. Choose which version to keep. The other one stays in the repository's history.",
@@ -238,13 +235,13 @@ export const messages = {
     "Hi! Want a quick tour? It takes about two minutes, and you can leave at any point.",
   tourStudyTitle: "Your TUM folders",
   tourStudyReady: (root: string) =>
-    `They're ready in ${root}: a notebook for each first-semester lecture, each with a Material folder for the PDFs, plus an Exercises folder per course.`,
+    `They're ready in ${root}: a notebook for each first-semester lecture, plus an Exercises folder per course.`,
   tourStudyOffer:
-    "Studying Aerospace at TUM? Settings → Study can lay out a notebook for each first-semester lecture, with Material and Exercises folders. You can do that later too.",
+    "Studying Aerospace at TUM? Settings → Study can lay out a notebook for each first-semester lecture, with an Exercises folder per course. You can do that later too.",
 
   studyTitle: "Are you a TUM Aerospace student?",
   studyIntro:
-    "Paperlike can make a TUM folder for the first semester: a notebook for each lecture, a Material folder in each one for the PDFs, and an Exercises folder for each course.",
+    "Paperlike can make a TUM folder for the first semester: a notebook for each lecture and an Exercises folder for each course.",
   studyLocation: "Location",
   studyChange: "Change…",
   studyCreateFolders: "Create the folders and notebooks",

@@ -248,3 +248,8 @@ export function HostLogo({ host, size = 16 }: { host: "claude" | "chatgpt" | "ge
     </svg>
   );
 }
+
+/** A circle with a plus: make the pen or marker thicker. */
+export const IcSizeUp = (p: P) => <I {...p} d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM12 8v8M8 12h8" />;
+/** A circle with a minus: make it thinner. */
+export const IcSizeDown = (p: P) => <I {...p} d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM8 12h8" />;

@@ -86,6 +86,12 @@ pub struct Settings {
     /// The folder Sync github keeps in step with its remote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_sync_dir: Option<String>,
+    /// Keep a PDF of each changed note in the synced folder (`_PDF`, pdf_copies.rs). Off by default.
+    #[serde(default)]
+    pub pdf_copies: bool,
+    /// Those PDFs include the lecture slides. Off: only the note's own writing and drawing.
+    #[serde(default)]
+    pub pdf_copies_slides: bool,
     /// Absolute path of the checklist Markdown file. None → %APPDATA%\\Paperlike\\checklist.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checklist_path: Option<String>,
@@ -162,6 +168,8 @@ impl Default for Settings {
             moodle_enabled: false,
             git_sync: false,
             git_sync_dir: None,
+            pdf_copies: false,
+            pdf_copies_slides: false,
             checklist_path: None,
             pen_enabled: true,
             pen_always_draws: true,
@@ -196,6 +204,12 @@ pub struct NotebookUiState {
     pub sidebar_collapsed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_note: Option<String>,
+    /// Where each note was last looked at: note name (no `.note`) -> pan x, pan y, zoom.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cams: std::collections::BTreeMap<String, [f64; 3]>,
+    /// Folder the export dialog opened in last time, for this notebook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_export_dir: Option<String>,
 }
 
 fn default_sort() -> String {
@@ -260,6 +274,33 @@ impl AppPaths {
         fs::create_dir_all(&self.index)?;
         Ok(())
     }
+}
+
+/// App-made working files, such as chat attachments and Analyze shots:
+/// `%LOCALAPPDATA%\Paperlike\cache\<sub>`. Not synced, never inside a notebook.
+pub fn cache_dir(sub: &str) -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("Paperlike").join("cache").join(sub)
+}
+
+/// Deletes files in `dir` older than `days`, then `dir` itself when it is left empty.
+/// Newer files stay: a chat pane may still have them open.
+pub fn prune_old_files(dir: &Path, days: u64) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let limit = std::time::Duration::from_secs(days * 86_400);
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > limit);
+        if old {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let _ = fs::remove_dir(dir); // only succeeds when empty
 }
 
 fn dirs_appdata() -> PathBuf {
@@ -333,4 +374,47 @@ pub fn load_ui_state(paths: &AppPaths) -> Result<UiState> {
 }
 pub fn save_ui_state(paths: &AppPaths, u: &UiState) -> Result<()> {
     save_json(&paths.ui_state, u)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_keeps_recent_files() {
+        let dir = std::env::temp_dir().join(format!("pl-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.png");
+        let new = dir.join("new.png");
+        fs::write(&old, b"x").unwrap();
+        fs::write(&new, b"x").unwrap();
+        let week_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86_400);
+        fs::File::options().write(true).open(&old).unwrap().set_modified(week_ago).unwrap();
+
+        prune_old_files(&dir, 7);
+        assert!(!old.exists() && new.exists());
+
+        fs::remove_file(&new).unwrap();
+        prune_old_files(&dir, 7);
+        assert!(!dir.exists(), "an empty folder is removed");
+    }
+}
+
+#[cfg(test)]
+mod notebook_view_tests {
+    use super::*;
+
+    #[test]
+    fn saved_views_round_trip_and_older_state_still_loads() {
+        let old: NotebookUiState = serde_json::from_str(r#"{"sort":"name","sidebar_width":224,"sidebar_collapsed":false,"last_note":"Week 5"}"#).unwrap();
+        assert!(old.cams.is_empty());
+        let mut ui = old;
+        ui.cams.insert("Week 5".into(), [-120.0, 40.0, 0.75]);
+        let back: NotebookUiState = serde_json::from_str(&serde_json::to_string(&ui).unwrap()).unwrap();
+        assert_eq!(back.cams.get("Week 5"), Some(&[-120.0, 40.0, 0.75]));
+        assert_eq!(back.last_note.as_deref(), Some("Week 5"));
+        // No views: the key is left out of the file.
+        assert!(!serde_json::to_string(&NotebookUiState::default()).unwrap().contains("cams"));
+    }
 }

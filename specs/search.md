@@ -26,6 +26,14 @@ drawings and image pixels are not searched (no OCR in v1).
 - Modal palette (Ctrl+Shift+F): text field on top, streaming result list below.
 - **Scope**: all notebooks and standalone notes currently added to Home (including
   inside groups). Not a whole-disk search — that's what Detect is for.
+- **Lecture PDFs.** The text of the PDF pages a note shows is searched too. It is read
+  in the background (about 25 s after start, and again after a search, at most once
+  in five minutes; PDFs shown with over 100 pages come last) into the text cache
+  (`cache\pdftext\<media key>.json`, one read per PDF however many notes use it) and
+  into the notebook's index; the activity indicator shows "Reading lecture PDFs for
+  search". Until a PDF has been read its slides are not searched. A hit on a slide
+  reads "Lecture PDF, page N: …" and opens the note with that PDF brought into view.
+  A page the note does not show is not searched.
 - Result row: note title · notebook name · snippet with the match bolded (±40
   chars). Grouped by notebook, best-match-first within a group (rank = match count,
   then title match > body match).

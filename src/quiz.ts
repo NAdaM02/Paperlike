@@ -106,6 +106,26 @@ export function chatQuizPrompt(opts: { count: number; kind: QuizKind; topic?: st
     .join(" ");
 }
 
+/** Cards from a Gemini notebook whose sources are already uploaded. */
+export function courseCardsPrompt(count: number, language: string | null): string {
+  return [
+    "You are writing a closed-book quiz from this notebook's sources only.",
+    "Use only what those sources say. If a number, formula, or claim is not there, the answer says it is not in the sources.",
+    `Write exactly ${count} cards. Mix recall and why a step holds.`,
+    language ? `Write the cards in ${language}.` : "",
+    "Reply with nothing except this block:",
+    "",
+    "<<<PAPERLIKE_CARDS>>>",
+    '{"cards":[{"id":"1","topic":"two words","question":"One short question.","answer":"The key, in a few short lines."}]}',
+    "<<<END>>>",
+    "",
+    "question is what the student sees. answer is the key. topic is two or three words. ids are 1, 2, 3… One JSON object, straight quotes, no text outside the block.",
+    "Inside a JSON string, a line break is the two characters \\n.",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
 /** What the model must emit so the cards can be built without guessing. */
 export function quizStudyPrompt(opts: {
   count: number;

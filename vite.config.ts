@@ -45,7 +45,16 @@ const host = process.env.TAURI_DEV_HOST;
 export default defineConfig({
   plugins: [react(), pdfjsWasmPlugin()],
   // Loaded from disk by the desktop shell, so bundle size is not a network cost.
-  build: { chunkSizeWarningLimit: 2000 },
+  // `print.html` is the page paperlike-render prints with headless Chrome.
+  build: {
+    chunkSizeWarningLimit: 2000,
+    rollupOptions: {
+      input: {
+        main: path.resolve("index.html"),
+        print: path.resolve("print.html"),
+      },
+    },
+  },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

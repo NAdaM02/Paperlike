@@ -1,7 +1,8 @@
+import { withProfile } from "./prompts";
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { NoteArea, noteAreaAt, screenOf, subscribeCanvas } from "./canvasAnchor";
-import { capturePaintedArea } from "./pageCapture";
+import { capturePaintedArea, withCaptureMode } from "./pageCapture";
 import { AreaMap } from "./noteRender";
 import { CHAT_NAME, ChatHost, defaultHost, setDefaultHost } from "./chat";
 import { messages } from "./copy/messages";
@@ -40,7 +41,8 @@ const PROMPT: Record<AnalyzeAction, string> = {
 };
 
 export function analyzePrompt(action: AnalyzeAction): string {
-  return PROMPT[action];
+  // About me and the answer language follow the prompt, so it still starts with its own words.
+  return withProfile(PROMPT[action]);
 }
 
 /** First words of each prompt, current and earlier wordings, so a sent prompt reads back as its action. */
@@ -167,22 +169,15 @@ export async function captureArea(
 }
 
 async function captureScreen(rect: AnalyzeRect, hide: (HTMLElement | null | undefined)[]): Promise<AnalyzeShot> {
-  const els = hide.filter((el): el is HTMLElement => !!el);
-  const prev = els.map((el) => el.style.visibility);
-  els.forEach((el) => (el.style.visibility = "hidden"));
-  let pngB64: string;
-  try {
-    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const pngB64 = await withCaptureMode(() => {
     // CSS pixels → physical via devicePixelRatio.
     const dpr = window.devicePixelRatio || 1;
     const sx = Math.round((window.screenX + rect.x) * dpr);
     const sy = Math.round((window.screenY + rect.y) * dpr);
     const sw = Math.max(1, Math.round(rect.w * dpr));
     const sh = Math.max(1, Math.round(rect.h * dpr));
-    pngB64 = await api.captureScreenRegion(sx, sy, sw, sh);
-  } finally {
-    els.forEach((el, i) => (el.style.visibility = prev[i] ?? ""));
-  }
+    return api.captureScreenRegion(sx, sy, sw, sh);
+  }, hide.filter((el): el is HTMLElement => !!el));
   const filePath = await api.stageAnalyzePng(pngB64);
   return { pngB64, filePath, previewUrl: `data:image/png;base64,${pngB64}` };
 }

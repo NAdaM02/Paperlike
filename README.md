@@ -75,6 +75,8 @@ Wherever a command takes a name, you can type the start of a notebook or note na
 
 Page numbers, the export date and the other options follow the export defaults you set in the app.
 
+PDFs are printed by a small headless browser, so they look like the page on screen, with real text and sharp lecture slides. The first export uses Chrome or Edge if your PC has one, and Paperlike downloads its own copy once in the background (about 130 MB, checked against a fixed hash). Export falls back to a plainer built-in writer if no browser is available.
+
 ### Help
 
 | Command | What it does |

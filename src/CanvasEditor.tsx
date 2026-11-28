@@ -56,14 +56,15 @@ import {
   toggleBorders,
   type CellCoord,
 } from "./tableOps";
-import { ContextMenu, MenuItem, b64ToBytes, bytesToB64, fitImage, imageSize } from "./ui";
+import { ContextMenu, MenuItem, fitImage } from "./ui";
 import { studyMenuItems } from "./StudyMenu";
 import { dotPoints, EraserMode, eraseSweep, lassoHits, smoothPoints, strokePath } from "./eraser";
 import { drawingTouchesRect, lassoLoop, pushLassoPoint, refineSmartStroke } from "./inkGesture";
 import { markerOutlinePath, outlinePath, pressureHitWidth, pushPenSample, smoothInk, strokeOutline, strokeRuns } from "./ink";
-import { imageDataUrl, isMotionBase64, StillImage } from "./stillImage";
+import { StillImage } from "./stillImage";
+import { imageSizeOf, isMotion, mediaBytes, mediaUrl, MediaInfo, openMedia, putMedia, saveMediaAs } from "./media";
 import { ArrowInk } from "./ArrowInk";
-import { FileChip, IMAGE_EXTS, fileExt } from "./fileChip";
+import { FileChip, IMAGE_EXTS, audioMaxHeight, fileChipBox, fileExt, isAudioName } from "./fileChip";
 import { messages } from "./copy/messages";
 import { IcExpand } from "./icons";
 import { installTextClipboard } from "./textClipboard";
@@ -145,6 +146,8 @@ export type CanvasViewApi = {
   press: (clientX: number, clientY: number) => void;
   /** Pan (no zoom change) so a screen-space rect is comfortably inside the viewport. */
   reveal: (r: DOMRect) => void;
+  /** Select one object and pan so it sits in the middle of the view. */
+  focus: (id: string) => void;
 };
 
 /** Editor background pattern; follows pan and zoom like real paper. */
@@ -302,6 +305,7 @@ type Drag =
       sy: number;
     }
   | { mode: "resize-img"; id: string; ow: number; oh: number; sx: number; sy: number }
+  | { mode: "resize-audio"; id: string; ow: number; oh: number; sx: number; sy: number }
   | {
       mode: "draw";
       pts: [number, number][];
@@ -443,7 +447,10 @@ export function objectBBox(
     return { x: o.x, y: o.y, w: o.width, h };
   }
   if (o.type === "image") return { x: o.x, y: o.y, w: o.width, h: o.height };
-  if (o.type === "file") return { x: o.x, y: o.y, w: o.width, h: o.height };
+  if (o.type === "file") {
+    const box = fileChipBox(o);
+    return { x: o.x, y: o.y, w: box.w, h: box.h };
+  }
   if (o.type === "group") return { x: o.x, y: o.y, w: o.width, h: Math.max(GROUP_MIN_H, o.min_height ?? GROUP_MIN_H) };
   if (o.type === "pdf") {
     const size = pdfSize(o);
@@ -514,7 +521,15 @@ function trimTrailingEmptyToHeight(win: HTMLElement, targetH: number): boolean {
 /** Objects copied inside the app. Survives switching notes. */
 /** Marks a clipboard write that belongs to the in-app object clipboard, so a stale image does not win the next paste. */
 const OBJECT_CLIP_MARKER = "\u200bpaperlike-objects\u200b";
-let objectClip: { objects: CanvasObject[]; media: Record<string, string> } | null = null;
+
+/** The marker, even if a text box dropped the invisible characters or the plural. */
+function isObjectClipText(text: string): boolean {
+  if (text === OBJECT_CLIP_MARKER) return true;
+  const bare = text.replace(/\u200b/g, "").trim().toLowerCase();
+  return bare === "paperlike-objects" || bare === "paperlike-object";
+}
+/** Copied objects and the media they use, by key: any note can paste them (keys resolve app-wide). */
+let objectClip: { objects: CanvasObject[]; media: Record<string, MediaInfo> } | null = null;
 let pasteBusy = false;
 
 /** True when the pointer is over a scrollable child element inside the canvas. */
@@ -757,13 +772,7 @@ export function CanvasEditor({
           const b = objectBBox(o, heightsRef.current);
           return b.x <= a.x + a.w && b.x + b.w >= a.x && b.y <= a.y + a.h && b.y + b.h >= a.y;
         });
-        const media: Record<string, string> = {};
-        for (const o of objects) {
-          if ((o.type === "image" || o.type === "pdf") && noteMediaRef.current[o.media]) {
-            media[o.media] = noteMediaRef.current[o.media];
-          }
-        }
-        return { objects, media };
+        return { objects };
       },
       selection: () => {
         const ids = new Set(selectedRef.current);
@@ -958,19 +967,6 @@ export function CanvasEditor({
     stableFns.current.set(key, made);
     return made;
   };
-  // One data: URL per picture. Building it on every render made each render re-read every image.
-  const imageUrls = useRef(new Map<string, { b64: string; url: string }>());
-  const imageUrl = (media: string, b64: string): string => {
-    const hit = imageUrls.current.get(media);
-    if (hit && hit.b64 === b64) {
-      // Equal text from a reloaded note: keep the newer string so later checks compare by identity.
-      hit.b64 = b64;
-      return hit.url;
-    }
-    const url = imageDataUrl(b64);
-    imageUrls.current.set(media, { b64, url });
-    return url;
-  };
   // Only strokes near the view are mounted. A long note holds thousands, and
   // mounting all of them made every render, layout and repaint pay for the whole note.
   // The region moves in whole steps, so panning remounts only now and then.
@@ -1028,8 +1024,8 @@ export function CanvasEditor({
   const boxOf = useCallback((o: CanvasObject) => objectBBox(o, heightsRef.current), [heightsRef]);
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
-  const noteMediaRef = useRef(note.media_b64);
-  noteMediaRef.current = note.media_b64;
+  const noteMediaRef = useRef(note.media);
+  noteMediaRef.current = note.media;
 
   /** Cut, copy and paste for objects. Images on the system clipboard still win on paste. */
   const copyObjects = useCallback((ids: string[]) => {
@@ -1041,7 +1037,7 @@ export function CanvasEditor({
     }
     const objs = all.filter((o) => keep.has(o.id)).map((o) => structuredClone(o));
     if (!objs.length) return;
-    const media: Record<string, string> = {};
+    const media: Record<string, MediaInfo> = {};
     for (const o of objs) {
       if ((o.type === "image" || o.type === "pdf" || o.type === "file") && noteMediaRef.current[o.media]) {
         media[o.media] = noteMediaRef.current[o.media];
@@ -1140,7 +1136,7 @@ export function CanvasEditor({
       }
       return {
         ...n,
-        media_b64: { ...n.media_b64, ...clip.media },
+        media: { ...n.media, ...clip.media },
         doc: { ...n.doc, canvas: { ...n.doc.canvas, objects: [...objects, ...clones] } },
       };
     });
@@ -1306,6 +1302,17 @@ export function CanvasEditor({
         const dx = w.left + w.width / 2 - (t.left + t.width / 2);
         const dy = w.top + w.height / 2 - (t.top + t.height / 2);
         nudgeCam((c) => ({ ...c, x: c.x + dx, y: c.y + dy }));
+      },
+      focus: (id) => {
+        const o = objects.find((x) => x.id === id);
+        const el = wrapRef.current;
+        if (!o || !el) return;
+        selectIds([id]);
+        const b = objectBBox(o, heightsRef.current);
+        const view = el.getBoundingClientRect();
+        const c = camRef.current;
+        const cy = b.y + Math.min(b.h, 420) / 2;
+        flushCam({ ...c, x: view.width / 2 - (b.x + b.w / 2) * c.z, y: view.height / 2 - cy * c.z });
       },
     };
   }
@@ -2745,6 +2752,23 @@ export function CanvasEditor({
       });
       return;
     }
+    if (d.mode === "resize-audio") {
+      const dx = pt.x - d.sx;
+      const dy = pt.y - d.sy;
+      updateObjects((objs) =>
+        objs.map((o) => {
+          if (o.id !== d.id || o.type !== "file") return o;
+          if (e.altKey) {
+            const s = Math.max((d.ow + dx) / d.ow, 100 / d.ow, 28 / d.oh);
+            const w = d.ow * s;
+            return { ...o, width: w, height: Math.min(d.oh * s, audioMaxHeight(w)) };
+          }
+          const w = Math.max(100, d.ow + dx);
+          return { ...o, width: w, height: Math.min(Math.max(28, d.oh + dy), audioMaxHeight(w)) };
+        }),
+      );
+      return;
+    }
     if (d.mode === "lasso") {
       const prev = d.pts[d.pts.length - 1];
       if (Math.hypot(pt.x - prev[0], pt.y - prev[1]) * camRef.current.z < 3.5) return;
@@ -3527,13 +3551,10 @@ export function CanvasEditor({
   const joinDifferentPdfs = async (sorted: PdfObject[]) => {
     const anchor = sorted[0];
     try {
-      const parts = sorted.map((p) => ({
-        bytes: b64ToBytes(noteMediaRef.current[p.media] ?? ""),
-        pages: p.pages,
-      }));
+      const parts = await Promise.all(sorted.map(async (p) => ({ bytes: await mediaBytes(p.media), pages: p.pages })));
       const merged = await mergePdfParts(parts);
-      const media = `media/${newId("m").slice(2)}.pdf`;
-      const b64 = bytesToB64(merged.bytes);
+      const stored = await putMedia(merged.bytes, "pdf");
+      const media = stored.key;
       let pageNo = 1;
       const masks = sorted.flatMap((p) => {
         const mapped = (p.masks ?? [])
@@ -3594,7 +3615,7 @@ export function CanvasEditor({
         if (!placed) next.push(joined);
         return {
           ...n,
-          media_b64: { ...n.media_b64, [media]: b64 },
+          media: { ...n.media, [media]: { mime: stored.mime, size: stored.size } },
           doc: { ...n.doc, canvas: { ...n.doc.canvas, objects: next } },
         };
       });
@@ -3641,21 +3662,19 @@ export function CanvasEditor({
   /* ── file chips (editor.md §2.7) ── */
   const lastChipDown = useRef<{ id: string; t: number; x: number; y: number } | null>(null);
   const openFileChip = async (o: FileObject) => {
-    const b64 = noteMediaRef.current[o.media];
-    if (!b64) {
+    if (!noteMediaRef.current[o.media]) {
       onToast?.(messages.fileMissing);
       return;
     }
     try {
-      const r = await api.openAttachment(o.name, b64);
+      const r = await openMedia(o.media, o.name);
       if (r.how === "shown") onToast?.(messages.fileShownNotRun);
     } catch (err) {
       onToast?.(messages.fileError(String(err)));
     }
   };
   const saveFileChip = async (o: FileObject) => {
-    const b64 = noteMediaRef.current[o.media];
-    if (!b64) {
+    if (!noteMediaRef.current[o.media]) {
       onToast?.(messages.fileMissing);
       return;
     }
@@ -3666,7 +3685,7 @@ export function CanvasEditor({
     }).catch(() => null);
     if (!dest) return;
     try {
-      await api.saveAttachment(dest, b64);
+      await saveMediaAs(o.media, dest);
       onToast?.(messages.fileSaved);
     } catch (err) {
       onToast?.(messages.fileError(String(err)));
@@ -3674,6 +3693,11 @@ export function CanvasEditor({
   };
   // Pointer capture during a move swallows dblclick, so double-clicks are timed here.
   const fileChipDown = (e: React.PointerEvent, o: FileObject) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest("audio, .audio-player, .audio-play, .audio-more, .audio-collapsed")) {
+      e.stopPropagation();
+      return;
+    }
     const now = performance.now();
     const last = lastChipDown.current;
     const plain = e.button === 0 && !e.ctrlKey && !e.shiftKey && !e.metaKey;
@@ -3687,8 +3711,42 @@ export function CanvasEditor({
     lastChipDown.current = plain ? { id: o.id, t: now, x: e.clientX, y: e.clientY } : null;
     startMove(e, o.id);
   };
-  const paintFile = (o: FileObject, sel: boolean) => (
-    <FileChip key={o.id} obj={o} selected={sel} onPointerDown={(e) => fileChipDown(e, o)} />
+  const startAudioResize = (e: React.PointerEvent, id: string) => {
+    if (!canEdit) return;
+    if (!shiftRef.current && objects.find((x) => x.id === id)?.locked) return;
+    e.stopPropagation();
+    suppressNativeSelection(e);
+    const o = objects.find((x) => x.id === id);
+    if (!o || o.type !== "file" || !isAudioName(o.name)) return;
+    const box = fileChipBox(o);
+    const pt = toCanvas(e.clientX, e.clientY);
+    snapshot("resize");
+    dragRef.current = { mode: "resize-audio", id, ow: box.w, oh: box.h, sx: pt.x, sy: pt.y };
+    wrapRef.current?.setPointerCapture(e.pointerId);
+  };
+  const setAudioCollapsed = (o: FileObject, collapsed: boolean) => {
+    snapshot(collapsed ? "collapse-audio" : "expand-audio");
+    updateObjects((objs) =>
+      objs.map((x) => {
+        if (x.id !== o.id || x.type !== "file") return x;
+        if (collapsed) return { ...x, collapsed: true };
+        const next = { ...x };
+        delete next.collapsed;
+        return next;
+      }),
+    );
+  };
+  const paintFile = (o: FileObject, sel: boolean, showHandle = false) => (
+    <FileChip
+      key={o.id}
+      obj={o}
+      selected={sel}
+      onPointerDown={(e) => fileChipDown(e, o)}
+      onResize={showHandle && isAudioName(o.name) && !o.collapsed ? (e) => startAudioResize(e, o.id) : undefined}
+      onMove={(e) => startMove(e, o.id)}
+      onMenu={isAudioName(o.name) ? (e) => { setSelected([o.id]); setObjMenu({ x: e.clientX, y: e.clientY, ids: [o.id] }); } : undefined}
+      onCollapsed={isAudioName(o.name) ? (collapsed) => setAudioCollapsed(o, collapsed) : undefined}
+    />
   );
   /** Overview: zoom out (never in past 100%) until every object fits, centered. */
   const fitAll = () => {
@@ -3716,7 +3774,7 @@ export function CanvasEditor({
       <PdfViewMemo
         key={o.id}
         obj={o}
-        b64={note.media_b64[o.media] ?? ""}
+        size={note.media[o.media]?.size ?? 0}
         active={sel}
         chosen={pdfPick[o.id] ?? NO_PAGES}
         zoom={cam.z}
@@ -3856,6 +3914,19 @@ export function CanvasEditor({
       // A picture alone can't go into a text box: leave the box and paste it on the canvas.
       const inTextBox = ae.isContentEditable && !!ae.closest(".text-window") && !!wrapRef.current?.contains(ae);
       const data = e.clipboardData;
+      // A copied object is only a marker on the system clipboard. Do not type that into the box.
+      if (inTextBox && isObjectClipText(data?.getData("text/plain") ?? "")) {
+        e.preventDefault();
+        e.stopPropagation();
+        pasteGenRef.current++;
+        if (objectClip) {
+          focusCanvas();
+          window.getSelection()?.removeAllRanges();
+          setSelected([]);
+          pasteObjects();
+        }
+        return;
+      }
       const imageOnly =
         !!data &&
         !(data.getData("text/plain") ?? "").trim() &&
@@ -3890,10 +3961,10 @@ export function CanvasEditor({
           if (!file) continue;
           e.preventDefault();
           e.stopPropagation();
-          const b64 = bytesToB64(new Uint8Array(await file.arrayBuffer()));
           const ext = item.type.split("/")[1] || "png";
-          const media = `media/${newId("m").slice(2)}.${ext}`;
-          const natural = await imageSize(b64);
+          const stored = await putMedia(new Uint8Array(await file.arrayBuffer()), ext);
+          const media = stored.key;
+          const natural = await imageSizeOf(mediaUrl(media));
           const { width, height } = fitImage(natural.width, natural.height);
           // At the last click (and in its fold), like pasted objects; else mid-view.
           const at = pasteAtRef.current;
@@ -3914,7 +3985,7 @@ export function CanvasEditor({
           snapshot("paste-image");
           onUpdate((n) => ({
             ...n,
-            media_b64: { ...n.media_b64, [media]: b64 },
+            media: { ...n.media, [media]: { mime: stored.mime, size: stored.size } },
             doc: {
               ...n.doc,
               canvas: { ...n.doc.canvas, objects: placeNew(n.doc.canvas.objects, img, at ? at.x : img.x + img.width / 2, at ? at.y : img.y + img.height / 2, boxOf) },
@@ -4160,7 +4231,7 @@ export function CanvasEditor({
             );
           }
           if (o.type === "image") {
-            const src = note.media_b64[o.media];
+            const info = note.media[o.media];
             return (
               <div
                 key={o.id}
@@ -4168,12 +4239,8 @@ export function CanvasEditor({
                 style={{ left: o.x, top: o.y, width: o.width, height: o.height, zIndex: 2 + o.z }}
                 onPointerDown={(e) => startMove(e, o.id)}
               >
-                {src ? (
-                  lockedView && isMotionBase64(src) ? (
-                    <StillImage b64={src} />
-                  ) : (
-                    <img src={imageUrl(o.media, src)} alt="" draggable={false} />
-                  )
+                {info ? (
+                  <StillImage src={mediaUrl(o.media)} still={!!lockedView && isMotion(info)} />
                 ) : (
                   <div style={{ padding: 8, color: "var(--ink-3)" }}>missing image</div>
                 )}
@@ -4182,7 +4249,7 @@ export function CanvasEditor({
             );
           }
           if (o.type === "pdf") return paintPdf(o, sel);
-          if (o.type === "file") return paintFile(o, sel);
+          if (o.type === "file") return paintFile(o, sel, showAdjust);
           if (o.type !== "drawing") return null;
           if (!sel && !nearView.has(o.id)) return null;
           return (
@@ -4257,7 +4324,7 @@ export function CanvasEditor({
                     );
                   }
                   if (o.type === "image") {
-                    const src = note.media_b64[o.media];
+                    const info = note.media[o.media];
                     return (
                       <div
                         key={o.id}
@@ -4266,12 +4333,8 @@ export function CanvasEditor({
                         style={{ left: o.x, top: o.y, width: o.width, height: o.height, zIndex: 2 + o.z }}
                         onPointerDown={(e) => startMove(e, o.id)}
                       >
-                        {src ? (
-                          lockedView && isMotionBase64(src) ? (
-                            <StillImage b64={src} />
-                          ) : (
-                            <img src={imageUrl(o.media, src)} alt="" draggable={false} />
-                          )
+                        {info ? (
+                          <StillImage src={mediaUrl(o.media)} still={!!lockedView && isMotion(info)} />
                         ) : (
                           <div style={{ padding: 8, color: "var(--ink-3)" }}>missing image</div>
                         )}
@@ -4280,7 +4343,7 @@ export function CanvasEditor({
                     );
                   }
                   if (o.type === "pdf") return paintPdf(o, sel);
-                  if (o.type === "file") return paintFile(o, sel);
+                  if (o.type === "file") return paintFile(o, sel, showAdjust);
                   return (
                     <DrawingViewStable
                       key={o.id}
@@ -4549,6 +4612,16 @@ export function CanvasEditor({
             const items: MenuItem[] = [];
             const chip = ids.length === 1 ? objects.find((o) => o.id === ids[0]) : undefined;
             if (chip?.type === "file") {
+              if (isAudioName(chip.name)) {
+                const playing = document.querySelector(`[data-oid="${chip.id}"]`)?.getAttribute("data-playing") === "1";
+                items.push(
+                  {
+                    label: playing ? "Pause" : "Play",
+                    onClick: () => window.dispatchEvent(new CustomEvent("pl:audio-toggle", { detail: chip.id })),
+                  },
+                  { label: chip.collapsed ? "Expand" : "Collapse", onClick: () => setAudioCollapsed(chip, !chip.collapsed) },
+                );
+              }
               items.push(
                 { label: messages.fileOpen, onClick: () => void openFileChip(chip) },
                 { label: messages.fileSaveAs, onClick: () => void saveFileChip(chip) },

@@ -1,11 +1,17 @@
 mod atomic;
 mod commands;
 mod export;
+mod render_export;
 mod md_import;
+mod media;
 mod naming;
 mod note;
+mod note_merge;
 mod notebook;
 mod pdf_render;
+mod pdf_copies;
+mod pdfstamp;
+mod pdftext;
 mod search;
 mod secret_store;
 mod shell_open;
@@ -15,6 +21,8 @@ mod totp;
 mod feedback;
 mod attachments;
 mod gif;
+mod gnotebook;
+mod gnb_podcast;
 mod gitsync;
 mod checklist;
 mod google_account;
@@ -113,6 +121,22 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        // Note media by content key (media.rs); the editor never holds the bytes.
+        .register_asynchronous_uri_scheme_protocol("plmedia", |_ctx, request, responder| {
+            let path = request.uri().path().to_string();
+            let preflight = request.method() == tauri::http::Method::OPTIONS;
+            let range = request.headers().get("range").and_then(|v| v.to_str().ok()).map(String::from);
+            tauri::async_runtime::spawn_blocking(move || {
+                let served = media::serve(&path, preflight, range.as_deref());
+                let mut res = tauri::http::Response::builder().status(served.status);
+                for (k, v) in served.headers {
+                    res = res.header(k, v);
+                }
+                if let Ok(res) = res.body(served.body) {
+                    responder.respond(res);
+                }
+            });
+        })
         .setup(|app| {
             apply_window_icon(app)?;
             install_tray(app)?;
@@ -121,7 +145,18 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             disable_pen_hold(app);
             gitsync::install(app.handle());
+            render_export::install(app.handle());
             attachments::clean_open_copies();
+            commands::clean_chat_cache();
+            // Lecture PDFs into the search index, a while after start so the app opens first.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(25));
+                let paths = state::AppPaths::resolve();
+                if let Ok(home) = state::load_home(&paths) {
+                    search::index_pdfs_in_background(handle, home.items);
+                }
+            });
             Ok(())
         })
         .manage(AppState { paths })
@@ -140,13 +175,15 @@ pub fn run() {
             gitsync::git_sync_note_closed,
             gitsync::git_sync_on_exit,
             gitsync::git_sync_run,
+            gitsync::git_sync_undo_big,
             checklist::checklist_load,
             checklist::checklist_save,
             gitsync::git_sync_check,
             gitsync::git_sync_resolve,
-            attachments::read_local_file,
-            attachments::open_attachment,
-            attachments::save_attachment,
+            attachments::media_import,
+            attachments::media_put,
+            attachments::media_open,
+            attachments::media_save_as,
             commands::save_settings,
             commands::get_home,
             commands::save_home,
@@ -162,7 +199,6 @@ pub fn run() {
             commands::rename_note,
             commands::delete_note,
             commands::load_note,
-            commands::save_note,
             commands::save_note_info,
             commands::add_today_title,
             commands::set_notebook_meta,
@@ -170,11 +206,14 @@ pub fn run() {
             commands::save_separators,
             commands::export_note,
             commands::export_notes_merged,
+            commands::cancel_export,
+            commands::paths_exist,
             commands::compute_pdf_pages,
             commands::search_global,
             commands::create_notebook,
             commands::get_notebook_ui,
             commands::set_notebook_ui,
+            commands::set_notebook_view,
             commands::get_window_state,
             commands::save_window_state,
             commands::write_recovery,
@@ -183,12 +222,12 @@ pub fn run() {
             commands::recover_note,
             commands::discard_recovery,
             commands::create_blank_note,
-            commands::save_brief_bundle,
             commands::record_update_note,
             commands::take_update_announcement,
             commands::update_note_history,
             commands::path_is_dir,
             commands::reveal_path,
+            commands::open_exported,
             commands::write_summary_pdf,
             commands::assistant_show,
             commands::assistant_bounds,
@@ -196,6 +235,36 @@ pub fn run() {
             commands::assistant_focus,
             commands::assistant_nav,
             commands::assistant_attach,
+            commands::native_views_cover,
+            commands::assistant_selection,
+            gnotebook::gnb_state,
+            gnotebook::gnb_add_notes,
+            gnotebook::gnb_add_media,
+            gnotebook::gnb_added,
+            gnotebook::gnb_cancel,
+            gnotebook::gnb_ask,
+            gnotebook::gnb_reply,
+            gnotebook::gnb_last_answer,
+            gnotebook::gnb_sync,
+            gnotebook::gnb_goto_list,
+            gnotebook::gnb_log,
+            gnotebook::gnb_sibling,
+            gnb_podcast::gnb_audio_titles,
+            gnb_podcast::gnb_audio_ready,
+            gnb_podcast::gnb_podcast_ready,
+            gnb_podcast::gnb_podcast_download,
+            gnotebook::gnb_remember,
+            gnotebook::gnb_linked,
+            gnotebook::gnb_open_linked,
+            gnotebook::gnb_listen,
+            gnotebook::gnb_audio_options,
+            gnotebook::gnb_audio_set,
+            gnotebook::gnb_audio_choose,
+            gnotebook::gnb_audio_menu,
+            gnotebook::gnb_audio_pick,
+            gnotebook::gnb_audio_generate,
+            gnotebook::gnb_show_source,
+            gnotebook::gnb_go,
             gif::gif_search,
             gif::gif_fetch,
             commands::assistant_open,
@@ -217,6 +286,7 @@ pub fn run() {
             commands::license_refresh,
             commands::license_transfer,
             commands::feedback_send,
+            commands::feedback_details,
             commands::feedback_list,
             commands::feedback_seen,
             commands::feedback_reply,
@@ -240,9 +310,7 @@ pub fn run() {
             moodle::moodle_totp_code,
             moodle::moodle_clear_totp,
             moodle::moodle_open_external,
-            moodle::moodle_set_target,
             moodle::moodle_suggest,
-            moodle::moodle_read_pdf,
             moodle::get_notebook_moodle,
             moodle::set_notebook_moodle,
             moodle::moodle_login_saved,
@@ -252,8 +320,14 @@ pub fn run() {
             moodle::moodle_update_password,
             moodle::moodle_login_rejected,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Paperlike");
+        .build(tauri::generate_context!())
+        .expect("error while building Paperlike")
+        .run(|_app, event| {
+            // A browser kept warm for PDF export must not outlive the app.
+            if matches!(event, tauri::RunEvent::Exit) {
+                render_export::shutdown();
+            }
+        });
 }
 
 /// Press-and-hold turns a pen stroke into a right-click after a short mark.

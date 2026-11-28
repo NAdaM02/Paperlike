@@ -8,9 +8,50 @@ Decision already made by the project owner: pages are determined **at export tim
 from where content sits on the canvas (OneNote-like), and switching to PDF Preview
 **locks** the computed borders and size.
 
-Decision already made by the project owner: pages are determined **at export time**
-from where content sits on the canvas (OneNote-like), and switching to PDF Preview
-**locks** the computed borders and size.
+## 0. How a PDF is made
+
+The app and `paperlike export` make PDFs the same way (`src-tauri/src/render_export.rs`):
+
+1. Rust computes the pages ([§1](#1-page-fitting-algorithm-pdf)) and serves a print page
+   (`print.html`, built from `src/render/`) that draws every sheet with the same
+   `PdfStatic` component PDF Preview uses.
+2. A headless browser prints that page (`Page.printToPDF`), so the PDF has the same
+   layout, fonts, KaTeX math, ink and highlighter blending as the screen, with text
+   that can be selected.
+3. **Lecture PDFs** are left as empty slots on the printed page and each source page is
+   then placed under it as a vector Form XObject (`pdfstamp.rs`, `lopdf`). A PDF with
+   cover-up masks, or one that lies over a lower-z PDF printed as pictures, stays a
+   picture (pages sit under everything the browser prints, so z-order must hold).
+   If placing a page fails, the whole file is printed again with pictures.
+4. Pages keep their note's paper: a portrait and a landscape note merged into one file
+   give pages of both sizes.
+
+**Browser.** A pinned `chrome-headless-shell` (version and SHA-256 are constants in
+`render_export.rs`), downloaded once into `%LOCALAPPDATA%\Paperlike\cache\render` in the
+background (progress shows in the activity indicator). Until it is there, Chrome or Edge
+on the PC prints. One browser stays warm for a minute after an export; exports in a
+process run one at a time. All browsers share one profile folder (`cache\render\profile`).
+A browser left behind by a crash is stopped and the launch tried again.
+
+**Fonts.** Notes are set in Segoe UI. A PC that has it uses it; any other machine gets
+the bundled Selawik (Latin only, same metrics) and falls back to its own sans font for
+Greek and Cyrillic.
+
+**Areas for Analyze.** The same print page draws a rectangle of a note as a PNG
+(`render_export::try_render_area`, `Page.captureScreenshot` at the Analyze dpi, one browser
+call per shot; the editor's current objects are sent, so unsaved edits are in it). Analyze uses
+it first: nothing from the screen (no minimap, no panning into view), any part of an open note,
+the same picture however the note is scrolled. Without a browser the painted screen is captured
+instead (it shows folds), and a note that is not open uses the built-in redraw. Lecture PDFs
+are drawn as pictures in an area. Speed against the screenshot path has not been measured.
+
+**Fallback.** If the print bundle or a browser is missing or the print fails, the
+built-in `printpdf` exporter writes the file (no math rendering, built-in fonts), as
+does `PAPERLIKE_RENDER=0`. Brief and Ask attachments still use `printpdf`. **Cancel**
+stops the browser; the built-in exporter cannot be stopped midway, so its file is
+removed when Cancel came in.
+
+The installed app ships the print page in `print\` beside the exe.
 
 ---
 
@@ -91,8 +132,12 @@ Grayed out when no note is open. Otherwise a dialog:
 2. Format-specific toggles (§1.1 for PDF; `.md` has "note title as H1 heading"
    on/off, default off for single note, plus **"Include geometry block
    (round-trip)"** default OFF per [`md.md`](md.md)).
-3. Destination: save-file dialog, default filename = note title + extension
-   (`.md` exports as `<title>.md`).
+3. **Save to**: the path is shown in the dialog (last export folder, then the note's
+   title + extension; `.md` exports as `<title>.md`). **Change…** opens the system
+   save dialog. Export writes there at once; if the file exists, Keep both (adds a
+   number) or Replace. The first export, with no folder yet, opens the dialog.
+4. Format and the switches are remembered for the next export.
+5. When it finishes, the activity row offers **Show in folder** and **Open**.
 
 ### 3.2 Multiple notes — ribbon File → "Export multiple"
 
@@ -119,11 +164,16 @@ Step 2 — options dialog ("Next"):
 - **Include geometry block** (`.md` only): on/off; default OFF.
 - Merged `.md` output separates notes with `\n\n---\n\n` (plus optional `# header`).
   Merged order = current sidebar order.
-- Destination: folder picker (multiple files) or save-file dialog (single file).
-  Multiple-file names = note titles, deduplicated with ` (2)` as needed.
+- Destination: shown in the dialog like §3.1 (a folder for multiple files, a file for
+  one). Multiple-file names = note titles, deduplicated with ` (2)` as needed; files
+  that already exist ask Keep both / Replace. More than five title headers stay folded
+  under "Edit headers…".
+- From Home, right-click a notebook → **Export…** opens it with this dialog up for all
+  its notes.
 
-Progress: modal progress bar with per-note steps; errors collected and shown at the
-end ("3 exported, 1 failed: <name> — <reason>"), successful files kept.
+Progress: a row in the activity indicator with per-note steps and **Cancel**; errors
+are collected and shown at the end ("3 exported, 1 failed: <name> — <reason>"),
+successful files kept.
 
 ---
 
@@ -135,14 +185,19 @@ Shared with PDF: **object order** is reading order — sort by top-left corner,
 primary `y`, secondary `x` (row bands: objects whose vertical ranges overlap
 ≥50% count as the same row and sort by `x`).
 
+**Lecture PDFs.** After each embedded PDF's `PDF, pages …` line the file carries the text of
+the pages the object shows, each under `#### PDF page N` (whitespace collapsed, at most 4,000
+characters a page, pages with no text layer left out), so the `.md` reads without the PDF
+beside it. The text is read in Rust (`pdftext.rs`, `lopdf`) and cached per media key in
+`%LOCALAPPDATA%\Paperlike\cache\pdftext\<key>.json`; the key is the content hash, so the
+cache is never stale. A damaged or scanned PDF costs only its own text.
+
 Merged `.md` output separates notes with `\n\n---\n\n` (plus optional `# header`).
 
 ---
 
 ## 5. Shared export engine note (for implementers)
 
-PDF and `.md` should consume the same intermediate structure:
-`layout = objects + computed text line boxes + reading order + (for PDF) page
-rects`. Implement layout once; the two writers are serializers over it. The PDF
-writer must embed used fonts (subset) and images at original resolution capped at
-300 DPI effective.
+PDF and `.md` consume the same page layout (`export::layout_pages`). The PDF is the
+print page of §0; the `printpdf` writer remains only as the fallback and for the
+attachments Brief and Ask send.

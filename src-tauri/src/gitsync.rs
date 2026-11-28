@@ -186,6 +186,8 @@ fn network_fail(out: &Out) -> Fail {
         .any(|w| low.contains(w))
     {
         "auth"
+    } else if low.contains("gh001") || low.contains("file size limit") {
+        "too-big"
     } else if low.contains("rejected") || low.contains("non-fast-forward") {
         "rejected"
     } else {
@@ -256,8 +258,133 @@ impl Repo {
 }
 
 enum Outcome {
-    Done,
+    Done { warning: String },
     Conflict(Vec<Conflict>),
+}
+
+/// GitHub warns at 50 MB and rejects around 100 MB. Files at or above the skip
+/// line are left unstaged so a sync can still push everything else.
+const WARN_BYTES: u64 = 50 * 1024 * 1024;
+const SKIP_BYTES: u64 = 95 * 1024 * 1024;
+
+struct HugeFiles {
+    warning: String,
+    skip: Vec<String>,
+}
+
+fn status_path(line: &str) -> Option<String> {
+    if line.len() < 4 {
+        return None;
+    }
+    let xy = &line[..2];
+    if xy.contains('D') {
+        return None;
+    }
+    let mut path = line[3..].trim().to_string();
+    if let Some((_, renamed)) = path.split_once(" -> ") {
+        path = renamed.to_string();
+    }
+    if path.len() >= 2 && path.starts_with('"') && path.ends_with('"') {
+        path = path[1..path.len() - 1].replace("\\\"", "\"");
+    }
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.replace('\\', "/"))
+    }
+}
+
+fn huge_files(repo: &Repo) -> HugeFiles {
+    let Ok(out) = repo.run(&["status", "--porcelain", "--untracked-files=all"]) else {
+        return HugeFiles { warning: String::new(), skip: Vec::new() };
+    };
+    if !out.ok {
+        return HugeFiles { warning: String::new(), skip: Vec::new() };
+    }
+    let mut warnings = Vec::new();
+    let mut skip = Vec::new();
+    for line in out.stdout.lines() {
+        let Some(rel) = status_path(line) else { continue };
+        let abs = PathBuf::from(repo.abs(&rel));
+        let Ok(meta) = std::fs::metadata(&abs) else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        if len < WARN_BYTES {
+            continue;
+        }
+        let name = abs.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or(rel.clone());
+        let mb = len / (1024 * 1024);
+        if len >= SKIP_BYTES {
+            warnings.push(format!("{name} is {mb} MB, so it was left out of this sync. Split the note or remove a PDF."));
+            skip.push(rel);
+        } else {
+            warnings.push(format!("{name} is {mb} MB. GitHub warns above 50 MB."));
+        }
+    }
+    HugeFiles { warning: warnings.join(" "), skip }
+}
+
+/// Lines Paperlike keeps in the repository's `.gitignore`. Atomic saves write a
+/// sibling `.tmp` for a moment; a sync at that moment must not commit it.
+const IGNORE_START: &str = "# >>> Paperlike (managed)";
+const IGNORE_END: &str = "# <<< Paperlike";
+const IGNORE_LINES: &str = "*.tmp";
+
+/// `existing` with Paperlike's block added or brought up to date; None when it already is.
+fn with_ignore_block(existing: &str) -> Option<String> {
+    with_managed_block(existing, IGNORE_LINES)
+}
+
+const ATTR_LINES: &str = "*.note merge=paperlike";
+
+fn with_managed_block(existing: &str, lines: &str) -> Option<String> {
+    let block = format!("{IGNORE_START}\n{lines}\n{IGNORE_END}\n");
+    let next = match (existing.find(IGNORE_START), existing.find(IGNORE_END)) {
+        (Some(s), Some(e)) if e > s => {
+            let after = existing[e..].find('\n').map_or(existing.len(), |n| e + n + 1);
+            format!("{}{block}{}", &existing[..s], &existing[after..])
+        }
+        _ if existing.is_empty() => block,
+        _ if existing.ends_with('\n') => format!("{existing}{block}"),
+        _ => format!("{existing}\n{block}"),
+    };
+    (next != existing).then_some(next)
+}
+
+/// Keep the managed `.gitignore` block, and untrack temp files an earlier sync committed.
+fn keep_repo_clean(repo: &Repo) {
+    let path = repo.root.join(".gitignore");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    if let Some(next) = with_ignore_block(&existing) {
+        let _ = crate::atomic::atomic_write_string(&path, &next, false);
+    }
+    // Two devices' versions of a note merge by object (note_merge.rs) instead of stopping at once.
+    let attrs = repo.root.join(".gitattributes");
+    let existing = std::fs::read_to_string(&attrs).unwrap_or_default();
+    if let Some(next) = with_managed_block(&existing, ATTR_LINES) {
+        let _ = crate::atomic::atomic_write_string(&attrs, &next, false);
+    }
+    if let Some(exe) = merge_exe() {
+        let driver = format!("\"{}\" merge-note %O %A %B %P", exe.to_string_lossy().replace('\\', "/"));
+        let _ = repo.run(&["config", "merge.paperlike.name", "Paperlike note merge"]);
+        let _ = repo.run(&["config", "merge.paperlike.driver", &driver]);
+    }
+    let tracked = repo.run(&["ls-files", "--", "*.tmp"]).map(|o| o.lines()).unwrap_or_default();
+    if !tracked.is_empty() {
+        let mut args = vec!["rm", "--cached", "-q", "--"];
+        args.extend(tracked.iter().map(String::as_str));
+        let _ = repo.run(&args);
+    }
+}
+
+/// The command line program that merges notes: `paperlike.exe` beside the app. Without it (a test
+/// binary, a build that has no command line program) no merge driver is registered.
+fn merge_exe() -> Option<PathBuf> {
+    let cli = std::env::current_exe().ok()?.with_file_name("paperlike.exe");
+    // Not the stale copies cargo leaves in `deps`.
+    (cli.is_file() && !cli.to_string_lossy().contains("\\deps\\")).then_some(cli)
 }
 
 fn sync_once(dir: &Path) -> Result<Outcome, Fail> {
@@ -295,7 +422,23 @@ fn sync_once(dir: &Path) -> Result<Outcome, Fail> {
         }
     };
 
-    let out = repo.run(&["add", "-A"])?;
+    // Not in a fresh clone: a commit made before the remote's history is pulled
+    // would make the two histories unrelated.
+    if has_commits {
+        keep_repo_clean(&repo);
+    }
+    let huge = huge_files(&repo);
+    let warning = huge.warning;
+    let out = if huge.skip.is_empty() {
+        repo.run(&["add", "-A"])?
+    } else {
+        let mut args = vec!["add".to_string(), "-A".into(), "--".into(), ".".into()];
+        for rel in &huge.skip {
+            args.push(format!(":!{rel}"));
+        }
+        let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+        repo.run(&borrowed)?
+    };
     if !out.ok {
         return Err(fail("stage", out.text()));
     }
@@ -326,11 +469,11 @@ fn sync_once(dir: &Path) -> Result<Outcome, Fail> {
             let names = repo.run(&["ls-files"]).map(|o| o.lines()).unwrap_or_default();
             changed(names.iter().map(|n| repo.abs(n)).collect());
         }
-        return Ok(Outcome::Done);
+        return Ok(Outcome::Done { warning });
     }
     if !on_remote {
         let out = repo.run(&["push", "-u", &remote, &branch])?;
-        return if out.ok { Ok(Outcome::Done) } else { Err(network_fail(&out)) };
+        return if out.ok { Ok(Outcome::Done { warning }) } else { Err(network_fail(&out)) };
     }
 
     let count = |range: &str| repo.first(&["rev-list", "--count", range]).parse::<u64>().unwrap_or(0);
@@ -362,7 +505,7 @@ fn sync_once(dir: &Path) -> Result<Outcome, Fail> {
             return Err(network_fail(&out));
         }
     }
-    Ok(Outcome::Done)
+    Ok(Outcome::Done { warning })
 }
 
 /// Run one sync now (or queue one more after the running one). Blocks until done.
@@ -384,8 +527,9 @@ pub fn sync_now() -> SyncStatus {
         s.state = "syncing".into();
         publish(s);
         let status = match sync_once(&dir) {
-            Ok(Outcome::Done) => SyncStatus {
+            Ok(Outcome::Done { warning }) => SyncStatus {
                 state: "ok".into(),
+                detail: warning,
                 at: Some(chrono::Local::now().to_rfc3339()),
                 ..Default::default()
             },
@@ -436,8 +580,31 @@ pub fn install(app: &AppHandle) {
     }
 }
 
+/// A note this size or more is mentioned once per session while sync is on: GitHub warns above 50 MB.
+fn warn_if_big(path: &str) {
+    static TOLD: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let Some(dir) = folder() else { return };
+    if !inside(path, &dir) {
+        return;
+    }
+    let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else { return };
+    if len < WARN_BYTES {
+        return;
+    }
+    let told = TOLD.get_or_init(Default::default);
+    if !told.lock().map(|mut t| t.insert(key(path))).unwrap_or(false) {
+        return;
+    }
+    if let Some(app) = APP.get() {
+        use tauri::Emitter;
+        let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let _ = app.emit("git-big-note", serde_json::json!({ "name": name, "mb": len / (1024 * 1024) }));
+    }
+}
+
 /// A note was written by the app.
 pub fn note_saved(path: &str) {
+    warn_if_big(path);
     let k = key(path);
     let closed = match tracker().lock() {
         Ok(mut t) => {
@@ -453,6 +620,12 @@ pub fn note_saved(path: &str) {
 }
 
 pub fn note_renamed(old: &str, new: &str) {
+    // The old name's PDF copy goes now; the new name's copy is made when it next closes.
+    if let (Ok(s), Some(dir)) = (state::load_settings(&AppPaths::resolve()), folder()) {
+        if s.pdf_copies && inside(old, &dir) {
+            crate::pdf_copies::forget(&dir, Path::new(old));
+        }
+    }
     if let Ok(mut t) = tracker().lock() {
         t.edited.remove(&key(old));
         t.edited.insert(key(new));
@@ -487,6 +660,7 @@ fn schedule(path: &str) {
         }
         t.pending.insert(k.clone(), token);
     }
+    let k_path = path.to_string();
     std::thread::spawn(move || {
         std::thread::sleep(CLOSE_DELAY);
         let due = tracker()
@@ -501,9 +675,32 @@ fn schedule(path: &str) {
             })
             .unwrap_or(false);
         if due {
+            copy_pdf(&k_path);
             let _ = sync_now();
         }
     });
+}
+
+/// With "Keep PDFs of my notes" on, the note's PDF copy in the synced folder is brought up to date
+/// (or removed, when the note is gone) just before the sync that carries it. Never fails the sync.
+fn copy_pdf(path: &str) {
+    let Ok(settings) = state::load_settings(&AppPaths::resolve()) else { return };
+    if !settings.pdf_copies {
+        return;
+    }
+    let Some(dir) = folder() else { return };
+    if !inside(path, &dir) || path.to_lowercase().ends_with(".notebook_data") {
+        return;
+    }
+    if let Err(e) = crate::pdf_copies::update(&dir, Path::new(path), settings.pdf_copies_slides) {
+        publish_warning(&format!("PDF copy of {} failed: {e}", Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+    }
+}
+
+fn publish_warning(text: &str) {
+    let mut s = current();
+    s.detail = text.to_string();
+    publish(s);
 }
 
 #[tauri::command]
@@ -534,6 +731,42 @@ pub fn git_sync_status() -> SyncStatus {
         publish(s.clone());
     }
     s
+}
+
+/// After GitHub refused a push for a file over its size limit: takes the unpushed commits back
+/// (their changes stay), un-stages the files that are too big, and syncs again. The big file is
+/// left out from then on, as the guard before every sync does for files at 95 MB and up.
+#[tauri::command]
+pub async fn git_sync_undo_big() -> Result<SyncStatus, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let dir = folder().ok_or("Sync github is off.")?;
+        let repo = Repo::open(&dir).map_err(|f| f.detail)?;
+        undo_unpushed_big(&repo)?;
+        Ok(sync_now())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn undo_unpushed_big(repo: &Repo) -> Result<(), String> {
+    if !repo.ok(&["rev-parse", "-q", "--verify", "@{u}"]) {
+        return Err("There is no remote branch to go back to.".into());
+    }
+    let out = repo.run(&["reset", "--soft", "@{u}"]).map_err(|f| f.detail)?;
+    if !out.ok {
+        return Err(out.text());
+    }
+    let staged = repo.run(&["diff", "--cached", "--name-only"]).map(|o| o.lines()).unwrap_or_default();
+    let big: Vec<String> = staged
+        .into_iter()
+        .filter(|rel| std::fs::metadata(repo.abs(rel)).map(|m| m.is_file() && m.len() >= SKIP_BYTES).unwrap_or(false))
+        .collect();
+    if !big.is_empty() {
+        let mut args = vec!["reset", "-q", "--"];
+        args.extend(big.iter().map(String::as_str));
+        let _ = repo.run(&args);
+    }
+    Ok(())
 }
 
 /// Settings › Sync now.
@@ -673,10 +906,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn status_path_skips_deletions_and_keeps_the_new_name() {
+        assert_eq!(status_path(" M Math/week.note").as_deref(), Some("Math/week.note"));
+        assert_eq!(status_path("?? new.note").as_deref(), Some("new.note"));
+        assert_eq!(status_path(" D gone.note"), None);
+        assert_eq!(status_path("R  old.note -> new.note").as_deref(), Some("new.note"));
+    }
+
+    #[test]
     fn inside_folder() {
         let dir = Path::new("C:\\Notes");
         assert!(inside("c:/notes/Math/a.note", dir));
         assert!(!inside("C:\\Notes2\\a.note", dir));
+    }
+
+    /// GitHub refused a huge file: the unpushed commit is taken back, the big file is un-staged
+    /// and everything else stays staged for the next sync.
+    #[test]
+    fn undoing_a_commit_with_a_huge_file_keeps_the_rest() {
+        let base = std::env::temp_dir().join(format!("pl-gitsync-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let sh = |dir: &Path, args: &[&str]| {
+            let out = git(dir, args).ok().unwrap();
+            assert!(out.ok, "git {args:?}: {}", out.text());
+        };
+        let remote = base.join("remote.git");
+        sh(&base, &["init", "--bare", "-q", remote.to_str().unwrap()]);
+        let a = base.join("a");
+        sh(&base, &["clone", "-q", remote.to_str().unwrap(), a.to_str().unwrap()]);
+        sh(&a, &["config", "user.name", "Test"]);
+        sh(&a, &["config", "user.email", "test@example.com"]);
+        std::fs::write(a.join("first.note"), "one").unwrap();
+        assert!(matches!(sync_once(&a), Ok(Outcome::Done { .. })));
+
+        std::fs::write(a.join("small.note"), "two").unwrap();
+        let big = std::fs::File::create(a.join("huge.note")).unwrap();
+        big.set_len(SKIP_BYTES + 1024).unwrap();
+        drop(big);
+        sh(&a, &["add", "-A"]);
+        sh(&a, &["commit", "-q", "-m", "with a huge file"]);
+
+        let repo = Repo::open(&a).ok().unwrap();
+        undo_unpushed_big(&repo).unwrap();
+        let staged = repo.run(&["diff", "--cached", "--name-only"]).ok().unwrap().lines();
+        assert!(staged.iter().any(|f| f == "small.note"), "{staged:?}");
+        assert!(!staged.iter().any(|f| f == "huge.note"), "{staged:?}");
+        // The next sync pushes the rest and leaves the huge file out.
+        assert!(matches!(sync_once(&a), Ok(Outcome::Done { .. })));
+        let tracked = repo.run(&["ls-files"]).ok().unwrap().lines();
+        assert!(tracked.iter().any(|f| f == "small.note") && !tracked.iter().any(|f| f == "huge.note"), "{tracked:?}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A real round trip through a bare remote and two clones, including conflicts.
@@ -699,7 +979,7 @@ mod tests {
             sh(dir, &["config", "user.email", "test@example.com"]);
         }
         let read = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
-        let done = |dir: &Path| matches!(sync_once(dir), Ok(Outcome::Done));
+        let done = |dir: &Path| matches!(sync_once(dir), Ok(Outcome::Done { .. }));
 
         // First push from A; B starts as an empty clone and pulls it.
         std::fs::create_dir_all(a.join("Math")).unwrap();
@@ -708,6 +988,17 @@ mod tests {
         assert!(done(&a)); // nothing to do
         assert!(done(&b));
         assert_eq!(read(b.join("Math").join("w1.note")), "base");
+
+        // A temp file an older build committed is untracked; new ones are ignored.
+        std::fs::write(b.join("Math").join(".notebook_data.tmp"), "half").unwrap();
+        sh(&b, &["add", "-f", "Math/.notebook_data.tmp"]);
+        sh(&b, &["commit", "-q", "-m", "stray"]);
+        std::fs::write(b.join("Math").join("w1.note.tmp"), "half").unwrap();
+        assert!(done(&b));
+        assert!(done(&a));
+        let tracked = git(&a, &["ls-files"]).ok().unwrap().lines();
+        assert!(tracked.iter().any(|f| f == ".gitignore"));
+        assert!(!tracked.iter().any(|f| f.ends_with(".tmp")), "{tracked:?}");
 
         // Both sides edit the same note.
         std::fs::write(a.join("Math").join("w1.note"), "mine").unwrap();
@@ -769,6 +1060,19 @@ mod tests {
         }
         writable(&base);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn ignore_block_is_added_once_and_keeps_user_lines() {
+        let block = format!("{IGNORE_START}\n{IGNORE_LINES}\n{IGNORE_END}\n");
+        assert_eq!(with_ignore_block("").as_deref(), Some(block.as_str()));
+        let user = "Past Exams\n*.7z";
+        let added = with_ignore_block(user).unwrap();
+        assert_eq!(added, format!("Past Exams\n*.7z\n{block}"));
+        assert_eq!(with_ignore_block(&added), None);
+        // An older block is replaced in place; lines after it stay.
+        let old = format!("a\n{IGNORE_START}\nold\n{IGNORE_END}\nb\n");
+        assert_eq!(with_ignore_block(&old).unwrap(), format!("a\n{block}b\n"));
     }
 
     #[test]

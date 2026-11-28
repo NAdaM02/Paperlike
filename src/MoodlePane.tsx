@@ -1,12 +1,15 @@
+import { useCoverNative } from "./nativeCover";
+import { addAsSource } from "./gnbSource";
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { api, HomeTile } from "./api";
 import { messages } from "./copy/messages";
-import { IcBack, IcClose, IcDock, IcFloat, IcHome, IcReload } from "./icons";
+import { IcBack, IcClose, IcDock, IcFloat, IcHistory, IcHome, IcReload } from "./icons";
+import type { Imported } from "./media";
 import { bestMatch, score, titleFits, unifiedCourseName } from "./moodleMatch";
 import { COURSE_SCRIPT, ENGLISH_SCRIPT, FILE_ACTIONS_SCRIPT, WEEK_SCRIPT, customLookScript, fileGrabScript, type LookColors } from "./moodleInject";
-import { acceptMoodleDragFile, beginMoodleDrag, endMoodleDrag, failMoodleDrag, insertMoodlePdf, moodleWebviewHeld, moveMoodleDrag, releaseMoodleHold, shapeMoodleDrag } from "./moodleBridge";
+import { acceptMoodleDragFile, beginMoodleDrag, endMoodleDrag, failMoodleDrag, insertMoodleFile, moodleWebviewHeld, moveMoodleDrag, releaseMoodleHold, shapeMoodleDrag } from "./moodleBridge";
 import "./moodle.css";
 
 const COURSES_URL = "https://www.moodle.tum.de/my/courses.php";
@@ -45,7 +48,26 @@ type MoodleMsg = {
   failures?: number;
 };
 
-type DownloadEvt = { path: string; name: string; state: string; message?: string; insert?: boolean; token?: number };
+type DownloadEvt = Imported & { state: string; message?: string; insert?: boolean; source?: boolean; token?: number };
+
+/** Downloads not added to a note yet stay in "Recent" this long; the files wait in the media store. */
+const RECENT_DAYS = 14;
+const RECENT_KEY = "pl.moodle.recent";
+type Recent = Imported & { at: number };
+
+function loadRecent(): Recent[] {
+  try {
+    const list = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]") as Recent[];
+    const since = Date.now() - RECENT_DAYS * 86_400_000;
+    return Array.isArray(list) ? list.filter((r) => r && r.key && r.at > since) : [];
+  } catch {
+    return [];
+  }
+}
+
+function kb(size: number): string {
+  return size >= 1048576 ? `${(size / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;
+}
 
 function isNoteFile(url: string): boolean {
   return /pluginfile\.php|\/mod\/resource\/view\.php|\.(pdf|png|jpe?g|gif|webp)(\?|#|$)/i.test(url);
@@ -99,12 +121,6 @@ function courseLabel(c: MoodleCourse): string {
   return [c.fullname, c.shortname].filter(Boolean).join(" ");
 }
 
-function materialDir(notebookPath: string): string {
-  const trimmed = notebookPath.replace(/[\\/]+$/, "");
-  const sep = trimmed.includes("\\") ? "\\" : "/";
-  return `${trimmed}${sep}Material`;
-}
-
 /** Folder name right under Lectures, which is the short course name in a study layout. */
 function lectureName(path: string): string | null {
   const parts = path.replace(/[\\/]+$/, "").split(/[\\/]/);
@@ -128,7 +144,7 @@ function notebookTiles(tiles: HomeTile[], out: HomeTile[] = []): HomeTile[] {
 export function MoodlePane({
   notebookPath,
   notebookName,
-  onInsertPdf,
+  onInsertFile,
   onClose,
   floating = false,
   layoutNonce = 0,
@@ -137,7 +153,8 @@ export function MoodlePane({
 }: {
   notebookPath: string;
   notebookName: string;
-  onInsertPdf: (path: string) => void;
+  /** A downloaded file (by media key) goes onto the open note. */
+  onInsertFile: (file: Imported) => void;
   onClose: () => void;
   /** Fill a floating frame instead of the docked column. */
   floating?: boolean;
@@ -180,10 +197,28 @@ export function MoodlePane({
   const [courses, setCourses] = useState<MoodleCourse[]>([]);
   const [chosen, setChosen] = useState<number | "">("");
   const [status, setStatus] = useState("Opening Moodle…");
-  const [banner, setBanner] = useState<{ path: string; name: string } | null>(null);
+  const [banner, setBanner] = useState<Imported | null>(null);
+  const [recent, setRecent] = useState<Recent[]>(loadRecent);
+  const [recentOpen, setRecentOpen] = useState(false);
+  useCoverNative(recentOpen, ".moodle-recent");
   const [filePage, setFilePage] = useState(false);
-  const insertRef = useRef(onInsertPdf);
-  insertRef.current = onInsertPdf;
+  const insertRef = useRef(onInsertFile);
+  insertRef.current = onInsertFile;
+  const remember = (file: Imported) => {
+    setRecent((cur) => {
+      const next = [{ ...file, at: Date.now() }, ...cur.filter((r) => r.key !== file.key)].slice(0, 12);
+      localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+      return next;
+    });
+  };
+  const addToNote = (file: Imported) => {
+    insertRef.current(file);
+    setRecent((cur) => {
+      const next = cur.filter((r) => r.key !== file.key);
+      localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+      return next;
+    });
+  };
   const [paneWidth, setPaneWidth] = useState<number | null>(null);
   const [saveOffer, setSaveOffer] = useState(false);
   const [passwordPrompt, setPasswordPrompt] = useState(false);
@@ -348,11 +383,6 @@ export function MoodlePane({
     setBanner(null);
     setStatus("Opening Moodle…");
     (async () => {
-      try {
-        await invoke("moodle_set_target", { folder: materialDir(notebookPath) });
-      } catch (e) {
-        if (!dead) setStatus(String(e));
-      }
       let id: number | null = null;
       try {
         id = await invoke<number | null>("get_notebook_moodle", { path: notebookPath });
@@ -586,17 +616,24 @@ export function MoodlePane({
       }
     });
     const offDl = listen<DownloadEvt>("moodle-download", ({ payload }) => {
-      if (payload.state === "completed" && payload.path) {
+      if (payload.state === "completed" && payload.key) {
+        const file: Imported = { key: payload.key, mime: payload.mime, size: payload.size, name: payload.name || "file.pdf" };
+        if (payload.source) {
+          void addAsSource(file);
+          setStatus(`Sending ${file.name} to your Gemini notebook…`);
+          return;
+        }
         if (payload.insert) {
           const token = Number(payload.token) || 0;
-          if (!acceptMoodleDragFile(token, payload.path)) {
-            insertRef.current(payload.path);
-            setStatus(`Added ${payload.name || "file"} to the note.`);
+          if (!acceptMoodleDragFile(token, file)) {
+            insertRef.current(file);
+            setStatus(`Added ${file.name} to the note.`);
           }
           return;
         }
-        setBanner({ path: payload.path, name: payload.name || "PDF" });
-        setStatus(`Saved ${payload.name || "PDF"} to Material.`);
+        remember(file);
+        setBanner(file);
+        setStatus(`Downloaded ${file.name}.`);
       } else {
         const token = Number(payload.token) || 0;
         if (token) failMoodleDrag(token);
@@ -888,6 +925,36 @@ export function MoodlePane({
           ))}
         </select>
         <span className="moodle-bar-spacer" />
+        {recent.length > 0 && (
+          <div className="moodle-recent-anchor">
+            <button
+              type="button"
+              className={`btn icon ${recentOpen ? "active" : ""}`}
+              title="Recent downloads"
+              aria-label="Recent downloads"
+              aria-expanded={recentOpen}
+              onClick={() => setRecentOpen((v) => !v)}
+            >
+              <IcHistory size={15} />
+            </button>
+            {recentOpen && (
+              <div className="moodle-recent popover" role="list">
+                {recent.map((r) => (
+                  <div key={r.key} className="moodle-recent-row" role="listitem">
+                    <span className="moodle-recent-name" title={r.name}>{r.name}</span>
+                    <span className="moodle-recent-size">{kb(r.size)}</span>
+                    <button type="button" className="btn" onClick={() => addToNote(r)}>
+                      Add to note
+                    </button>
+                    <button type="button" className="btn" title="Send it to your Gemini notebook" onClick={() => void addAsSource(r)}>
+                      As source
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         {onFloat && (
           <button
             type="button"
@@ -1099,16 +1166,27 @@ export function MoodlePane({
       <div className="moodle-slot" ref={slotRef} />
       {banner && (
         <div className="moodle-banner">
-          <span>Saved {banner.name} to Material — Insert into note</span>
+          <span>Downloaded {banner.name}</span>
           <button
             type="button"
             className="btn primary"
             onClick={() => {
-              onInsertPdf(banner.path);
+              addToNote(banner);
               setBanner(null);
             }}
           >
-            Insert into note
+            Add to note
+          </button>
+          <button
+            type="button"
+            className="btn"
+            title="Send it to your Gemini notebook"
+            onClick={() => {
+              void addAsSource(banner);
+              setBanner(null);
+            }}
+          >
+            Add as source
           </button>
           <button type="button" className="btn" onClick={() => setBanner(null)}>
             Dismiss
@@ -1239,8 +1317,8 @@ export function MoodleFloat({
           notebookPath={notebookPath}
           notebookName={notebookName}
           onClose={onClose}
-          onInsertPdf={(path) => {
-            if (!insertMoodlePdf(path)) onToast("Open the note to add this file.");
+          onInsertFile={(file) => {
+            if (!insertMoodleFile(file)) onToast("Open the note to add this file.");
           }}
         />
       </div>

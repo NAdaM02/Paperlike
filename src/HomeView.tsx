@@ -30,6 +30,7 @@ import {
   IcRadar,
   IcRename,
   IcSearch,
+  IcExport,
   IcSettings,
   IcTrash,
   IcUngroup,
@@ -111,6 +112,8 @@ type Props = {
   onOpenLicense?: () => void;
   /** Open this notebook's Moodle course in a floating window. */
   onOpenCourseMoodle?: (path: string, name: string) => void;
+  /** Opens the notebook with its export dialog up, for every note in it. */
+  onExportNotebook?: (path: string) => void;
   /** Bumped by the app when Home changed outside this view (study setup, new notes). */
   reloadKey?: number;
 };
@@ -135,6 +138,7 @@ export function HomeView({
   trialDays = null,
   onOpenLicense,
   onOpenCourseMoodle,
+  onExportNotebook,
   reloadKey = 0,
 }: Props) {
   const [tiles, setTiles] = useState<HomeTile[]>([]);
@@ -523,6 +527,11 @@ export function HomeView({
           label: "Open Moodle for this course",
           icon: <IcBook size={14} />,
           onClick: () => onOpenCourseMoodle?.(tile.path, tile.name),
+        },
+        {
+          label: "Export…",
+          icon: <IcExport size={14} />,
+          onClick: () => onExportNotebook?.(tile.path),
         },
         {
           label: "Change description",

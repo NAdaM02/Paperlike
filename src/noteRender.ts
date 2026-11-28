@@ -49,27 +49,32 @@ export async function renderNoteArea(
   dpi = 175,
   hide: HTMLElement[] = [],
 ): Promise<RenderedArea | null> {
-  // The painted page matches what is on screen, including folds. The export redraw
-  // is only for a note that isn't open.
+  // The page renderer draws the area from the note's objects, the way the PDF export does: no
+  // panning, no overlays, any area of an open note, the same picture however it sits on screen.
+  // Without it the painted screen is captured (it shows folds too), and a note that is not open
+  // falls back to the built-in redraw.
+  const content = areaContent(area);
+  if (content) {
+    try {
+      const out = await api.renderNoteArea({ objects: content.objects, x: area.x, y: area.y, w: area.w, h: area.h, dpi, noteKey: area.key, engineOnly: true });
+      if (out.shots.length) return asRendered(area, out);
+    } catch (e) {
+      console.warn("The page renderer failed; capturing the screen.", e);
+    }
+  }
   try {
     const painted = await capturePaintedArea(area, dpi, hide);
     if (painted) return painted;
   } catch (e) {
     console.warn("Capturing the page failed.", e);
   }
-  const content = areaContent(area);
   if (!content) return null;
-  const mediaLens: Record<string, number> = {};
-  for (const [k, v] of Object.entries(content.media)) mediaLens[k] = v.length;
-  const base = { objects: content.objects, mediaLens, x: area.x, y: area.y, w: area.w, h: area.h, dpi, noteKey: area.key };
-  // Media the renderer already has (a PDF from an earlier capture) isn't sent again.
-  let out = await api.renderNoteArea({ ...base, media: {} });
-  if (out.missing.length) {
-    const media: Record<string, string> = {};
-    for (const k of out.missing) if (content.media[k]) media[k] = content.media[k];
-    out = await api.renderNoteArea({ ...base, media });
-  }
+  const out = await api.renderNoteArea({ objects: content.objects, x: area.x, y: area.y, w: area.w, h: area.h, dpi, noteKey: area.key });
   if (!out.shots.length) return null;
+  return asRendered(area, out);
+}
+
+function asRendered(area: NoteArea, out: Awaited<ReturnType<typeof api.renderNoteArea>>): RenderedArea {
   return {
     previewB64: out.shots[0].png_b64,
     filePaths: out.shots.map((s) => s.path),

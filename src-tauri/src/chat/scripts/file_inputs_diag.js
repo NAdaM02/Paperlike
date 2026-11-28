@@ -1,0 +1,1 @@
+(() => [...document.querySelectorAll('input[type="file"]')].map((i) => `${i.accept || "*"}${i.multiple ? " multi" : ""}${i.disabled ? " disabled" : ""}`).join(" | ") || "none")()

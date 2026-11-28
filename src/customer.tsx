@@ -2,6 +2,7 @@ import { FormEvent, ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useS
 import { ControlsEditor, ControlsOverview } from "./ControlsPanel";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
+import { aboutMe, languages, setAboutMe, setLanguages } from "./prompts";
 import { enable as enableAuto, disable as disableAuto } from "@tauri-apps/plugin-autostart";
 import QRCode from "qrcode";
 import { api, Settings } from "./api";
@@ -299,6 +300,25 @@ export function SettingsDialog({
                 <button className="btn" type="button" onClick={() => setStudyOpen(true)}>
                   {messages.studyCreateButton}
                 </button>
+                <label className="settings-hint" style={{ display: "grid", gap: 4 }}>
+                  About me (sent with Study questions)
+                  <input
+                    className="nb-words"
+                    defaultValue={aboutMe()}
+                    placeholder="e.g. First-semester aerospace engineering; I like intuition before formulas."
+                    onBlur={(e) => setAboutMe(e.target.value)}
+                  />
+                </label>
+                <label className="settings-hint" style={{ display: "grid", gap: 4 }}>
+                  My languages (first is the default)
+                  <input
+                    className="nb-words"
+                    defaultValue={languages().join(", ")}
+                    placeholder="e.g. English, Hungarian"
+                    onBlur={(e) => setLanguages(e.target.value)}
+                  />
+                </label>
+                <p className="settings-hint">These are sent to your Google notebook with each Study question. Notes are sent only when you press Add notes.</p>
                 {moodleSaved ? (
                   <>
                     <button
@@ -745,6 +765,8 @@ export function TrialCorner({ status, onOpen }: { status: LicenseStatus; onOpen:
 export function FeedbackDock({ showButton = true, onCloseThread }: { showButton?: boolean; onCloseThread?: () => void }) {
   const [open, setOpen] = useState(false);
   const [body, setBody] = useState("");
+  const [withDetails, setWithDetails] = useState(false);
+  const [details, setDetails] = useState("");
   const [threads, setThreads] = useState<Thread[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [reply, setReply] = useState("");
@@ -812,7 +834,7 @@ export function FeedbackDock({ showButton = true, onCloseThread }: { showButton?
               if (!body.trim()) return;
               setError("");
               try {
-                await api.feedbackSend(body.trim());
+                await api.feedbackSend(withDetails && details ? `${body.trim()}\n\n---\n${details}` : body.trim());
               } catch {
                 setError(messages.feedbackFailed);
                 return;
@@ -822,6 +844,29 @@ export function FeedbackDock({ showButton = true, onCloseThread }: { showButton?
             }}
           >
             <textarea className="feedback-box" value={body} onChange={(e) => setBody(e.target.value)} rows={8} />
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={withDetails}
+                onChange={(e) => {
+                  setWithDetails(e.target.checked);
+                  if (e.target.checked && !details) void api.feedbackDetails().then(setDetails).catch(() => {});
+                }}
+              />
+              <span className="track" />
+              <span>
+                Include technical details
+                <span className="settings-hint">Versions, system and settings without folders or accounts. Never your notes. Shown below before it is sent.</span>
+              </span>
+            </label>
+            {withDetails && (
+              <>
+                <pre className="feedback-details" aria-label="Details that will be sent">{details || "Loading…"}</pre>
+                <button className="btn outline" type="button" onClick={() => void navigator.clipboard.writeText(`${body.trim()}\n\n---\n${details}`.trim())}>
+                  Copy instead of sending
+                </button>
+              </>
+            )}
             {error && <p className="warn-text">{error}</p>}
             <button className="btn primary" type="submit">{messages.feedbackSend}</button>
           </form>

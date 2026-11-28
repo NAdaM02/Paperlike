@@ -1476,7 +1476,7 @@ export const FILE_ACTIONS_SCRIPT = `(function () {
     if (pages > 400) pages = 400;
     return { pages: pages, aspect: aspect };
   }
-  async function grab(url, name, hopped, token) {
+  async function grab(url, name, hopped, token, source) {
     token = token || 0;
     try {
       if (!hopped) url = directUrl(url);
@@ -1488,7 +1488,7 @@ export const FILE_ACTIONS_SCRIPT = `(function () {
         var html = "";
         try { html = new TextDecoder().decode(buf.subarray(0, Math.min(buf.length, 2 * 1024 * 1024))); } catch (e0) {}
         var found = findFileUrl(html, url);
-        if (found) { await grab(found, name, true, token); return; }
+        if (found) { await grab(found, name, true, token, source); return; }
       }
       if (buf.length > 40 * 1024 * 1024) { await post({ type: "pdf-error", message: "That file is larger than 40 MB.", token: token }); return; }
       if (buf.length < 5 || !isFileBytes(buf)) { await post({ type: "pdf-error", message: "That file can't be added to a note.", token: token }); return; }
@@ -1501,7 +1501,7 @@ export const FILE_ACTIONS_SCRIPT = `(function () {
       for (var i = 0; i < buf.length; i += block) b64 += btoa(String.fromCharCode.apply(null, buf.subarray(i, i + block)));
       var size = 200000;
       var n = Math.ceil(b64.length / size) || 1;
-      await post({ type: "pdf-begin", name: name || "file", insert: true, token: token });
+      await post({ type: "pdf-begin", name: name || "file", insert: !source, source: !!source, token: token });
       for (var c = 0; c < n; c++) await post({ type: "pdf-chunk", i: c, b64: b64.slice(c * size, c * size + size) });
       await post({ type: "pdf-end", count: n });
     } catch (e) {
@@ -1555,9 +1555,21 @@ export const FILE_ACTIONS_SCRIPT = `(function () {
           grab(fileUrl, fileName);
         });
         btn.addEventListener("pointerdown", function (e) { e.stopPropagation(); });
+        var src = document.createElement("button");
+        src.type = "button";
+        src.className = "pl-add pl-add-source";
+        src.textContent = "As source";
+        src.title = "Send this file to your Gemini notebook.";
+        src.addEventListener("click", function (e) {
+          e.preventDefault();
+          e.stopPropagation();
+          grab(fileUrl, fileName, false, 0, true);
+        });
+        src.addEventListener("pointerdown", function (e) { e.stopPropagation(); });
         var row = a.closest(".activity-name") || a.closest(".activityname") || a.parentElement || a;
         row.classList.add("pl-file-row");
         row.appendChild(btn);
+        row.appendChild(src);
         var suppressClick = false;
         a.addEventListener("dragstart", function (e) {
           e.preventDefault();

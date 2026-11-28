@@ -35,6 +35,21 @@ pub struct NotebookData {
     /// Moodle course id for the course browser. Absent on notebooks that have not been linked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moodle_course_id: Option<i64>,
+    /// The Gemini Notebook page for this course. Set when the owner links one. User-initiated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_notebook_url: Option<String>,
+    /// Where the pane was inside that notebook, so reopening lands in the same place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_view: Option<GeminiView>,
+}
+
+/// The tab (`sources` | `chat` | `studio`) and the open source's title. No account, no scroll offset.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GeminiView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +99,8 @@ pub struct NotebookInfo {
     pub cover_png_base64: Option<String>,
     pub notes: Vec<NoteListItem>,
     pub separators: Separators,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_notebook_url: Option<String>,
 }
 
 pub fn is_notebook(path: &Path) -> bool {
@@ -141,6 +158,8 @@ pub fn ensure_notebook(path: &Path) -> Result<()> {
             separators: Some(Separators::default()),
             sort: None,
             moodle_course_id: None,
+            gemini_notebook_url: None,
+            gemini_view: None,
         };
         save_notebook_data(path, &data)?;
     }
@@ -205,6 +224,7 @@ pub fn open_notebook(path: &Path) -> Result<NotebookInfo> {
         cover_png_base64: data.cover.map(|c| c.png_base64),
         notes,
         separators: data.separators.unwrap_or_default(),
+        gemini_notebook_url: data.gemini_notebook_url,
     })
 }
 
@@ -741,5 +761,22 @@ mod winattr {
 
     pub fn hide_system(path: &Path) {
         add_flags(path, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+    }
+}
+
+#[cfg(test)]
+mod gemini_view_tests {
+    use super::*;
+
+    #[test]
+    fn gemini_view_round_trips_and_old_files_still_load() {
+        let old = r#"{"format":"paperlike-notebook","version":1,"gemini_notebook_url":"https://notebook.google.com/notebook/abc"}"#;
+        let data: NotebookData = serde_json::from_str(old).unwrap();
+        assert_eq!(data.gemini_view, None);
+        let mut data = data;
+        data.gemini_view = Some(GeminiView { tab: Some("studio".into()), source: Some("Week 5.pdf".into()) });
+        let back: NotebookData = serde_json::from_str(&serde_json::to_string(&data).unwrap()).unwrap();
+        assert_eq!(back.gemini_view, data.gemini_view);
+        assert!(!serde_json::to_string(&NotebookData { gemini_view: None, ..back }).unwrap().contains("gemini_view"));
     }
 }

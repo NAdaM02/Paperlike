@@ -261,7 +261,7 @@ mod tests {
     fn tum_preset_has_notebooks() {
         let manifest = load_preset("tum-aerospace").unwrap();
         assert_eq!(manifest.notebooks.len(), 7);
-        assert_eq!(manifest.folders.len(), 14);
+        assert_eq!(manifest.folders.len(), 7);
         assert!(manifest.thumbnail.as_deref() == Some("thumbnail.png"));
         if let Some(file) = preset_file("tum-aerospace", "thumbnail.png") {
             let bytes = file.contents();

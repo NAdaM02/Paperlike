@@ -1,3 +1,5 @@
+import { conversationsFor, convoLabel, rememberConversation } from "./askHistory";
+import { withProfile } from "./prompts";
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, AssistantEvent } from "./api";
@@ -22,7 +24,8 @@ export function clampAskWidth(w: number): number {
 
 type Tone = "info" | "ok" | "warn";
 
-type AttachReply = { files: string[]; found_box: boolean; attached: boolean; notice?: string | null };
+/** How long "Sent" stays before the status line clears. */
+const SENT_FOR_MS = 3000;
 
 function noteLabel(title: string): string {
   const t = title.trim();
@@ -71,10 +74,17 @@ export function AskPane({
   onClose: () => void;
 }) {
   const name = HOST_NAME[host];
+  /** The one note this conversation is about (not a Brief over several). */
+  const notePath = !fromBrief && notes.length === 1 ? notes[0].path : undefined;
+  const notePathRef = useRef(notePath);
+  notePathRef.current = notePath;
+  const [history, setHistory] = useState(false);
   const slotRef = useRef<HTMLDivElement>(null);
   const [question, setQuestion] = useState(initialQuestion);
   const [foldPrompt, setFoldPrompt] = useState(initialQuestion.length > 400);
   const [attachOn, setAttachOn] = useState(true);
+  /** The note went with an earlier message of this chat; later questions don't send it again. */
+  const [attachedHere, setAttachedHere] = useState(false);
   const [selection, setSelection] = useState("");
   const [composer, setComposer] = useState(() => localStorage.getItem("pl.ask.composer") !== "closed");
   const [loading, setLoading] = useState(false);
@@ -96,6 +106,11 @@ export function AskPane({
       const fresh = await api.assistantShow(host, r.x, r.y, r.width, r.height);
       if (fresh) setLoading(true);
       if (startUrl && host === initialHost.current) await api.assistantOpen(host, startUrl);
+      else if (fresh && !fromBrief && notePath) {
+        // Back to this note's last conversation on this chat.
+        const last = conversationsFor(notePath, host)[0];
+        if (last) await api.assistantOpen(host, last.url).catch(() => {});
+      }
     } else {
       await api.assistantBounds(host, r.x, r.y, r.width, r.height);
     }
@@ -106,6 +121,8 @@ export function AskPane({
     setStatus(null);
     setSignIn(false);
     setLoading(false);
+    setAttachedHere(false);
+    setAttachOn(true);
     const id = window.setTimeout(() => {
       place(true).catch((e) => setStatus({ tone: "warn", text: String(e) }));
     }, 40);
@@ -136,6 +153,7 @@ export function AskPane({
       if (payload.kind === "loading") setLoading(true);
       if (payload.kind === "loaded") {
         setLoading(false);
+        if (notePathRef.current) rememberConversation(notePathRef.current, hostRef.current, payload.detail);
         const wall = /login|signin|sign-in|accounts\.google\./i.test(payload.detail);
         setSignIn(wall);
         if (wall) setSignInState(hostRef.current, "out");
@@ -160,6 +178,13 @@ export function AskPane({
     return () => document.removeEventListener("selectionchange", onSel);
   }, []);
 
+  // Another note opened beside the pane: it goes with the next message.
+  const notesKey = notes.map((n) => n.path).join("\n");
+  useEffect(() => {
+    setAttachedHere(false);
+    setAttachOn(true);
+  }, [notesKey]);
+
   const attachable = attachOn ? notes : [];
 
   const compose = (base: string) => {
@@ -170,18 +195,13 @@ export function AskPane({
         "Help me study the attached notes briefly. Keep every formula and symbol in the notes' notation, and say when the notes do not settle something.",
     );
     if (attachable.length && !base.includes(ATTACHED_LINE)) parts.push(ATTACHED_LINE);
-    return parts.join("\n\n");
+    return withProfile(parts.join("\n\n"));
   };
 
   const send = async (base: string) => {
     if (busy) return;
     setBusy(true);
-    setStatus({
-      tone: "info",
-      text: attachable.length
-        ? `Preparing ${attachable.length === 1 ? `“${noteLabel(attachable[0].title)}”` : `${attachable.length} notes`} for ${name}…`
-        : `Sending your question to ${name}…`,
-    });
+    setStatus({ tone: "info", text: attachable.length ? "Attaching…" : "Sending…" });
     try {
       await beforeSend?.().catch(() => {});
       const paths = attachable.map((n) => n.path.trim()).filter(savableNotePath);
@@ -189,21 +209,26 @@ export function AskPane({
         setStatus({ tone: "warn", text: "This note isn't saved yet, so it can't be attached." });
         return;
       }
-      const res = (await api.assistantAttach(host, paths, compose(base))) as AttachReply;
-      const paste = `The files are on the clipboard: click ${name}'s message box and press Ctrl+V.`;
+      const res = await api.assistantAttach(host, paths, compose(base), true);
       const noteBit = res.notice ? ` ${res.notice}` : "";
       if (!res.found_box) {
-        setStatus({ tone: "warn", text: `${name}'s message box didn't appear. Sign in if asked, then send again. ${paste}${noteBit}` });
+        setStatus({ tone: "warn", text: `Sign in to ${name}, then send again.${noteBit}` });
         return;
       }
       setSelection("");
       if (base === question && !fromBrief) setQuestion("");
-      const n = res.files.length;
-      const tone: Tone = res.notice ? "warn" : "ok";
-      if (!n) setStatus({ tone, text: `Your question is in ${name}'s message box. Press Enter there to send it.${noteBit}` });
-      else if (res.attached)
-        setStatus({ tone, text: `Attached ${n} file${n === 1 ? "" : "s"} and your question. Check them, then press Enter in ${name}.${noteBit}` });
-      else setStatus({ tone: "warn", text: `Your question is in the message box, but ${name} didn't take the files. ${paste}${noteBit}` });
+      if (res.files.length && res.attached) {
+        setAttachedHere(true);
+        setAttachOn(false);
+      }
+      if (res.sent) {
+        setStatus({ tone: res.notice ? "warn" : "ok", text: `Sent.${noteBit}` });
+        if (!res.notice) window.setTimeout(() => setStatus((s) => (s?.text === "Sent." ? null : s)), SENT_FOR_MS);
+      } else if (res.files.length && !res.attached) {
+        setStatus({ tone: "warn", text: `${name} didn't take the files: press Ctrl+V in its message box, then Enter.${noteBit}` });
+      } else {
+        setStatus({ tone: "warn", text: `Your question is in ${name}'s box. Press Enter there.${noteBit}` });
+      }
     } catch (e) {
       setStatus({ tone: "warn", text: attachErrorText(e) });
     } finally {
@@ -249,6 +274,37 @@ export function AskPane({
   const wide = width >= half - 8;
   const toggleWide = () => onWidth(wide ? clampAskWidth(ASK_DEFAULT_W) : half, true);
 
+  /** The text selected on the chat's page goes onto the note as a text window. */
+  const pin = async () => {
+    try {
+      const text = await api.assistantSelection(host);
+      if (!text) {
+        setStatus({ tone: "warn", text: "Select the answer text in the chat first." });
+        return;
+      }
+      window.dispatchEvent(new CustomEvent("pl:insert-markdown", { detail: text }));
+      setStatus({ tone: "ok", text: "Put on the note." });
+      window.setTimeout(() => setStatus((s) => (s?.text === "Put on the note." ? null : s)), SENT_FOR_MS);
+    } catch (e) {
+      setStatus({ tone: "warn", text: String(e) });
+    }
+  };
+
+  // Alt+1/2/3 switches the chat.
+  const onHostRef = useRef(onHost);
+  onHostRef.current = onHost;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const i = ["Digit1", "Digit2", "Digit3"].indexOf(e.code);
+      if (i < 0) return;
+      e.preventDefault();
+      onHostRef.current((["claude", "chatgpt", "gemini"] as const)[i]);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   const words = question.trim() ? question.trim().split(/\s+/).length : 0;
 
   return (
@@ -281,7 +337,24 @@ export function AskPane({
           <button className="btn icon" type="button" title="Reload" onClick={() => void api.assistantNav(host, "reload")}>
             <IcReload size={15} />
           </button>
-          <button className="btn icon" type="button" title={`New ${name} chat`} onClick={() => void api.assistantNav(host, "new")}>
+          {notePath && (
+            <button className={`btn ${history ? "active" : ""}`} type="button" title="Earlier conversations about this note" onClick={() => setHistory((v) => !v)}>
+              History
+            </button>
+          )}
+          <button className="btn" type="button" title="Put the text you selected in the chat on the note" onClick={() => void pin()}>
+            Pin
+          </button>
+          <button
+            className="btn icon"
+            type="button"
+            title={`New ${name} chat`}
+            onClick={() => {
+              setAttachedHere(false);
+              setAttachOn(true);
+              void api.assistantNav(host, "new");
+            }}
+          >
             <IcNewChat size={15} />
           </button>
           <span className="ask-sep" />
@@ -302,6 +375,27 @@ export function AskPane({
         </div>
       </header>
 
+      {history && notePath && (
+        <div className="ask-history" role="menu" aria-label="Earlier conversations about this note">
+          {conversationsFor(notePath, host).length === 0 ? (
+            <p className="muted">No earlier {name} conversations about this note.</p>
+          ) : (
+            conversationsFor(notePath, host).map((c) => (
+              <button
+                key={c.url}
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setHistory(false);
+                  void api.assistantOpen(host, c.url).catch((e) => setStatus({ tone: "warn", text: String(e) }));
+                }}
+              >
+                {convoLabel(c)}
+              </button>
+            ))
+          )}
+        </div>
+      )}
       {composer && (
         <form
           className="ask-form"
@@ -344,6 +438,8 @@ export function AskPane({
                   e.preventDefault();
                   void send(question);
                 }
+                // Esc gives the keyboard back to the note.
+                if (e.key === "Escape") (e.currentTarget as HTMLTextAreaElement).blur();
               }}
             />
           )}
@@ -354,7 +450,7 @@ export function AskPane({
                 className={`ask-attach ${attachOn ? "on" : ""}`}
                 title={
                   attachOn
-                    ? `Attached as PDF and Markdown, plus PDFs on the page:\n${notes.map((n) => noteLabel(n.title)).join("\n")}\nClick to send the question alone.`
+                    ? `Goes with the next message as PDF and Markdown, plus PDFs on the page:\n${notes.map((n) => noteLabel(n.title)).join("\n")}\nClick to send the question alone.`
                     : "Click to attach the note again"
                 }
                 onClick={() => setAttachOn((v) => !v)}
@@ -365,7 +461,9 @@ export function AskPane({
                     ? notes.length === 1
                       ? noteLabel(notes[0].title)
                       : `${notes.length} notes`
-                    : "Not attached"}
+                    : attachedHere
+                      ? "Sent with this chat"
+                      : "Not attached"}
                 </span>
               </button>
             ) : (
@@ -375,15 +473,15 @@ export function AskPane({
               className="btn primary"
               type="submit"
               disabled={busy}
-              title="Places your question (and attached notes) in the chat box. Press Enter there to send. Shift+Enter for a new line here."
+              title={`Sends your question to ${name}, with the note when it is attached. Shift+Enter for a new line.`}
             >
-              <IcSend size={14} /> {busy ? "Preparing…" : `Prepare in ${name}`}
+              <IcSend size={14} /> {busy ? "Sending…" : "Send"}
             </button>
           </div>
         </form>
       )}
       {(status || signIn) && (
-        <p className={`ask-status ${status?.tone ?? "info"}`}>
+        <p className={`ask-status ${status?.tone ?? "info"}`} role="status" aria-live="polite">
           {status?.text ?? `Sign in to ${name} once. The login stays on this computer.`}
         </p>
       )}

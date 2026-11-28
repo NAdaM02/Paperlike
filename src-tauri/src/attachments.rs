@@ -1,17 +1,18 @@
-//! File chips: any file embedded whole in a note — specs/editor.md §2.6.
+//! Files entering and leaving notes: pictures, PDFs and file chips (specs/editor.md §2.6).
 //!
-//! The bytes live in the note's `media/` like pictures and PDFs. Opening one
-//! writes a copy to a temp folder and hands it to Windows; that folder is
-//! emptied the next time the app starts.
+//! They enter the media store (media.rs) by path or as raw bytes and are named by
+//! content key. Opening a file chip writes a copy to a temp folder and hands it to
+//! Windows; that folder is emptied the next time the app starts.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-/// Largest file a note embeds. An open note is held in memory as a whole.
+use crate::media;
+
+/// Largest file a note embeds.
 pub const MAX_FILE: u64 = 100 * 1024 * 1024;
 
 /// File types that would run code when opened. These are shown in Explorer instead.
@@ -19,13 +20,6 @@ const RUNNABLE: &[&str] = &[
     "exe", "msi", "msix", "appx", "bat", "cmd", "com", "scr", "pif", "ps1", "psm1", "vbs", "vbe", "js",
     "jse", "wsf", "wsh", "hta", "lnk", "url", "reg", "cpl", "msc", "jar", "inf", "application", "gadget",
 ];
-
-#[derive(Debug, Serialize)]
-pub struct LocalFile {
-    pub name: String,
-    pub size: u64,
-    pub b64: String,
-}
 
 #[derive(Debug, Serialize)]
 pub struct Opened {
@@ -79,7 +73,16 @@ fn ext_of(name: &str) -> String {
         .unwrap_or_default()
 }
 
-fn read(path: &str) -> Result<LocalFile, String> {
+/// A file brought into the media store: its key, and what the editor shows for it.
+#[derive(Debug, Serialize)]
+pub struct Imported {
+    pub key: String,
+    pub mime: String,
+    pub size: u64,
+    pub name: String,
+}
+
+fn import(path: &str) -> Result<Imported, String> {
     let p = Path::new(path);
     let meta = std::fs::metadata(p).map_err(|_| "file-missing".to_string())?;
     if meta.is_dir() {
@@ -88,20 +91,38 @@ fn read(path: &str) -> Result<LocalFile, String> {
     if meta.len() > MAX_FILE {
         return Err("file-too-large".into());
     }
-    let bytes = std::fs::read(p).map_err(|_| "file-unreadable".to_string())?;
-    Ok(LocalFile {
-        name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into()),
-        size: bytes.len() as u64,
-        b64: B64.encode(&bytes),
-    })
+    let (key, info) = media::import_path(p, MAX_FILE).map_err(|_| "file-unreadable".to_string())?;
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    Ok(Imported { key, mime: info.mime, size: info.size, name })
 }
 
-/// Reads a file the user dropped or picked, for embedding.
+/// A file the user dropped or picked, for embedding: staged by content key, never read
+/// into the editor.
 #[tauri::command]
-pub async fn read_local_file(path: String) -> Result<LocalFile, String> {
-    tauri::async_runtime::spawn_blocking(move || read(&path))
+pub async fn media_import(path: String) -> Result<Imported, String> {
+    tauri::async_runtime::spawn_blocking(move || import(&path))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// Bytes the editor made (a pasted picture, joined PDF pages), sent raw with their
+/// extension in the `x-ext` header.
+#[tauri::command]
+pub async fn media_put(request: tauri::ipc::Request<'_>) -> Result<Imported, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("expected bytes".into());
+    };
+    if bytes.len() as u64 > MAX_FILE {
+        return Err("file-too-large".into());
+    }
+    let ext = request.headers().get("x-ext").and_then(|v| v.to_str().ok()).unwrap_or("bin").to_string();
+    let bytes = bytes.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (key, info) = media::put_bytes(&bytes, &ext).map_err(|e| e.to_string())?;
+        Ok(Imported { key, mime: info.mime, size: info.size, name: String::new() })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Writes the embedded copy to disk (once per content) and returns its path.
@@ -117,8 +138,8 @@ fn write_copy(root: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> 
     Ok(file)
 }
 
-fn open(name: &str, b64: &str) -> Result<Opened, String> {
-    let bytes = B64.decode(b64).map_err(|_| "file-open-failed".to_string())?;
+fn open(name: &str, key: &str) -> Result<Opened, String> {
+    let bytes = media::read_all(key).map_err(|_| "file-open-failed".to_string())?;
     let file = write_copy(&open_root(), name, &bytes)?;
     let runnable = RUNNABLE.contains(&ext_of(name).as_str());
     let mut cmd = Command::new("explorer");
@@ -133,17 +154,17 @@ fn open(name: &str, b64: &str) -> Result<Opened, String> {
 
 /// Opens an embedded file in its default app.
 #[tauri::command]
-pub async fn open_attachment(name: String, b64: String) -> Result<Opened, String> {
-    tauri::async_runtime::spawn_blocking(move || open(&name, &b64))
+pub async fn media_open(key: String, name: String) -> Result<Opened, String> {
+    tauri::async_runtime::spawn_blocking(move || open(&name, &key))
         .await
         .map_err(|e| e.to_string())?
 }
 
 /// Save as: writes an embedded file where the user chose.
 #[tauri::command]
-pub async fn save_attachment(dest: String, b64: String) -> Result<(), String> {
+pub async fn media_save_as(key: String, dest: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let bytes = B64.decode(b64).map_err(|_| "file-save-failed".to_string())?;
+        let bytes = media::read_all(&key).map_err(|_| "file-save-failed".to_string())?;
         crate::atomic::atomic_write(Path::new(&dest), &bytes, false).map_err(|_| "file-save-failed".to_string())
     })
     .await

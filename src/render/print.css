@@ -1,0 +1,101 @@
+/* Notes are set in Segoe UI. A PC that has it uses it; any other machine (a server) gets Selawik,
+   Microsoft's open font with the same metrics, so line breaks stay the same. It covers Latin
+   only: Greek and Cyrillic fall back to the machine's sans font (the server image installs one).
+   Selawik has no italic faces; those are slanted from the upright ones. */
+@font-face {
+  font-family: "Segoe UI";
+  font-weight: 400;
+  font-style: normal;
+  src: local("Segoe UI"), url("./fonts/selawk.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Segoe UI";
+  font-weight: 700;
+  font-style: normal;
+  src: local("Segoe UI Bold"), url("./fonts/selawkb.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Segoe UI";
+  font-weight: 400;
+  font-style: italic;
+  src: local("Segoe UI Italic"), url("./fonts/selawk.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Segoe UI";
+  font-weight: 700;
+  font-style: italic;
+  src: local("Segoe UI Bold Italic"), url("./fonts/selawkb.woff2") format("woff2");
+}
+/* One sheet per printed page. Sizes are the same DIP constants as PDF Preview (96 dpi). */
+@page {
+  size: 794px 1123px;
+  margin: 0;
+}
+@page landscape {
+  size: 1123px 794px;
+  margin: 0;
+}
+/* The app's shell pins these to the window and hides the overflow: only one page would print. */
+html,
+body,
+#root {
+  height: auto !important;
+  overflow: visible !important;
+  /* The app paints #root with its own background; here every page would get that fill, which
+     hides the lecture pages placed under it. */
+  background: transparent !important;
+}
+html,
+body {
+  margin: 0 !important;
+  padding: 0 !important;
+  /* No fill: lecture pages are placed under the printed page afterwards. PDF paper is white. */
+  background: transparent !important;
+  color: #111;
+}
+/* Preview's scroll padding must not shift the printed sheet. */
+.print-root.pdf-scroll {
+  position: static;
+  inset: auto;
+  overflow: visible;
+  padding: 0;
+  background: transparent;
+}
+.print-root .print-sheet {
+  position: relative;
+  overflow: hidden;
+  /* Absolutely positioned content (ink, PDF pages) must not add blank pages after the last sheet. */
+  contain: size layout paint;
+  background: transparent;
+  color: #111;
+  margin: 0;
+  box-shadow: none;
+  border-radius: 0;
+}
+.print-root .print-sheet.portrait {
+  page: portrait;
+  width: 794px;
+  height: 1123px;
+}
+.print-root .print-sheet.landscape {
+  page: landscape;
+  width: 1123px;
+  height: 794px;
+}
+.print-root .print-sheet:not(:last-child) {
+  break-after: page;
+}
+.print-root .content-clip {
+  position: absolute;
+  overflow: hidden;
+}
+.print-mark {
+  position: absolute;
+  color: #999;
+  font-family: "Segoe UI", sans-serif;
+}
+/* A lecture page placed as vector graphics: the slot stays empty and shows what is under the page. */
+.print-root .pdf-obj .pdf-page.pdf-stamp {
+  background: transparent;
+  box-shadow: none;
+}

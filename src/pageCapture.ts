@@ -32,6 +32,23 @@ const MAX_TILES = 12;
 
 type Shot = AreaShot & { png: string };
 
+/**
+ * Runs `shoot` with app chrome hidden (`body.capturing`, styles.css) plus any `extra`
+ * elements, so the picture holds only the page. Restored even when `shoot` throws.
+ */
+export async function withCaptureMode<T>(shoot: () => Promise<T>, extra: HTMLElement[] = []): Promise<T> {
+  const prev = extra.map((el) => el.style.visibility);
+  extra.forEach((el) => (el.style.visibility = "hidden"));
+  document.body.classList.add("capturing");
+  try {
+    await frames(2);
+    return await shoot();
+  } finally {
+    document.body.classList.remove("capturing");
+    extra.forEach((el, i) => (el.style.visibility = prev[i] ?? ""));
+  }
+}
+
 function frames(n: number): Promise<void> {
   return new Promise((resolve) => {
     const step = (left: number) => {
@@ -191,62 +208,60 @@ export async function capturePaintedArea(
     k = Math.max(dpr, k * 0.85);
     tiles = planTiles(area, zoom, placed.clip.width, placed.clip.height, k);
   }
-  const els = hide.filter(Boolean);
-  const prev = els.map((el) => el.style.visibility);
-  els.forEach((el) => (el.style.visibility = "hidden"));
-  let restore = () => {};
   const shots: Shot[] = [];
-  try {
-    await frames(2);
-    for (const tile of tiles) {
-      const tileArea = { key: area.key, ...tile };
-      let at = liveScreenOf(tileArea);
-      const seen = at && visibleRect(at.rect, at.clip);
-      const fully =
-        !!at &&
-        !!seen &&
-        seen.w >= at.rect.w - 2 &&
-        seen.h >= at.rect.h - 2;
-      if (!fully) {
-        restore();
-        restore = revealNoteArea(tileArea) ?? (() => {});
-        await frames(3);
-        at = liveScreenOf(tileArea);
+  const shootTiles = async () => {
+    let restore = () => {};
+    try {
+      for (const tile of tiles) {
+        const tileArea = { key: area.key, ...tile };
+        let at = liveScreenOf(tileArea);
+        const seen = at && visibleRect(at.rect, at.clip);
+        const fully =
+          !!at &&
+          !!seen &&
+          seen.w >= at.rect.w - 2 &&
+          seen.h >= at.rect.h - 2;
+        if (!fully) {
+          restore();
+          restore = revealNoteArea(tileArea) ?? (() => {});
+          await frames(3);
+          at = liveScreenOf(tileArea);
+        }
+        if (!at) continue;
+        const css = visibleRect(at.rect, at.clip);
+        if (!css) continue;
+        const note = noteOfShot(tile, at.rect, css);
+        let png: string;
+        let pw: number;
+        let ph: number;
+        try {
+          const shot = await captureClip(css, k);
+          png = shot.png;
+          pw = shot.w;
+          ph = shot.h;
+        } catch {
+          const shot = await captureDesktop(css);
+          png = shot.png;
+          pw = shot.w;
+          ph = shot.h;
+        }
+        shots.push({
+          png,
+          path: "",
+          x: note.x,
+          y: note.y,
+          w: note.w,
+          h: note.h,
+          px_w: pw,
+          px_h: ph,
+          overview: false,
+        });
       }
-      if (!at) continue;
-      const css = visibleRect(at.rect, at.clip);
-      if (!css) continue;
-      const note = noteOfShot(tile, at.rect, css);
-      let png: string;
-      let pw: number;
-      let ph: number;
-      try {
-        const shot = await captureClip(css, k);
-        png = shot.png;
-        pw = shot.w;
-        ph = shot.h;
-      } catch {
-        const shot = await captureDesktop(css);
-        png = shot.png;
-        pw = shot.w;
-        ph = shot.h;
-      }
-      shots.push({
-        png,
-        path: "",
-        x: note.x,
-        y: note.y,
-        w: note.w,
-        h: note.h,
-        px_w: pw,
-        px_h: ph,
-        overview: false,
-      });
+    } finally {
+      restore();
     }
-  } finally {
-    restore();
-    els.forEach((el, i) => (el.style.visibility = prev[i] ?? ""));
-  }
+  };
+  await withCaptureMode(shootTiles, hide.filter(Boolean));
   if (!shots.length) return null;
 
   const covers =

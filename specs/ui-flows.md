@@ -194,8 +194,16 @@ out.
 - Window size/position/maximized state persist.
 - Closing the window with unsaved changes → same Save/Discard/Cancel guard.
 - With Sync github on, closing hides the window and runs one last sync before the
-  app exits ([`app-state.md`](app-state.md) §6). Its status chip sits at the bottom
-  left; a merge conflict opens the "Pick a version" card.
+  app exits ([`app-state.md`](app-state.md) §6). Its status shows in the activity
+  indicator (below); a merge conflict opens the "Pick a version" card.
+- **Activity indicator** — first of the tools left of the Quick question field, on
+  Home and in notes. Invisible while nothing runs. Work that takes over 0.6 s (AI
+  answers in cards, Brief writing and quiz marking, exports, Sync github) shows a thin
+  ring around the newest task's icon, filling when progress is known, with a count when
+  several run. Something that finished after more than 4 s leaves an accent dot; a
+  failure leaves an amber dot. Click: the list (title, state or progress, reason when
+  it failed); a row opens its card, the exported file in Explorer, or Settings; × removes
+  a finished row. Finished rows leave after 10 minutes; failed ones stay until removed.
 - Global search entry point: Ctrl+Shift+F anywhere → [`search.md`](search.md).
 
 ---
@@ -222,8 +230,8 @@ is present, otherwise a plain placeholder.
 
 **Yes, set it up** writes the bundled `tum-aerospace` preset into the chosen
 folder (default `%USERPROFILE%\TUM`): a notebook for each first-semester lecture
-at `Lectures/<course>`, a `Material` folder inside each notebook for lecture
-PDFs, and `Exercises/<course>`. Existing files are kept, including a
+at `Lectures/<course>` and `Exercises/<course>`. (Older versions also made a
+`Material` folder in each notebook; existing ones are left as they are.) Existing files are kept, including a
 `.notebook_data` that is already there. Each of those notebooks (new or already
 present) is added to Home, and its cover is applied as the folder icon. The card
 then lists what was created. **No** records the answer and creates nothing.
@@ -241,9 +249,9 @@ come from the example setup's artwork; confirm the rights before a customer buil
 
 ## 6. Moodle course browser
 
-In a notebook, a **Moodle** button sits beside Ask when Settings → Study has the course browser on (`moodle_enabled`). If that value is missing from settings, the button also shows when the notebook path contains a `Lectures` folder, a `Material` folder is next to the notes, or `localStorage` `paperlike-moodle` is `1`.
+In a notebook, a **Moodle** button sits beside Ask when Settings → Study has the course browser on (`moodle_enabled`). If that value is missing from settings, the button also shows when the notebook path contains a `Lectures` folder or `localStorage` `paperlike-moodle` is `1`.
 
-The pane docks on the right, about 46% of the notebook. Sign in inside the pane, including two-factor prompts on `tum.de` and `aai.dfn.de`. Other links open in the system browser. A saved course opens directly; otherwise a confident name match (notebook "Mechanics 1" with "Engineering Mechanics I – Statics") opens and is stored on the notebook. The current week section is expanded. PDFs save into `Material` without overwriting, and **Insert into note** places the file on the canvas.
+The pane docks on the right, about 46% of the notebook. Sign in inside the pane, including two-factor prompts on `tum.de` and `aai.dfn.de`. Other links open in the system browser. A saved course opens directly; otherwise a confident name match (notebook "Mechanics 1" with "Engineering Mechanics I – Statics") opens and is stored on the notebook. The current week section is expanded. Nothing is saved next to the notes: a downloaded PDF or picture goes into the app's media store (`%LOCALAPPDATA%\Paperlike\cache\media`, by content key) and the note embeds it when it is added. **Add to note** (on a file page, or by dragging a file onto the note) places it on the canvas at once. A normal download shows "Downloaded … · Add to note" and joins **Recent downloads** (history button in the pane's bar): downloads from the last 14 days not yet added, newest first.
 
 ## 7. Analyze (screen area)
 
@@ -257,7 +265,9 @@ the capture and an empty field ("Ask {model} about this area…"); the image goe
 the first question typed. **Recapture** in the card footer captures the same area
 again and re-asks the preset prompt, or for Custom the first question. The picture
 is the open page as it is painted — folds, type and ink included — at about 175 dpi
-and never coarser than the screen. If that capture fails, the same rectangle of
+and never coarser than the screen. App chrome that can float over the note (minimap,
+zoom chip, cards and their outlines, menus, toasts, selection handles, the caret) is
+hidden while the picture is taken (`body.capturing`). If that capture fails, the same rectangle of
 the screen is used.
 
 ## 8. Checklist and note-list auto-hide
@@ -293,3 +303,59 @@ history with their area, image and place, so reopening puts them back and Recapt
 **Moving the note while selecting.** With the Analyze overlay up, the wheel scrolls and
 Ctrl+wheel zooms the note underneath, and a right or middle drag pans it, so the area can be
 framed without leaving the overlay. Cards and outlines are hidden while selecting.
+
+---
+
+## 9. Gemini Notebook pane
+
+Study → Gemini Notebook opens a pane on `notebook.google.com` (the same Google
+sign-in as the other chat panes). A row above the page sends the open note
+(**Add notes**), every note in that Paperlike notebook up to 50 (**Add course**),
+or a course question (**Explain**, **Method**, **Practice**). **To note** puts the
+last answer on the page. **Save method** appends it to a Methods note. **Listen**
+reads the Audio Overview options the page is showing and starts one; when it
+finishes, the audio is downloaded into the note that was open. Finished
+overviews already in that Gemini notebook are listed under **Already made**;
+choosing one downloads it into the open note without generating another. Closing the app
+(or the pane) while it generates does not drop it: the next launch opens the
+pane, downloads the overview, and writes the chip into that same note, even if
+another note is on screen. Cancel on the activity row is what forgets it. If
+that note was deleted, the row adds the audio to the note that is open instead. **Show source**
+opens the PDF named by the last citation, in the open note. **Cards** asks for
+eight cards and opens them in the quiz desk. **Link** stores the open Gemini
+notebook on this Paperlike notebook and reopens it next time.
+
+The row shows **Add notes, Explain, Method, Listen, To note** and a **More** menu
+(Add course, Practice, Show source, Cards, Save method, Link, the answer language).
+Link also offers "also *<the other notebook of the course>*" (Lectures and Exercises
+share a course name) so both use one Gemini notebook, and **Add course** then sends
+the notes of both. The pane keeps its own width, apart from Ask and Calendar.
+
+In the Moodle pane, each file on the course page has an **As source** pill beside **Add to note**, and a download's banner and each row of its Recent list have **Add as source** (**As source** in the list): it opens the Study pane if it is closed, waits for one of your Gemini notebooks, and sends that file; one that is already in the notebook is not sent again. **Add source** lists the PDFs downloaded in the Moodle pane in the last 14 days (`moodleLog.ts`), each with **Add** or "Added ✓" (its content is already in the notebook, from an earlier source or a lecture PDF in a note), and **Add all new**. A long send (Add course) goes note by note: the activity row shows "3 / 8 · Week 5", **Cancel** stops after the file it is on, and what was sent before a failure or a Cancel stays counted.
+
+**Remembering where you were.** The Gemini notebook and the tab and source open in it are
+saved on the Paperlike notebook (`.notebook_data`) automatically, not only by Link, and the
+pane goes back there when it opens, when you switch to a note of another course, and once
+after a Google sign-in. If the saved notebook belongs to another Google account a line says so
+and the link is kept. The Google account last used in the pane (its address, read from the
+page's account button) is remembered on this PC only, never in a notebook; when the pane opens on
+another account, it goes back to that one (`authuser=<address>`, which stays right when the order
+of signed-in accounts changes).
+
+**A changed note replaces its old sources.** Each note is sent as a PDF only, under one name
+(`<notebook> - <title>.pdf`, so a "Week 5" in Lectures and one in Exercises do not replace each other): a Gemini notebook counts every file as a source, so there is no Markdown copy (an old one is deleted the next time the note is sent) and no separate copy of the lecture PDFs on its page, which the note's PDF already shows with your writing on them. Lecture PDFs themselves go in with **Add source** (Moodle downloads). When a note has changed,
+its old source is deleted in the notebook first (a note counts as changed when its own file changed since it was sent, so an unchanged note is not even exported; Chrome stamps the time into every PDF, which makes the PDF's bytes useless for that). Everything that is new goes up in batches of 10, so the source count stays flat (the free
+plan allows 50); a lecture PDF that is already there is never sent twice. Failures are
+logged (what failed and where, never page text) and the activity row's **Details** opens the
+log (`cache\gnb\log.txt`).
+
+**Menus and dialogs over the panes.** The pages in the Ask, Calendar, Study and Moodle panes are native
+views, which draw over anything the app draws beneath them. While any popup, menu or dialog is open
+(the quick-question history and model list, the Study menu, the activity list, context menus, every
+dialog) the pages that popup lies over (every page, for a dialog over the whole window) are moved off screen (not resized or hidden, so a step the app is driving in one, such as an upload, goes on unaffected) and come back where they were when the last one closes
+(`nativeCover.ts`, `native_views_cover`).
+
+Right-click a selection (or a selected area): **Explain from course**, **Learn
+this method**. They open the pane and send that text. The answer language is the
+chip on the row, edited under Settings → Study with About me. Nothing is sent
+until one of these buttons is pressed.

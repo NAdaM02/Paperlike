@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { MediaInfo } from "./media";
 
 export type HomeTile = {
   kind: string;
@@ -70,6 +71,10 @@ export type Settings = {
   /** Sync github. Off by default. */
   git_sync?: boolean;
   git_sync_dir?: string | null;
+  /** Keep a PDF of each changed note in the synced folder. */
+  pdf_copies?: boolean;
+  /** Those PDFs include the lecture slides (off: only the note's own writing and drawing). */
+  pdf_copies_slides?: boolean;
   /** Absolute path of the checklist .md file. Missing → AppData checklist.md. */
   checklist_path?: string | null;
   /** Windows Ink. Off treats the pen like a mouse. Missing means on. */
@@ -137,6 +142,7 @@ export type NotebookInfo = {
   cover_png_base64?: string | null;
   notes: NoteListItem[];
   separators: Separators;
+  gemini_notebook_url?: string | null;
 };
 
 export type Run = {
@@ -332,6 +338,8 @@ export type FileObject = {
   size: number;
   width: number;
   height: number;
+  /** Audio only. The card is a short bar until expanded. Omitted when open. */
+  collapsed?: boolean;
 };
 
 export type CanvasObject = TextObject | ImageObject | DrawingObject | GroupObject | PdfObject | FileObject;
@@ -397,13 +405,12 @@ export type NotePayload = {
   created: string;
   modified: string;
   doc: NoteDocument;
-  media_b64: Record<string, string>;
+  /** Media the note uses, by content key; bytes load by URL (media.ts). */
+  media: Record<string, MediaInfo>;
   /** Written by a newer Paperlike: shown, never edited or saved. */
   read_only?: boolean;
   /** Objects this version cannot show; passed back untouched on save. */
   unknown_objects?: unknown[];
-  /** Save only: files already in the note on disk that were not resent in media_b64. */
-  media_keep?: string[];
 };
 
 export type DetectedItem = {
@@ -420,6 +427,9 @@ export type SearchHit = {
   notebook_path?: string | null;
   snippet: string;
   score: number;
+  /** The hit is on a lecture PDF page of the note: that PDF's media key and the page. */
+  pdf_key?: string | null;
+  pdf_page?: number | null;
 };
 
 export type NotebookUiState = {
@@ -427,9 +437,13 @@ export type NotebookUiState = {
   sidebar_width: number;
   sidebar_collapsed: boolean;
   last_note?: string | null;
+  /** Where each note was last looked at: name without .note -> [pan x, pan y, zoom]. */
+  cams?: Record<string, [number, number, number]>;
+  last_export_dir?: string | null;
 };
 
 export const api = {
+  setNotebookView: (path: string, note: string, cam: [number, number, number]) => invoke<void>("set_notebook_view", { path, note, cam }),
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke("save_settings", { settings }),
   gitSyncStatus: () => invoke<GitSyncStatus>("git_sync_status"),
@@ -437,15 +451,13 @@ export const api = {
   gitSyncNoteClosed: (path: string) => invoke("git_sync_note_closed", { path }),
   gitSyncOnExit: () => invoke<GitSyncStatus>("git_sync_on_exit"),
   gitSyncRun: () => invoke<GitSyncStatus>("git_sync_run"),
+  gitSyncUndoBig: () => invoke<GitSyncStatus>("git_sync_undo_big"),
   /** Wire format is still JSON; Rust reads/writes the Markdown file. */
   checklistLoad: () => invoke<string>("checklist_load"),
   checklistSave: (json: string) => invoke<void>("checklist_save", { json }),
   gitSyncCheck: (folder: string) => invoke<GitSyncCheck>("git_sync_check", { folder }),
   gitSyncResolve: (path: string, keep: "mine" | "theirs") =>
     invoke<GitSyncStatus>("git_sync_resolve", { path, keep }),
-  readLocalFile: (path: string) => invoke<{ name: string; size: number; b64: string }>("read_local_file", { path }),
-  openAttachment: (name: string, b64: string) => invoke<{ how: "opened" | "shown" }>("open_attachment", { name, b64 }),
-  saveAttachment: (dest: string, b64: string) => invoke<void>("save_attachment", { dest, b64 }),
   licensePrice: () => invoke<string>("license_price"),
   licenseStatus: () =>
     invoke<{ kind: string; days_left: number | null; secs_left: number | null; read_only: boolean; transfers_left: number | null }>("license_status"),
@@ -453,6 +465,7 @@ export const api = {
     invoke<{ kind: string; days_left: number | null; secs_left: number | null; read_only: boolean; transfers_left: number | null }>("license_refresh", { key }),
   licenseTransfer: (key: string) => invoke("license_transfer", { key }),
   feedbackSend: (body: string) => invoke("feedback_send", { body }),
+  feedbackDetails: () => invoke<string>("feedback_details"),
   feedbackReply: (threadId: string, body: string) => invoke("feedback_reply", { threadId, body }),
   feedbackList: () => invoke<{ threads: { id: string; body: string; created: number; unseen?: boolean; replies: { body: string; at: number; author?: string }[] }[] }>("feedback_list"),
   feedbackSeen: (threadId: string) => invoke("feedback_seen", { threadId }),
@@ -475,9 +488,8 @@ export const api = {
     invoke<string>("rename_note", { path, newTitle }),
   deleteNote: (path: string) => invoke("delete_note", { path }),
   loadNote: (path: string) => invoke<NotePayload>("load_note", { path }),
-  saveNote: (payload: NotePayload) => invoke<NotePayload>("save_note", { payload }),
-  /** Saves and returns only the file facts, not the whole note again. */
-  saveNoteInfo: (payload: NotePayload) =>
+  /** Saves the note (media is copied from where the store has it) and returns the file facts. */
+  saveNote: (payload: NotePayload) =>
     invoke<Pick<NotePayload, "path" | "title" | "empty_named" | "created" | "modified">>("save_note_info", { payload }),
   addTodayTitle: (path: string, format?: string) =>
     invoke<string>("add_today_title", { path, format: format ?? null }),
@@ -505,6 +517,8 @@ export const api = {
     exportDate: boolean;
     geometryBlock: boolean;
   }) => invoke("export_notes_merged", { args }),
+  cancelExport: () => invoke<void>("cancel_export"),
+  pathsExist: (paths: string[]) => invoke<string[]>("paths_exist", { paths }),
   searchGlobal: (query: string) => invoke<SearchHit[]>("search_global", { query }),
   createNotebook: (parent: string, name: string) =>
     invoke<string>("create_notebook", { parent, name }),
@@ -524,9 +538,9 @@ export const api = {
   classifyPaths: (paths: string[]) =>
     invoke<{ path: string; kind: string }[]>("classify_paths", { paths }),
   createBlankNote: () => invoke<string>("create_blank_note"),
-  saveBriefBundle: (title: string, body: string) =>
-    invoke<string>("save_brief_bundle", { title, body }),
   revealPath: (path: string) => invoke("reveal_path", { path }),
+  /** Opens an exported PDF or Markdown file in its app. */
+  openExported: (path: string) => invoke<void>("open_exported", { path }),
   writeSummaryPdf: (title: string, body: string, dest: string) =>
     invoke("write_summary_pdf", { title, body, dest }),
   /** True when the pane was just created and is still loading. */
@@ -545,11 +559,54 @@ export const api = {
   assistantFocus: (host: string) => invoke("assistant_focus", { host }),
   assistantNav: (host: string, action: "back" | "forward" | "reload" | "new") =>
     invoke("assistant_nav", { host, action }),
-  assistantAttach: (host: string, notePaths: string[], text: string) =>
-    invoke<AttachResult>("assistant_attach", { host, notePaths, text }),
+  /** Attaches the notes, types the text and, with `send`, sends it (only when every file attached). */
+  assistantAttach: (host: string, notePaths: string[], text: string, send = false) =>
+    invoke<AttachResult>("assistant_attach", { host, notePaths, text, send }),
   gifSearch: (query: string) => invoke<GifHit[]>("gif_search", { query }),
-  gifFetch: (url: string) => invoke<{ b64: string }>("gif_fetch", { url }),
+  /** Downloads a GIF into the media store. */
+  gifFetch: (url: string) => invoke<import("./media").Imported>("gif_fetch", { url }),
   assistantOpen: (host: string, url: string) => invoke("assistant_open", { host, url }),
+  assistantSelection: (host: string) => invoke<string>("assistant_selection", { host }),
+  gnbState: () =>
+    invoke<{ open: boolean; id?: string | null; title?: string | null; url?: string | null; signedOut?: boolean; tab?: string | null; source?: string | null; broken?: boolean; account?: string | null }>("gnb_state"),
+  gnbAddNotes: (notePaths: string[]) =>
+    invoke<{ uploaded: number; replaced: number; skipped: number; notice?: string | null; cancelled?: boolean }>("gnb_add_notes", { notePaths }),
+  gnbAddMedia: (items: { key: string; name: string }[]) =>
+    invoke<{ uploaded: number; replaced: number; skipped: number; notice?: string | null; cancelled?: boolean }>("gnb_add_media", { items }),
+  gnbAdded: (keys: string[]) => invoke<string[]>("gnb_added", { keys }),
+  gnbCancel: () => invoke<void>("gnb_cancel"),
+  gnbAsk: (text: string) => invoke<void>("gnb_ask", { text }),
+  gnbReply: () => invoke<{ count: number; busy: boolean; done: boolean }>("gnb_reply"),
+  gnbLastAnswer: () => invoke<string>("gnb_last_answer"),
+  /** Saves the open Gemini Notebook onto the Paperlike notebook that holds this note. */
+  gnbRemember: (notePath: string, also?: boolean) => invoke<{ url: string; title?: string | null }>("gnb_remember", { notePath, also }),
+  gnbLinked: (notePath: string) => invoke<{ url?: string | null }>("gnb_linked", { notePath }),
+  gnbOpenLinked: (notePath: string, account?: string | null) => invoke<void>("gnb_open_linked", { notePath, account }),
+  gnbGotoList: (account: string) => invoke<void>("gnb_goto_list", { account }),
+  gnbSync: (notePath: string) => invoke<boolean>("gnb_sync", { notePath }),
+  gnbLog: (line: string) => invoke<string>("gnb_log", { line }),
+  gnbSibling: (notePath: string) => invoke<{ name: string; path: string; linked: boolean } | null>("gnb_sibling", { notePath }),
+  /** Starts an Audio Overview. `focus` is the short line in the customize box, not a script. */
+  gnbListen: (focus: string) => invoke<void>("gnb_listen", { focus }),
+  gnbAudioTitles: () => invoke<string[]>("gnb_audio_titles"),
+  /** Finished Audio Overviews already in the open Gemini notebook. */
+  gnbAudioReady: () => invoke<string[]>("gnb_audio_ready"),
+  gnbPodcastReady: (known: string[]) => invoke<string | null>("gnb_podcast_ready", { known }),
+  gnbPodcastDownload: (title: string) => invoke<void>("gnb_podcast_download", { title }),
+  gnbAudioOptions: () =>
+    invoke<{
+      ok: boolean;
+      groups: { kind: string; index: number; label: string; items?: { label: string; checked: boolean; k: number }[]; value?: string }[];
+    }>("gnb_audio_options"),
+  gnbAudioSet: (kind: string, index: number, k: number) => invoke<void>("gnb_audio_set", { kind, index, k }),
+  gnbAudioChoose: (index: number, k: number) => invoke<void>("gnb_audio_choose", { index, k }),
+  gnbAudioMenu: (index: number) => invoke<{ k: number; label: string }[]>("gnb_audio_menu", { index }),
+  gnbAudioPick: (k: number) => invoke<void>("gnb_audio_pick", { k }),
+  gnbAudioGenerate: (focus: string) => invoke<void>("gnb_audio_generate", { focus }),
+  /** Clicks the last citation and returns the file name the viewer shows. */
+  gnbShowSource: () => invoke<string>("gnb_show_source"),
+  /** Open this Gemini notebook in the pane (the pane must already be open). */
+  gnbGo: (url: string) => invoke<void>("gnb_go", { url }),
   quickAsk: (
     id: number,
     host: string,
@@ -577,17 +634,16 @@ export const api = {
   stageAnalyzePng: (pngB64: string) => invoke<string>("stage_analyze_png", { pngB64 }),
   renderNoteArea: (args: {
     objects: unknown[];
-    media: Record<string, string>;
-    mediaLens: Record<string, number>;
     x: number;
     y: number;
     w: number;
     h: number;
     dpi?: number;
     noteKey?: string;
+    /** Fail when the page renderer is missing instead of using the built-in one. */
+    engineOnly?: boolean;
   }) =>
     invoke<{
-      missing: string[];
       shots: { path: string; png_b64: string; x: number; y: number; w: number; h: number; px_w: number; px_h: number; overview: boolean }[];
       map_path: string | null;
     }>("render_note_area", { args }),
@@ -604,7 +660,7 @@ export const api = {
 /** Reply of a background chat question, streamed; `error` ends it (`signin`, `nobox`, `noreply`, …). */
 export type QuickEvent = { id: number; text: string; done: boolean; error: string | null; url: string | null; thinking?: string | null };
 
-export type AttachResult = { files: string[]; found_box: boolean; attached: boolean };
+export type AttachResult = { files: string[]; found_box: boolean; attached: boolean; sent: boolean; notice?: string | null };
 
 /** Sent by the pane's browser: page loads, and what the attach script managed. */
 export type AssistantEvent = { host: string; kind: "loading" | "loaded"; detail: string };

@@ -486,6 +486,15 @@ fn note_to_md(note: &NoteFile, title: &str, opts: &ExportOptions) -> Result<Stri
                     pdf.id
                 ));
                 out.push_str(&format!("PDF, pages {pages}.\n\n"));
+                // The slides' own text, so the file reads without the PDF beside it.
+                if let Some(bytes) = note.media.get(&pdf.media) {
+                    let texts = crate::pdftext::page_texts(&pdf.media, bytes);
+                    for n in &pdf.pages {
+                        if let Some(t) = texts.get(n).filter(|t| !t.is_empty()) {
+                            out.push_str(&format!("#### PDF page {n}\n\n{t}\n\n"));
+                        }
+                    }
+                }
                 let (w, h) = pdf.size();
                 prev.push(RelTarget {
                     id,
@@ -3531,8 +3540,23 @@ fn empty_pagination_bbox(sheet: Sheet) -> (f64, f64, f64, f64) {
     (0.0, 0.0, sheet.content_w(), (first_span - 1.0).max(1.0))
 }
 
-/// Compute locked page rects for PDF Preview. Must match `export_pdf`.
+/// Sheet size in DIP (96 dpi). Portrait A4, or landscape when the note asks for it.
+pub fn sheet_dip(note: &NoteFile) -> (f64, f64) {
+    let sheet = Sheet::of(note);
+    (sheet.w, sheet.h)
+}
+
+pub const EXPORT_MARGIN_DIP: f64 = MARGIN_DIP;
+pub const EXPORT_TITLE_BLOCK_DIP: f64 = TITLE_BLOCK_DIP;
+
+/// Compute locked page rects for PDF Preview. Must match `export_pdf` with a title.
 pub fn compute_pages(note: &NoteFile) -> Vec<PageRect> {
+    layout_pages(note, true)
+}
+
+/// Page rectangles. `with_title` reserves the title band on the first page, the same
+/// switch `export_pdf` uses when a title header is set.
+pub fn layout_pages(note: &NoteFile, with_title: bool) -> Vec<PageRect> {
     let sheet = Sheet::of(note);
     let mut slot_rects: HashMap<(String, usize), [f64; 4]> = HashMap::new();
     for obj in &note.doc.canvas.objects {
@@ -3542,7 +3566,7 @@ pub fn compute_pages(note: &NoteFile) -> Vec<PageRect> {
             }
         }
     }
-    note_pages(note, sheet, true)
+    note_pages(note, sheet, with_title)
         .into_iter()
         .map(|p| PageRect {
             ids: p.only.as_ref().map(|f| {
@@ -3730,6 +3754,36 @@ mod tests {
             "pages": pages, "aspects": aspects, "layout": "stack", "pageWidth": width, "gap": 14.0
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn markdown_carries_the_text_of_an_embedded_pdf() {
+        let bytes = crate::pdftext::tests::pdf_with_pages(&["Support reactions first", "Cut the beam at x"]);
+        let key = format!("media/{:016x}.pdf", 0xabcd_0000_0000_0000u64 + std::process::id() as u64);
+        let mut note = NoteFile::new_empty();
+        let pdf: crate::note::PdfObject = serde_json::from_value(serde_json::json!({
+            "id": "p1", "x": 0.0, "y": 0.0, "z": 1, "media": key, "pages": [1, 2],
+            "aspects": [1.4, 1.4], "layout": "stack", "pageWidth": 600.0, "gap": 14.0
+        }))
+        .unwrap();
+        note.doc.canvas.objects.push(CanvasObject::Pdf(pdf));
+        note.media.insert(key.clone(), bytes);
+        let opts = ExportOptions { format: "md".into(), page_numbers: false, title_header: None, export_date: false, geometry_block: false };
+        let md = note_to_md(&note, "Lecture", &opts).unwrap();
+        assert!(md.contains("#### PDF page 1"), "{md}");
+        assert!(md.contains("Support reactions first"));
+        assert!(md.contains("#### PDF page 2") && md.contains("Cut the beam at x"));
+        // A page the object does not show is left out.
+        note.doc.canvas.objects.clear();
+        let pdf: crate::note::PdfObject = serde_json::from_value(serde_json::json!({
+            "id": "p2", "x": 0.0, "y": 0.0, "z": 1, "media": key, "pages": [2],
+            "aspects": [1.4], "layout": "stack", "pageWidth": 600.0, "gap": 14.0
+        }))
+        .unwrap();
+        note.doc.canvas.objects.push(CanvasObject::Pdf(pdf));
+        let md = note_to_md(&note, "Lecture", &opts).unwrap();
+        assert!(!md.contains("Support reactions first") && md.contains("Cut the beam at x"));
+        let _ = std::fs::remove_file(crate::state::cache_dir("pdftext").join(format!("{}.json", &key[6..22])));
     }
 
     #[test]

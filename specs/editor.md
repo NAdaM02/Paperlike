@@ -224,7 +224,17 @@ over only the styles that were actually set, never the plain default font or col
   downwards. Files over 100 MB and folders are refused with a toast.
 - A chip shows a page icon with the extension, the file name (ellipsis when long)
   and the size. It moves, selects, locks, copies and deletes like an image; it
-  can't be resized.
+  can't be resized. An audio file (mp3, m4a, wav, ogg, aac, flac, opus) is a
+  shorter chip with one layout at every size: the waveform mark and name on top,
+  and below them a small play button, the current time, a progress bar and the
+  total time; everything scales with the card (designed at 280×72, smallest
+  100×28) and nothing is dropped when it is small. The corner changes width and
+  height freely, never taller than half the width (Alt keeps the ratio). The played part of the bar is a faint purple. ⋮ and right-click open
+  the object menu, with Play and Collapse at the top. Collapsed, the card is one
+  56×28 control: two squares sharing an edge, expand and play, with the same
+  purple fill for how far it has played. Playback keeps going. Pressing the
+  player does not drag the chip.
+  Chips saved at the old 96px height show at the smaller size until resized.
 - **Double-click** or right-click → **Open** opens the file in its default app.
   The app gets a copy in `%TEMP%\Paperlike open files` (cleared at the next
   start); edits made there don't flow back into the note. Programs and scripts
@@ -252,6 +262,12 @@ ink on dark paper at the moment of drawing.
 Colour and width changes restyle drawings that are selected. Changing the width
 does not restyle the last stroke unless it is selected. The Last button applies
 the current colour and width to the last stroke.
+
+**Tool wheel** (right-click, then left-click): eight places 45° apart, clockwise from the top:
+Select, Draw (pen), Delete (the same as pressing Delete: the selection goes, locked objects
+stay), Increase size, Arrow, Decrease size, Line, Lasso. The size steps move the current pen
+or marker one width preset and leave the wheel open for another press. The empty middle
+opens the tool's settings. The other tools (marker, eraser, rectangle, ellipse, …) stay on the Draw ribbon.
 Tool keys only fire while no text field/window has focus; choosing a draw tool by
 key opens the Draw ribbon. Choosing any Draw tool switches the canvas out of text
 mode; Esc or choosing Select returns. Pen and marker colour/width and eraser
@@ -383,3 +399,16 @@ like joined PDF pages, top to bottom under the top one, all at its width, 14 DIP
 share a `join` id. Clicking one selects the set; they move, copy and delete together, and the
 corner of any of them resizes them all. **Separate images** lets them go again, each where it
 sits. Pasted joined pictures get a join id of their own.
+
+## Measured
+
+**A heavy note, Rust side** (release build, 2026-11-27; `note::tests::large_note_times`, run with
+`cargo test --lib --release large_note_times -- --ignored --nocapture`): a 200-page PDF, 2,000 strokes,
+300 text windows and 50 images (2,351 objects, 10 MB file). First save 71 ms, saving again 71 ms,
+reading `note.json` 32 ms, indexing the media 1.3 ms. Opening and saving are not where a heavy note
+is slow.
+
+**Not measured yet:** the editor's frame rate while panning and zooming that note, and the renderer's
+memory. `dev-tools/perf/large-note.mjs` records both (`ipc` times what the editor asks Rust for;
+`frames` samples frame times while you pan); the generated note is left in
+`%TEMP%\paperlike-perf\large.note`. Put the numbers here when they are in.

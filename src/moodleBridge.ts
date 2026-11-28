@@ -13,16 +13,18 @@ export function releaseMoodleHold() {
   holdWebview = false;
 }
 
-/** The open notebook registers this so a floating Moodle window can still insert a PDF. */
-let insertPdf: ((path: string) => void) | null = null;
+import type { Imported } from "./media";
 
-export function setMoodlePdfInserter(fn: ((path: string) => void) | null) {
-  insertPdf = fn;
+/** The open notebook registers this so a floating Moodle window can still add a file. */
+let insertFile: ((file: Imported) => void) | null = null;
+
+export function setMoodleFileInserter(fn: ((file: Imported) => void) | null) {
+  insertFile = fn;
 }
 
-export function insertMoodlePdf(path: string): boolean {
-  if (!insertPdf) return false;
-  insertPdf(path);
+export function insertMoodleFile(file: Imported): boolean {
+  if (!insertFile) return false;
+  insertFile(file);
   return true;
 }
 
@@ -42,7 +44,8 @@ type DragSession = {
   dropped: boolean;
   pages: number;
   aspect: number;
-  file: string | null;
+  /** The downloaded file, by media key, once it arrived. */
+  file: Imported | null;
 };
 
 let drag: DragSession | null = null;
@@ -101,14 +104,14 @@ export function shapeMoodleDrag(token: number, pages: number, aspect: number) {
  * A finished download. True when this token belongs to a drag (held or ignored).
  * False when the caller should insert the file itself (Add to note).
  */
-export function acceptMoodleDragFile(token: number, path: string): boolean {
+export function acceptMoodleDragFile(token: number, file: Imported): boolean {
   if (token <= 0) return false;
   if (cancelled.has(token)) {
     cancelled.delete(token);
     return true;
   }
   if (!drag || drag.token !== token) return false;
-  drag = { ...drag, file: path };
+  drag = { ...drag, file };
   notifyDrag();
   return true;
 }
