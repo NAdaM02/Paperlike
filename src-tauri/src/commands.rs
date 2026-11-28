@@ -1284,8 +1284,8 @@ fn assistant_url(host: &str) -> &'static str {
 }
 
 /// The pane pages that are on screen right now, with where they are, while a popup covers them.
-static COVERED: std::sync::Mutex<(usize, Vec<(String, tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)>)> =
-    std::sync::Mutex::new((0, Vec::new()));
+type CoveredViews = (usize, Vec<(String, tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)>);
+static COVERED: std::sync::Mutex<CoveredViews> = std::sync::Mutex::new((0, Vec::new()));
 
 /// A popup, menu or dialog drawn by the app lies under the panes' native pages (Ask, Calendar, Study,
 /// Moodle), which draw over anything beneath them. While one is open (`on`), the pages it lies over
@@ -1607,7 +1607,10 @@ fn export_caught(note: &NoteFile, title: &str, dest: &Path, format: &str) -> Res
 }
 
 /// The files a note set stages for a chat, plus a notice when a PDF was left out.
-pub(crate) fn stage_notes(note_paths: &[String]) -> Result<(Vec<(PathBuf, String)>, Option<String>), String> {
+/// The staged files (path and the name a reader sees) and a notice when something was left out.
+pub(crate) type StagedNotes = (Vec<(PathBuf, String)>, Option<String>);
+
+pub(crate) fn stage_notes(note_paths: &[String]) -> Result<StagedNotes, String> {
     stage_attachments_with(note_paths, false).map(|s| (s.paths.into_iter().zip(s.names).collect(), s.notice))
 }
 
