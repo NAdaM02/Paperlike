@@ -155,6 +155,27 @@ pub fn clear_moodle_totp(paths: &AppPaths) -> Result<(), String> {
     Ok(())
 }
 
+fn gemini_account_path(paths: &AppPaths) -> PathBuf {
+    paths.root.join("gemini_account.dpapi")
+}
+
+/// The Google account last used in the Study pane (its address), encrypted for this Windows user like
+/// the Moodle sign-in. The Google login itself stays in the pane's own browser profile; this only
+/// says which of the signed-in accounts to use, so the pane opens on it.
+pub fn save_gemini_account(paths: &AppPaths, account: &str) -> Result<(), String> {
+    paths.ensure().map_err(|e| e.to_string())?;
+    let sealed = dpapi_protect(account.trim().as_bytes())?;
+    atomic_write(&gemini_account_path(paths), &sealed)
+}
+
+pub fn load_gemini_account(paths: &AppPaths) -> Option<String> {
+    let sealed = fs::read(gemini_account_path(paths)).ok()?;
+    let plain = dpapi_unprotect(&sealed).ok()?;
+    let account = String::from_utf8(plain).ok()?;
+    let account = account.trim();
+    (account.contains('@') && !account.contains(char::is_whitespace)).then(|| account.to_string())
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("dpapi.tmp");
     fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
@@ -277,5 +298,33 @@ mod tests {
         assert!(!failures_path(&paths).exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod gemini_account_tests {
+    use super::*;
+
+    #[test]
+    fn the_account_is_sealed_on_disk_and_read_back() {
+        let root = std::env::temp_dir().join(format!("pl-acct-{}", std::process::id()));
+        let paths = AppPaths {
+            root: root.clone(),
+            settings: root.join("s.json"),
+            home: root.join("h.json"),
+            ignored: root.join("i.json"),
+            ui_state: root.join("u.json"),
+            icons: root.join("icons"),
+            recovery: root.join("rec"),
+            backups: root.join("bak"),
+            index: root.join("index"),
+        };
+        assert_eq!(load_gemini_account(&paths), None);
+        save_gemini_account(&paths, "  me@mytum.de ").unwrap();
+        assert_eq!(load_gemini_account(&paths).as_deref(), Some("me@mytum.de"));
+        // What is on disk is not the address.
+        let raw = fs::read(gemini_account_path(&paths)).unwrap();
+        assert!(!raw.windows(5).any(|w| w == b"mytum"));
+        let _ = fs::remove_dir_all(root);
     }
 }

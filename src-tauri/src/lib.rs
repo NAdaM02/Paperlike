@@ -247,6 +247,8 @@ pub fn run() {
             gnotebook::gnb_last_answer,
             gnotebook::gnb_sync,
             gnotebook::gnb_goto_list,
+            gnotebook::gnb_set_account,
+            gnotebook::gnb_account,
             gnotebook::gnb_log,
             gnotebook::gnb_sibling,
             gnb_podcast::gnb_audio_titles,

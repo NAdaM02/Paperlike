@@ -690,6 +690,29 @@ pub(crate) fn with_account(url: &str, account: Option<&str>) -> String {
     }
 }
 
+/// Where the Study pane starts: Gemini Notebook's list, as the account used last (kept encrypted
+/// on this PC) when there is one, so it opens on that account instead of Google's default.
+pub(crate) fn start_url() -> String {
+    let account = crate::secret_store::load_gemini_account(&crate::state::AppPaths::resolve());
+    with_account("https://notebook.google.com/", account.as_deref())
+}
+
+/// The Google account the pane is signed in with now, remembered for the next start.
+#[tauri::command]
+pub fn gnb_set_account(account: String) -> Result<(), String> {
+    let paths = crate::state::AppPaths::resolve();
+    if crate::secret_store::load_gemini_account(&paths).as_deref() == Some(account.trim()) {
+        return Ok(());
+    }
+    crate::secret_store::save_gemini_account(&paths, &account)
+}
+
+/// The remembered account, if any.
+#[tauri::command]
+pub fn gnb_account() -> Option<String> {
+    crate::secret_store::load_gemini_account(&crate::state::AppPaths::resolve())
+}
+
 /// Opens the Gemini Notebook list for `account` (the one used last), so the pane starts on the
 /// right Google account instead of the default one.
 #[tauri::command]
@@ -716,6 +739,7 @@ pub async fn gnb_open_linked(app: tauri::AppHandle, note_path: String, account: 
         }
         pause(200).await;
     };
+    let account = account.or_else(|| crate::secret_store::load_gemini_account(&crate::state::AppPaths::resolve()));
     let parsed: url::Url = with_account(&url, account.as_deref()).parse().map_err(|e: url::ParseError| e.to_string())?;
     view.navigate(parsed).map_err(|e| e.to_string())?;
     // Back to the tab and source it was on. A miss is harmless: the notebook is open.

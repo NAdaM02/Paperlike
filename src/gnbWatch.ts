@@ -6,9 +6,9 @@ const STABLE = 3;
 
 const dirOf = (p: string) => p.replace(/[\\/][^\\/]+$/, "");
 
-/* The Google account used in the pane, kept on this PC only (never in a notebook, which is synced). */
-const ACCOUNT_KEY = "pl.gnb.account";
-const lastAccount = () => localStorage.getItem(ACCOUNT_KEY) || null;
+/* The Google account used in the pane is kept encrypted on this PC by the app (never in a notebook, which
+   is synced), and the pane opens on it. `known` is the last value this watcher saw or saved. */
+let known: string | null | undefined;
 
 /**
  * Keeps the Gemini notebook the pane shows, and where you are in it, saved on the Paperlike
@@ -29,7 +29,7 @@ export function watchGemini(notePath: () => string | undefined, say: (text: stri
 
   const restore = async (path: string) => {
     restored = true;
-    await api.gnbOpenLinked(path, lastAccount()).catch((e) => say(e instanceof Error ? e.message : String(e)));
+    await api.gnbOpenLinked(path).catch((e) => say(e instanceof Error ? e.message : String(e)));
   };
 
   const tick = async () => {
@@ -38,7 +38,8 @@ export function watchGemini(notePath: () => string | undefined, say: (text: stri
     const s = await api.gnbState().catch(() => null);
     if (!s?.open) return;
     if (s.account) {
-      const want = lastAccount();
+      if (known === undefined) known = await api.gnbAccount().catch(() => null);
+      const want = known;
       if (!accountChecked) {
         accountChecked = true;
         if (want && want !== s.account && !s.signedOut) {
@@ -49,7 +50,10 @@ export function watchGemini(notePath: () => string | undefined, say: (text: stri
           return;
         }
       }
-      if (s.account !== want) localStorage.setItem(ACCOUNT_KEY, s.account);
+      if (s.account !== want) {
+        known = s.account;
+        void api.gnbSetAccount(s.account).catch(() => {});
+      }
     }
     if (s.signedOut) {
       // After the sign-in Google lands on its list: that is where the restore happens.

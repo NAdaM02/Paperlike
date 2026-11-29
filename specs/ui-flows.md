@@ -338,8 +338,7 @@ saved on the Paperlike notebook (`.notebook_data`) automatically, not only by Li
 pane goes back there when it opens, when you switch to a note of another course, and once
 after a Google sign-in. If the saved notebook belongs to another Google account a line says so
 and the link is kept. The Google account last used in the pane (its address, read from the
-page's account button) is remembered on this PC only, never in a notebook; when the pane opens on
-another account, it goes back to that one (`authuser=<address>`, which stays right when the order
+page's account button) is remembered on this PC only, encrypted for this Windows user (`gemini_account.dpapi`, like the Moodle sign-in), never in a notebook. The Google sign-in itself stays in the pane's own browser profile. The pane starts on that account (`authuser=<address>`); if it still opens on another one, it goes back to that one (`authuser=<address>`, which stays right when the order
 of signed-in accounts changes).
 
 **A changed note replaces its old sources.** Each note is sent as a PDF only, under one name

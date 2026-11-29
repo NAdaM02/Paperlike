@@ -1424,7 +1424,7 @@ pub async fn assistant_show(
     use tauri::webview::PageLoadEvent;
     use tauri::{LogicalPosition, LogicalSize, Manager};
     let label = assistant_label(&host);
-    let url = assistant_url(&host).to_string();
+    let url = if host == "notebook" { crate::gnotebook::start_url() } else { assistant_url(&host).to_string() };
     hide_assistant(&app, &label);
     if let Some(view) = app.get_webview(&label) {
         view.set_position(LogicalPosition::new(x, y)).map_err(err_str)?;
@@ -1469,6 +1469,7 @@ pub fn assistant_nav(app: tauri::AppHandle, host: String, action: String) -> Res
         "back" => view.eval("history.back()"),
         "forward" => view.eval("history.forward()"),
         "reload" => view.reload(),
+        _ if host == "notebook" => view.navigate(crate::gnotebook::start_url().parse().map_err(|e: url::ParseError| e.to_string())?),
         _ => view.navigate(assistant_url(&host).parse().map_err(|e: url::ParseError| e.to_string())?),
     }
     .map_err(err_str)
