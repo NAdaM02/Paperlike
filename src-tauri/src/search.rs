@@ -135,6 +135,8 @@ pub fn ensure_index(paths: &AppPaths, notebook_path: &Path, extract: bool, max_p
     };
 
     let mut seen = std::collections::HashSet::new();
+    // Written back only when something changed: a search runs this on every keystroke.
+    let mut changed = !index_path.exists();
     if notebook_path.is_dir() {
         for entry in fs::read_dir(notebook_path)? {
             let entry = entry?;
@@ -154,6 +156,7 @@ pub fn ensure_index(paths: &AppPaths, notebook_path: &Path, extract: bool, max_p
                 .map(|e| e.mtime != mt || (!e.pdf_done && (extract || e.pdf_gen != gen)))
                 .unwrap_or(true);
             if stale {
+                changed = true;
                 let (pdf, pdf_done) = pdf_pages_for(&p, extract, max_pages);
                 let title = p
                     .file_stem()
@@ -189,6 +192,15 @@ pub fn ensure_index(paths: &AppPaths, notebook_path: &Path, extract: bool, max_p
             .unwrap_or_default();
         seen.insert(fname.clone());
         let mt = file_mtime(notebook_path);
+        let fresh = idx
+            .notes
+            .get(&fname)
+            .is_some_and(|e| e.mtime == mt && (e.pdf_done || (!extract && e.pdf_gen == gen)));
+        if fresh {
+            idx.notes.retain(|k, _| seen.contains(k));
+            return Ok(idx);
+        }
+        changed = true;
         let title = notebook_path
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
@@ -216,9 +228,12 @@ pub fn ensure_index(paths: &AppPaths, notebook_path: &Path, extract: bool, max_p
         );
     }
 
+    let before = idx.notes.len();
     idx.notes.retain(|k, _| seen.contains(k));
-    let json = serde_json::to_string_pretty(&idx)?;
-    atomic::atomic_write_string(&index_path, &json, false)?;
+    if changed || idx.notes.len() != before {
+        let json = serde_json::to_string(&idx)?;
+        atomic::atomic_write_string(&index_path, &json, false)?;
+    }
     Ok(idx)
 }
 
@@ -425,6 +440,40 @@ pub fn index_pdfs_in_background(app: tauri::AppHandle, home: Vec<HomeItem>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unchanged_notebook_leaves_its_index_alone() {
+        let root = std::env::temp_dir().join(format!("pl-search-quiet-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let nb = root.join("Notes");
+        fs::create_dir_all(&nb).unwrap();
+        let mut file = note::NoteFile::new_empty();
+        note::save_note(&nb.join("A.note"), &mut file).unwrap();
+        let paths = AppPaths {
+            root: root.clone(),
+            settings: root.join("s.json"),
+            home: root.join("h.json"),
+            ignored: root.join("i.json"),
+            ui_state: root.join("u.json"),
+            icons: root.join("icons"),
+            recovery: root.join("rec"),
+            backups: root.join("bak"),
+            index: root.join("index"),
+        };
+        fs::create_dir_all(&paths.index).unwrap();
+        ensure_index_for_notebook(&paths, &nb).unwrap();
+        let file_of = |p: &Path| fs::read_dir(p).unwrap().flatten().next().unwrap().path();
+        let index_file = file_of(&paths.index);
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        fs::File::options().write(true).open(&index_file).unwrap().set_modified(old).unwrap();
+        ensure_index_for_notebook(&paths, &nb).unwrap();
+        assert_eq!(fs::metadata(&index_file).unwrap().modified().unwrap(), old, "rewritten although nothing changed");
+        // A new note is picked up and written.
+        note::save_note(&nb.join("B.note"), &mut note::NoteFile::new_empty()).unwrap();
+        assert_eq!(ensure_index_for_notebook(&paths, &nb).unwrap().notes.len(), 2);
+        assert_ne!(fs::metadata(&index_file).unwrap().modified().unwrap(), old);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_word_only_on_a_lecture_slide_finds_the_note() {

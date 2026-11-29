@@ -18,6 +18,11 @@ screen on every launch.
 
 ### 1.1 Top bar
 
+One row at every width: as it narrows, the button labels give way to their icons (below
+about 1120 px), then the Ctrl+K hint (960 px), then the size slider (860 px). The notebook
+header (§2.1) does the same: the title shortens first, then Study and PDF Preview lose their
+labels (1240 px), then the tabs tighten (1060 px) and the idle Quick question field narrows.
+
 Left side:
 
 **"Blank note"**
