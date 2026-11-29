@@ -1,3 +1,5 @@
+> **Status note (2026-11-29).** This file is the handover written while the Study pane was being built. Most of the work listed in it has since been done (see the Progress list at the end of `dev-plan-next.md`); several "not built" items below are built, and the task lists for Cursor are historical. What still needs a person: the live checks in `dev-plan-next.md` (Phase 4, "Needs the owner").
+
 # Gemini Notebook: what is built, how to test, what is left
 
 Handover for whoever tests next (Cursor). Nothing here is committed. Do not add Claude attribution to commits or PRs.

@@ -188,6 +188,7 @@ pub fn run() {
             commands::get_home,
             commands::save_home,
             commands::get_home_tiles,
+            commands::home_recent,
             commands::add_to_home,
             commands::remove_from_home,
             commands::classify_paths,
@@ -446,7 +447,7 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
         })
         .build(app)?;
     // Default: no tray icon. Only show when Settings → Keep running in the tray is on.
-    sync_tray_visible(&app.handle(), tray_enabled);
+    sync_tray_visible(app.handle(), tray_enabled);
     if let Some(window) = app.get_webview_window("main") {
         let win = window.clone();
         // Always prevent OS destroy and hide: the frontend finishes sync/update in the

@@ -1785,7 +1785,7 @@ pub async fn moodle_show(
     bounds: Bounds,
 ) -> Result<bool, String> {
     // Match assistant_show: async so WebView2 create/place is not stuck on a blocking pool thread.
-    win::show(app, &*state, url, bounds)
+    win::show(app, &state, url, bounds)
 }
 
 #[tauri::command]
@@ -1793,7 +1793,7 @@ pub async fn moodle_warm(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    win::warm(app, &*state)
+    win::warm(app, &state)
 }
 
 #[tauri::command]
@@ -1946,7 +1946,7 @@ pub fn moodle_update_password(
 ) -> Result<(), String> {
     #[cfg(windows)]
     {
-        win::update_password(&app, &*state, password)
+        win::update_password(&app, &state, password)
     }
     #[cfg(not(windows))]
     {

@@ -1082,7 +1082,9 @@ export function NotebookView({
     [onQuickCardsLoaded],
   );
 
+  const notebookReadyRef = useRef(false);
   useEffect(() => {
+    notebookReadyRef.current = false;
     (async () => {
       try {
         if (mode === "standalone") {
@@ -1108,7 +1110,11 @@ export function NotebookView({
         if (activeNotePath) {
           target = activeNotePath;
           const session = getNotebookSession(path);
-          initialCamera = session?.noteCams?.[activeNotePath] ?? session?.lastCam ?? savedCam(nui, activeNotePath);
+          // Where this note was left: this session's view of it, else the saved one.
+          initialCamera =
+            session?.noteCams?.[activeNotePath] ??
+            (session?.lastNotePath === activeNotePath ? session.lastCam : undefined) ??
+            savedCam(nui, activeNotePath);
         } else if (isFirstOpenInSession) {
           // First time this notebook is opened since starting the app: the note that was open last
           // time, where it was being looked at. A notebook never opened before starts at its top note.
@@ -1136,6 +1142,7 @@ export function NotebookView({
 
         if (target) {
           await loadNoteAt(target, initialCamera);
+          notebookReadyRef.current = true;
           onNoteOpened?.(target);
           recordNotebookSession(path, {
             lastNotePath: target,
@@ -1439,14 +1446,16 @@ export function NotebookView({
     };
   }, [guarded]);
 
-  /* History back/forward changed the active note. */
+  /* History back/forward changed the active note. While the notebook is still opening, the opening
+     itself loads it (at its saved view); loading it here too would show it from the top. */
   useEffect(() => {
-    if (mode !== "notebook" || !activeNotePath) return;
+    if (mode !== "notebook" || !activeNotePath || !notebookReadyRef.current) return;
     if (noteRef.current?.path === activeNotePath) return;
     guarded(() => {
-      void loadNoteAt(activeNotePath);
+      const cam = getNotebookSession(path)?.noteCams?.[activeNotePath] ?? savedCam(uiRef.current, activeNotePath);
+      void loadNoteAt(activeNotePath, cam);
     });
-  }, [activeNotePath, mode, loadNoteAt, guarded]);
+  }, [activeNotePath, mode, loadNoteAt, guarded, path]);
 
   /* ── keyboard ── */
   useEffect(() => {
@@ -3710,7 +3719,7 @@ export function NotebookView({
           disabled={expired}
           onClick={(e) => openStudyMenu({ anchor: e.currentTarget.getBoundingClientRect() })}
         >
-          <IcAsk size={15} /> Study
+          <IcAsk size={15} /> <span className="tb-label">Study</span>
         </button>
         {(showMoodle || tourAt === "nb-moodle") && (
           <button

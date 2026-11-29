@@ -115,6 +115,41 @@ Do in this order; X5 last.
 
 ---
 
+## Phase 5: Orbit Home (designed with the owner 2026-11-29)
+
+Goal: Home groups stay open as floating clusters, Lectures and Exercises side by side, and Home keeps itself tidy. Not a free canvas: only a zone and an order are stored, never pixels.
+
+**What the owner sees**
+- **Clusters.** Every group is open in place. Its name sits on a small tab on top. Its tiles are in centred rows offset by half a tile (honeycomb), widest in the middle, so a cluster reads as a rounded blob (7 → 2-3-2, 10 → 3-4-3; the widest row fits the zone). A soft backdrop tinted from the name-hash colour sits behind it. The centred group overlay goes away.
+- **Planets.** Click the name tab and the cluster collapses into a round bubble with 2–3 stacked covers, the name and a count. Click again and the tiles bloom out of it (FLIP). Meant for old semesters.
+- **Zones.** Left · centre · right. Drag a cluster by its tab: on release it glides to the nearest zone and place, and the neighbours ease aside (FLIP with CSS transitions on transform; nothing animates while Home is still). Loose notebooks and notes live in the centre, under the sun.
+- **Pairs.** Right-click a cluster tab → "Pair with ‹cluster›" (and "Unpair"). A pair always sits left and right and shares one order. Courses that match by `course_key` (gnotebook.rs) sit at the same spot on both sides, unmatched ones after them. Both clusters use the row pattern of the larger one, so partners line up and the shorter side just ends earlier. Same reading order on both sides (not mirror-reversed): EM1 is top-left in both. Moving a course on one side moves its partner too. In the paired Exercises cluster, tiles show the name without " – Exercise" / " – Tutorial" (full name on hover). Hovering or holding a tile makes its partner glow. More pairs stack downwards. No manual pairing for names `course_key` does not match; Moodle's Add course already names them so they match.
+- **Satellites.** Hover a notebook tile for about 300 ms (pen hover counts): its 3 most recently changed notes fan out as pills with a relative date ("Week 5 · today"). Clicking one opens that note directly. They replace the description tooltip (a description shows as a faint line above the pills). Pills are at least 32 px tall and stay inside the Home area, never under a docked pane.
+- **Continue (the sun).** At the top of the centre: a card for `last_note` (title, notebook, relative time). A click opens it where it was left (`cams`). Two smaller lines under it for the next most recently changed notes. Hidden when there is no last note.
+
+**Rules that keep it tidy in real use**
+- New items land with their folder-mates. `add_paths_to_home` (used by Add, Detect and Moodle's Add course, study.rs:246) puts a new notebook into the open (not collapsed) cluster holding the most notebooks from the same parent folder, at its pair position; otherwise it goes loose. A new semester's courses then appear in Lectures and Exercises with no dragging. At the semester change the owner collapses the old clusters; the next new course goes loose, and dropping it on another makes the new cluster.
+- A cluster no longer dissolves at one member (a pair needs it in the first week). Only an empty one goes, and its pair ends.
+- Widths come from the Home container (ResizeObserver), not the window, so an open Ask or Study pane narrows the layout. Wide: left · sun · right. When the sides cannot fit three tiles a row at the current tile size (slider 112–240, default 168, so about 1500 px for the wide layout): the sun becomes a one-line strip on top, left · right under it. Narrow (under about 760 px): one column, a pair one after the other.
+- Input: the mouse drags after 5 px, the pen after 10 px; touch picks up after a 400 ms hold, so a swipe still scrolls. Hold and release without moving shows the satellites and a "⋯" chip that opens the context menu (touch has no hover or right-click). Dropping a tile on a tile makes a cluster (as today); dropping it on a planet adds it to that cluster.
+- Positions stay where the owner put them; nothing reorders by recency.
+- Satellite data comes from one call after the first paint (`home_recent(paths)` → top 3 notes per notebook by modified time, using the notebook view's note listing), so Home never waits on the disk.
+
+**Stored** (`home.json`, `HomeItem::Group`, all optional so old files load): `id` (made on load when missing; pairs refer to it, so a rename keeps the pair), `zone` ("left" | "center" | "right", default center), `collapsed`, `pair` (the partner's id). The order within a zone is the order in `items`. Loose items are in the centre.
+
+**Code**
+- `src/homeLayout.ts` (new, pure): items, container width and tile size → rectangles for tiles, tabs, planets and the sun. vitest: the three widths, a pair with unmatched courses at the end, honeycomb row lengths, planets, no overlaps.
+- `HomeView.tsx`: tiles positioned from that layout. Reuse the pointer drag, `flipHomeTiles`, the drop hints, `makeGroupName` and the context menus. Remove the group overlay and `groupOpen`.
+- Rust: the new fields and the id fill-in (`state.rs`), the folder-mates rule in `add_paths_to_home`, `home_recent`. Tests: an old `home.json` round trip, the rule, `home_recent` on a temp folder.
+- `styles.css`: backdrop, tab, planet, pills, sun. Check the text with `dev-tools/contrast.mjs` in the three themes. Under `prefers-reduced-motion`: no transitions.
+- Spec: rewrite `specs/ui-flows.md` §1.2–1.3 (1.3 still describes a manage mode that no longer exists).
+
+**Not in this phase:** a zoomed-out planets view, idle drift, lines between partners (the glow is enough; lines would cross the sun), nested clusters, syncing Home between devices.
+
+**Live check (owner):** pair Lectures and Exercises; Add course from Moodle lands in both; collapse an old semester; resize with the Ask pane open; satellites with the mouse, the pen and a finger.
+
+---
+
 ## Progress
 
 (One line per item: `0.1 done (tests) …`, `1.2 partly: restore works, sign-in restore untested`, …)
@@ -141,6 +176,7 @@ Do in this order; X5 last.
 3.X8 done (Include technical details: versions, system, redacted settings, Study log tail; preview before sending; Copy instead; redaction test; there is no app log to attach)
 3.X6 prepared (checklist in index.md section 9; not run: needs a clean profile and the signed installer)
 3.X5 done in part (page-script strings moved out of commands.rs into src/chat/scripts/*.js; answer view moved out of QuickAsk.tsx into src/cards/AnswerView.tsx; moves only, tests and build unchanged; CanvasEditor, NotebookView and the rest of commands.rs and QuickAsk.tsx not split)
+5 done in code, not seen live (src/HomeOrbit.tsx, src/homeLayout.ts + 7 vitest tests; home.json group fields id/zone/collapsed/pair with id fill-in, folder-mates rule in add_paths_to_home, drop_empty_groups, home_recent, 4 Rust tests; group overlay and its CSS removed; specs ui-flows §1.2 (old §1.3 manage mode gone) and app-state home.json). Changes from the plan: Continue shows the most recently changed note (file time) rather than `last_note`, which has no time; touch moves groups through the menu's "Move to…" instead of dragging. Needs the owner's live check (list above)
 1.6 harness done (dev-tools/gnb: driver.test.mjs with jsdom, capture.mjs, README; runs and skips until the pages are captured from the live pane, which needs the owner)
 
 ## Phase 4 (wrap-up)
@@ -162,3 +198,8 @@ Spec drift fixed for what was touched: `specs/file-formats.md` (save safety, `ge
 - Keep as developer tools: `dev-tools/` (the `node_modules` inside is ignored).
 - Notes to yourself, commit or drop as you like: `dev-plan.md`, `dev-plan-next.md`, `dev-test-gnb.md`.
 Study follow-up 2026-11-28: Add notes sends PDFs only (no .md; an old .md source is removed), uploads note by note with progress and Cancel and bounded waits, new Add source for Moodle downloads with Added marks (gnb_add_media, gnb_added, moodleLog.ts). The cause of the stuck "Working..." on Add course was not found (no log read); the progress line will show where it stops.
+
+Autonomous round 2026-11-29 (owner away; nothing committed):
+- clippy at zero warnings, CI allowance set to 0 (uncommitted); old Moodle-source temp files pruned
+- found that the Analyze overlay never used the page renderer (still painted capture on purpose); specs corrected
+- text contrast measured (dev-tools/contrast.mjs); ink-3 and bright ink-2 and warn adjusted so all text is at least 4.5:1

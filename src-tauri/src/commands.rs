@@ -60,6 +60,16 @@ pub struct HomeTile {
     pub missing: bool,
     pub group_name: Option<String>,
     pub group_items: Option<Vec<HomeTile>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gaps: Option<Vec<u32>>,
 }
 
 #[tauri::command]
@@ -93,6 +103,11 @@ fn item_to_tile(it: &HomeItem) -> HomeTile {
                 missing,
                 group_name: None,
                 group_items: None,
+                group_id: None,
+                zone: None,
+                collapsed: false,
+                pair: None,
+                gaps: None,
             }
         }
         HomeItem::Note { path } => {
@@ -109,17 +124,27 @@ fn item_to_tile(it: &HomeItem) -> HomeTile {
                 missing: !p.is_file(),
                 group_name: None,
                 group_items: None,
+                group_id: None,
+                zone: None,
+                collapsed: false,
+                pair: None,
+                gaps: None,
             }
         }
-        HomeItem::Group { name, items } => HomeTile {
+        HomeItem::Group { name, items, id, zone, collapsed, pair, gaps } => HomeTile {
             kind: "group".into(),
-            path: format!("group:{name}"),
+            path: format!("group:{}", id.as_deref().unwrap_or(name)),
             name: name.clone(),
             description: None,
             cover_png_base64: None,
             missing: false,
             group_name: Some(name.clone()),
             group_items: Some(items.iter().map(item_to_tile).collect()),
+            group_id: id.clone(),
+            zone: zone.clone(),
+            collapsed: *collapsed,
+            pair: pair.clone(),
+            gaps: gaps.clone(),
         },
     }
 }
@@ -142,14 +167,135 @@ pub(crate) fn add_paths_to_home(
                 notebook::ensure_notebook(&p).map_err(err_str)?;
             }
             if notebook::is_notebook(&p) {
-                home.items.push(HomeItem::Notebook { path });
+                place_with_folder_mates(&mut home.items, HomeItem::Notebook { path });
             }
         } else if p.extension().and_then(|e| e.to_str()) == Some("note") {
-            home.items.push(HomeItem::Note { path });
+            place_with_folder_mates(&mut home.items, HomeItem::Note { path });
         }
     }
     state::save_home(app_paths, &home).map_err(err_str)?;
     Ok(home)
+}
+
+/// A new Home item goes into the open cluster that holds the most items from the same folder
+/// (a new course from Moodle lands beside the others), or stays loose.
+fn place_with_folder_mates(items: &mut Vec<HomeItem>, new: HomeItem) {
+    let parent_of = |it: &HomeItem| match it {
+        HomeItem::Notebook { path } | HomeItem::Note { path } => Path::new(path).parent().map(|p| p.to_string_lossy().to_lowercase()),
+        HomeItem::Group { .. } => None,
+    };
+    let Some(parent) = parent_of(&new) else {
+        items.push(new);
+        return;
+    };
+    let mut best: Option<(usize, usize)> = None;
+    for (i, it) in items.iter().enumerate() {
+        if let HomeItem::Group { items: members, collapsed: false, .. } = it {
+            let mates = members.iter().filter(|m| parent_of(m).as_deref() == Some(parent.as_str())).count();
+            if mates > 0 && best.is_none_or(|(_, n)| mates > n) {
+                best = Some((i, mates));
+            }
+        }
+    }
+    match best {
+        Some((i, _)) => {
+            if let HomeItem::Group { items: members, .. } = &mut items[i] {
+                members.push(new);
+            }
+        }
+        None => items.push(new),
+    }
+}
+
+/// Takes `path` out of a group. In a paired group its place stays empty, so the halves stay lined up.
+fn remove_member(items: &mut Vec<HomeItem>, gaps: &mut Option<Vec<u32>>, path: &str) {
+    let at = items.iter().position(|g| matches!(g, HomeItem::Notebook { path: p } | HomeItem::Note { path: p } if p == path));
+    let Some(at) = at else { return };
+    items.remove(at);
+    if let Some(gaps) = gaps {
+        gaps.sort_unstable();
+        // The place of the `at`-th member: skip the empty places before it.
+        let (mut place, mut seen) = (0u32, 0usize);
+        loop {
+            if gaps.binary_search(&place).is_err() {
+                if seen == at {
+                    break;
+                }
+                seen += 1;
+            }
+            place += 1;
+        }
+        gaps.push(place);
+        gaps.sort_unstable();
+    }
+}
+
+/// Clusters that lost their last item go, and their partner is no longer paired.
+fn drop_empty_groups(items: &mut Vec<HomeItem>) {
+    let gone: Vec<String> = items
+        .iter()
+        .filter_map(|it| match it {
+            HomeItem::Group { items, id, .. } if items.is_empty() => id.clone(),
+            _ => None,
+        })
+        .collect();
+    items.retain(|it| !matches!(it, HomeItem::Group { items, .. } if items.is_empty()));
+    for it in items.iter_mut() {
+        if let HomeItem::Group { pair, .. } = it {
+            if pair.as_ref().is_some_and(|p| gone.contains(p)) {
+                *pair = None;
+            }
+        }
+    }
+}
+
+/// The few notes changed last in each notebook (and standalone notes themselves), newest first,
+/// by file time only so Home never opens a note to fill this in.
+#[derive(Debug, Serialize)]
+pub struct RecentNote {
+    pub path: String,
+    pub title: String,
+    /// Milliseconds since 1970.
+    pub modified: i64,
+}
+
+fn modified_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn recent_notes(path: &Path, max: usize) -> Vec<RecentNote> {
+    let note = |p: &Path, meta: &std::fs::Metadata| RecentNote {
+        path: p.to_string_lossy().to_string(),
+        title: p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+        modified: modified_ms(meta),
+    };
+    if path.is_file() {
+        return std::fs::metadata(path).map(|m| vec![note(path, &m)]).unwrap_or_default();
+    }
+    let mut out: Vec<RecentNote> = std::fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("note"))
+        .filter_map(|e| e.metadata().ok().map(|m| note(&e.path(), &m)))
+        .collect();
+    out.sort_by_key(|n| std::cmp::Reverse(n.modified));
+    out.truncate(max);
+    out
+}
+
+#[tauri::command]
+pub async fn home_recent(paths: Vec<String>) -> std::collections::HashMap<String, Vec<RecentNote>> {
+    tauri::async_runtime::spawn_blocking(move || paths.into_iter().map(|p| {
+        let list = recent_notes(Path::new(&p), 3);
+        (p, list)
+    }).collect())
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -165,17 +311,11 @@ pub fn remove_from_home(state: State<AppState>, path: String) -> Result<HomeStat
         HomeItem::Group { .. } => true, // groups are pruned below
     });
     for it in home.items.iter_mut() {
-        if let HomeItem::Group { items, .. } = it {
-            items.retain(|g| match g {
-                HomeItem::Notebook { path: p } | HomeItem::Note { path: p } => p != &path,
-                _ => true,
-            });
+        if let HomeItem::Group { items, gaps, .. } = it {
+            remove_member(items, gaps, &path);
         }
     }
-    home.items.retain(|it| match it {
-        HomeItem::Group { items, .. } => !items.is_empty(),
-        _ => true,
-    });
+    drop_empty_groups(&mut home.items);
     state::save_home(&state.paths, &home).map_err(err_str)?;
     Ok(home)
 }
@@ -1047,6 +1187,12 @@ pub fn clean_chat_cache() {
             if e.file_name().to_string_lossy().starts_with("up-") && e.path().is_dir() {
                 state::prune_old_files(&e.path(), 7);
             }
+            // Files written for Moodle sources (`src-…pdf`) are copied again when they are sent.
+            let old_file = e.file_name().to_string_lossy().starts_with("src-")
+                && e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 7 * 86_400);
+            if old_file {
+                let _ = std::fs::remove_file(e.path());
+            }
         }
         let legacy = notes_folder().join("briefs");
         state::prune_old_files(&legacy.join("attachments"), 7);
@@ -1675,7 +1821,13 @@ fn stage_attachments_work(note_paths: &[String], chat: bool) -> Result<StagedFil
             copies.push((file_name, bytes));
         }
         let pdf = dir.join(format!("{base}.pdf"));
-        export_caught(&note, &title, &pdf, "pdf")?;
+        // Study sources get the same PDF as a manual export (lecture pages, math, ink). The built-in
+        // exporter leaves out lecture PDFs it cannot place, which gave pages that looked empty.
+        let opts = ExportOptions { format: "pdf".into(), page_numbers: true, title_header: Some(title.clone()), export_date: false, geometry_block: false };
+        let browser_made = !chat && crate::render_export::try_export(&[(path.clone(), title.clone(), Some(title.clone()))], &pdf, &opts).is_ok();
+        if !browser_made {
+            export_caught(&note, &title, &pdf, "pdf")?;
+        }
         out.push(pdf);
         names.push(format!("{title}.pdf"));
         if chat {
@@ -2455,7 +2607,7 @@ fn capture_desktop_region(x: i32, y: i32, width: u32, height: u32) -> Result<Str
         }
 
         // BGRA → RGBA for the image crate
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
         let img = image::RgbaImage::from_raw(width, height, pixels)
@@ -2472,6 +2624,7 @@ fn capture_desktop_region(x: i32, y: i32, width: u32, height: u32) -> Result<Str
 /// `fresh` starts a new conversation; otherwise the question follows up in the current one.
 /// `file_paths` are extra files (e.g. Analyze PNGs) attached alongside any notes.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn quick_ask(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -3122,6 +3275,89 @@ pub fn google_forget(app: tauri::AppHandle, state: State<'_, AppState>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::pending_note_action;
+    use crate::state::HomeItem;
+
+    fn group(name: &str, id: &str, collapsed: bool, paths: &[&str]) -> HomeItem {
+        HomeItem::Group {
+            name: name.into(),
+            items: paths.iter().map(|p| HomeItem::Notebook { path: (*p).into() }).collect(),
+            id: Some(id.into()),
+            zone: None,
+            collapsed,
+            pair: None,
+            gaps: None,
+        }
+    }
+
+    fn members(it: &HomeItem) -> usize {
+        match it {
+            HomeItem::Group { items, .. } => items.len(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn a_new_notebook_joins_the_open_cluster_of_its_folder() {
+        let mut items = vec![
+            group("Old", "a", true, &[r"C:\TUM\Lectures\Old 1", r"C:\TUM\Lectures\Old 2"]),
+            group("Lectures", "b", false, &[r"C:\TUM\Lectures\EM 1"]),
+            group("Exercises", "c", false, &[r"C:\TUM\Exercises\EM 1 – Exercise"]),
+        ];
+        super::place_with_folder_mates(&mut items, HomeItem::Notebook { path: r"C:\TUM\Lectures\Mechanics".into() });
+        super::place_with_folder_mates(&mut items, HomeItem::Notebook { path: r"C:\TUM\Exercises\Mechanics – Exercise".into() });
+        super::place_with_folder_mates(&mut items, HomeItem::Notebook { path: r"D:\Other\Thing".into() });
+        // The collapsed cluster has more folder-mates but is left alone.
+        assert_eq!((members(&items[0]), members(&items[1]), members(&items[2])), (2, 2, 2));
+        assert!(matches!(&items[3], HomeItem::Notebook { path } if path.ends_with("Thing")));
+    }
+
+    #[test]
+    fn an_emptied_cluster_goes_and_its_partner_is_unpaired() {
+        let mut a = group("Lectures", "a", false, &[]);
+        let mut b = group("Exercises", "b", false, &[r"C:\x"]);
+        if let (HomeItem::Group { pair: pa, .. }, HomeItem::Group { pair: pb, .. }) = (&mut a, &mut b) {
+            *pa = Some("b".into());
+            *pb = Some("a".into());
+        }
+        let mut items = vec![a, b];
+        super::drop_empty_groups(&mut items);
+        assert_eq!(items.len(), 1);
+        assert!(matches!(&items[0], HomeItem::Group { pair: None, .. }));
+    }
+
+    #[test]
+    fn removing_from_a_paired_group_leaves_its_place_empty() {
+        let mut items: Vec<HomeItem> = ["a", "b", "c"].iter().map(|p| HomeItem::Notebook { path: (*p).into() }).collect();
+        // Places: a, (empty), b, c.
+        let mut gaps = Some(vec![1]);
+        super::remove_member(&mut items, &mut gaps, "b");
+        assert_eq!(items.len(), 2);
+        assert_eq!(gaps, Some(vec![1, 2]));
+        // An unpaired group just closes up.
+        let mut none = None;
+        super::remove_member(&mut items, &mut none, "a");
+        assert_eq!((items.len(), none), (1, None));
+    }
+
+    #[test]
+    fn recent_notes_are_newest_first_by_file_time() {
+        let dir = std::env::temp_dir().join(format!("pl-recent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, name) in ["Week 1", "Week 2", "Week 3", "Week 4"].iter().enumerate() {
+            let p = dir.join(format!("{name}.note"));
+            std::fs::write(&p, b"x").unwrap();
+            let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + i as u64 * 60);
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+        }
+        std::fs::write(dir.join("other.txt"), b"x").unwrap();
+        let list = super::recent_notes(&dir, 3);
+        let titles: Vec<&str> = list.iter().map(|n| n.title.as_str()).collect();
+        assert_eq!(titles, ["Week 4", "Week 3", "Week 2"]);
+        // A standalone note is its own recent note.
+        assert_eq!(super::recent_notes(&dir.join("Week 1.note"), 3)[0].title, "Week 1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn notes_before_1_2_0_are_not_part_of_the_opening() {

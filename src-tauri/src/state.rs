@@ -14,7 +14,46 @@ use crate::atomic;
 pub enum HomeItem {
     Notebook { path: String },
     Note { path: String },
-    Group { name: String, items: Vec<HomeItem> },
+    /// A cluster on Home (specs/ui-flows.md §1.2). `id` is stable across renames (pairs use it);
+    /// `zone` is "left" | "center" | "right"; `pair` is the partner cluster's id.
+    Group {
+        name: String,
+        items: Vec<HomeItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zone: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        collapsed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pair: Option<String>,
+        /// Paired groups only: the places left empty (indices into the group's places), so the
+        /// two halves stay lined up. None until the pair has been laid out once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gaps: Option<Vec<u32>>,
+    },
+}
+
+/// A new cluster id: short, unique enough for one person's Home.
+pub fn new_group_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("g{:x}", (nanos as u64) ^ (SEQ.fetch_add(1, Ordering::Relaxed) << 48))
+}
+
+/// Gives every cluster an id. Returns whether one was missing.
+pub fn fill_group_ids(items: &mut [HomeItem]) -> bool {
+    let mut changed = false;
+    for it in items {
+        if let HomeItem::Group { id, .. } = it {
+            if id.as_deref().is_none_or(str::is_empty) {
+                *id = Some(new_group_id());
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -350,7 +389,12 @@ pub fn save_settings(paths: &AppPaths, s: &Settings) -> Result<()> {
     save_json(&paths.settings, s)
 }
 pub fn load_home(paths: &AppPaths) -> Result<HomeState> {
-    load_or_default(&paths.home)
+    let mut home: HomeState = load_or_default(&paths.home)?;
+    // Ids are written at once, so two loads never hand out different ones.
+    if fill_group_ids(&mut home.items) {
+        let _ = save_json(&paths.home, &home);
+    }
+    Ok(home)
 }
 pub fn save_home(paths: &AppPaths, h: &HomeState) -> Result<()> {
     save_json(&paths.home, h)
@@ -379,6 +423,21 @@ pub fn save_ui_state(paths: &AppPaths, u: &UiState) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_home_file_loads_and_clusters_get_ids() {
+        let old = r#"{"version":1,"items":[{"kind":"group","name":"Lectures","items":[{"kind":"notebook","path":"C:\\a"}]},{"kind":"note","path":"C:\\n.note"}]}"#;
+        let mut home: HomeState = serde_json::from_str(old).unwrap();
+        assert!(fill_group_ids(&mut home.items));
+        assert!(!fill_group_ids(&mut home.items));
+        let json = serde_json::to_string(&home).unwrap();
+        // Defaults stay out of the file; the id is kept.
+        assert!(!json.contains("collapsed") && !json.contains("zone") && json.contains("\"id\""));
+        let back: HomeState = serde_json::from_str(&json).unwrap();
+        let HomeItem::Group { id, .. } = &back.items[0] else { panic!() };
+        let HomeItem::Group { id: first, .. } = &home.items[0] else { panic!() };
+        assert_eq!(id, first);
+    }
 
     #[test]
     fn prune_keeps_recent_files() {

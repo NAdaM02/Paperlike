@@ -140,7 +140,7 @@ fn json_to_md(json: &str) -> Result<String, String> {
     let doc: ChecklistDoc = serde_json::from_str(json).map_err(|e| e.to_string())?;
     let mut out = String::from("# Checklist\n\n");
     for it in doc.items {
-        let text = it.text.replace('\r', " ").replace('\n', " ").trim().to_string();
+        let text = it.text.replace(['\r', '\n'], " ").trim().to_string();
         if text.is_empty() {
             continue;
         }

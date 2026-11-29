@@ -8,7 +8,7 @@ It is free and open source under the [MIT license](LICENSE).
 
 Go to [https://paperlike.duckdns.org/app](https://paperlike.duckdns.org/app) and download the installer.
 
-That is the way to get Paperlike. The installer is for Windows. Your notes stay in the folders you create. They are not uploaded.
+That is the way to get Paperlike. The installer is for Windows. Your notes stay in the folders you create. They are not uploaded. The only exception is what you send yourself: the Ask, Quick question, Analyze and Study tools pass the notes or areas you choose to your own Claude, ChatGPT or Gemini account, and nothing goes to Paperlike's server.
 
 ## Build it yourself
 

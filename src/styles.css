@@ -7,15 +7,15 @@
   --surface-2: #faf8f4;
   --paper: #f3efe6;
   --ink: #23201c;
-  --ink-2: #6f6a62;
-  --ink-3: #908a80;
+  --ink-2: #5a554e;
+  --ink-3: #6f6a62;
   --accent: #6d4fc4;
   --accent-hover: #5b3fae;
   --accent-ink: #ffffff;
   --accent-soft: #ece7f9;
   --accent-soft-2: #f4f1fb;
   --danger: #b4432f;
-  --warn: #b3872a;
+  --warn: #8b6a26;
   --border: #e2ddd3;
   --border-2: #d1cabd;
   --shadow-sm: 0 1px 3px rgba(35, 32, 28, 0.07), 0 1px 2px rgba(35, 32, 28, 0.05);
@@ -40,7 +40,7 @@
   --paper: #2d2925;
   --ink: #ece7df;
   --ink-2: #a8a196;
-  --ink-3: #605a52;
+  --ink-3: #959088;
   --accent: #a58cf0;
   --accent-hover: #b9a5f5;
   --accent-ink: #1c1530;
@@ -68,7 +68,7 @@
   --paper: #f3efe6;
   --ink: #ece7df;
   --ink-2: #a8a196;
-  --ink-3: #605a52;
+  --ink-3: #959088;
   --accent: #a58cf0;
   --accent-hover: #b9a5f5;
   --accent-ink: #1c1530;
@@ -262,6 +262,22 @@ textarea.field-textarea:focus, .feedback-box:focus, .brief-prompt-text:focus {
   margin-right: 4px;
 }
 .spacer { flex: 1; }
+/* Home's top bar stays one row: as it narrows, the button labels go (their icons stay), then the
+   Ctrl+K hint, then the size slider (Home fits itself anyway). */
+.home-topbar { flex-wrap: nowrap; container: topbar / inline-size; }
+.home-topbar .topbar-start,
+.home-topbar .topbar-end { flex-wrap: nowrap; }
+.home-topbar .topbar-start { flex: 0 0 auto; }
+.home-topbar .btn { white-space: nowrap; }
+@container topbar (max-width: 1120px) {
+  .home-topbar .tb-label { display: none; }
+}
+@container topbar (max-width: 960px) {
+  .home-topbar .qa-field kbd { display: none; }
+}
+@container topbar (max-width: 860px) {
+  .home-topbar .home-tile-size { display: none; }
+}
 
 /* ─── Home grid ──────────────────────────────────────────────────────── */
 
@@ -387,144 +403,305 @@ textarea.field-textarea:focus, .feedback-box:focus, .brief-prompt-text:focus {
   padding: 2px 8px;
   box-shadow: var(--shadow-sm);
 }
-.tile-tip {
-  position: absolute;
-  left: 50%;
-  top: calc(100% + 8px);
-  bottom: auto;
-  transform: translateX(-50%) translateY(-3px);
-  background: var(--surface);
-  color: var(--ink-2);
-  border: 1px solid var(--border);
-  padding: 7px 11px;
-  border-radius: var(--r-sm);
-  font-size: 12.5px;
-  line-height: 1.35;
-  max-width: 240px;
-  width: max-content;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 120ms ease 0s, transform 120ms ease 0s;
-  z-index: 30;
-  box-shadow: var(--shadow-md);
-  white-space: normal;
-  text-align: center;
-}
-.tile:hover .tile-tip {
-  opacity: 1;
-  transform: translateX(-50%) translateY(0);
-  transition-delay: 450ms;
-}
+/* ─── Orbit Home: clusters, pairs, planets, recent notes, Continue (ui-flows §1.2) ─── */
 
-.tile-ungroup {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 3;
-  width: 28px;
-  height: 28px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: color-mix(in srgb, var(--surface) 88%, transparent);
-  color: var(--ink);
-  font-size: 14px;
-  line-height: 1;
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-  opacity: 0;
-  transform: translateY(-2px);
-  transition: opacity 120ms ease, transform 120ms ease, background 120ms ease;
-}
-.tile:hover .tile-ungroup,
-.tile:focus-within .tile-ungroup {
-  opacity: 1;
-  transform: none;
-}
-.tile-ungroup:hover {
-  background: var(--surface);
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
-/* Group viewer */
-/* Stops short of a docked side pane (Ask, Calendar, Study): its page is a native view that draws
-   over anything beneath it. The panel is sized by the room that is left, not by the window. */
-.group-overlay {
-  position: fixed;
-  inset: 0 var(--ask-w, 0px) 0 0;
-  z-index: 60;
-  background: rgba(18, 15, 11, 0.5);
-  backdrop-filter: blur(6px);
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
-  place-items: center;
-  padding: 28px 20px;
-  animation: fade-in 140ms ease;
-}
-@media (max-width: 760px), (max-height: 640px) {
-  .group-overlay { padding: 8px; }
-}
-.group-panel {
-  width: min(980px, 100%);
-  max-height: min(100%, 860px);
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: calc(var(--r-lg) + 4px);
-  box-shadow: var(--shadow-lg);
+.orbit { padding: 20px 30px 20px; margin: 0 auto; }
+/* Home never scrolls: the tiles shrink until everything fits (HomeOrbit). */
+.home-scroll:has(> .orbit) { overflow: hidden; padding-bottom: 0; display: flex; flex-direction: column; }
+/* Centred on the whole window (HomeOrbit sets the space above); with the Continue card, the middle column sits
+   above the groups' centre, where the eye expects the middle. */
+.home-scroll > .orbit { margin: 0; width: 100%; }
+.orbit-wide .orbit-center:has(> .sun-card) { margin-bottom: 340px; }
+.orbit-cols { display: grid; gap: 28px; align-items: center; }
+.orbit-col {
   display: flex;
   flex-direction: column;
-  overflow: hidden;
-  animation: pop-in 160ms cubic-bezier(0.2, 0.9, 0.3, 1.1);
+  align-items: center;
+  gap: 30px;
+  min-width: 0;
+  padding: 14px 0 6px;
+  border-radius: 28px;
+  transition: background 160ms ease;
 }
-.group-panel-head {
+.orbit-col.zone-target { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+.orbit-center { min-height: 140px; }
+.orbit-medium .orbit-cols + .orbit-center { margin-top: 18px; }
+.orbit-loose,
+.orbit-planets {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 22px 24px 16px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
+  gap: var(--tile-gap);
+  width: 100%;
 }
-.group-panel-titles h2 {
-  margin: 0;
-  font-family: var(--font-display);
-  font-size: 22px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
-}
-.group-panel-titles p {
-  margin: 6px 0 0;
-  color: var(--ink-3);
-  font-size: 13px;
-}
-.group-panel-actions {
-  display: flex;
-  gap: 8px;
+.orbit-planets { gap: 30px; }
+.orbit-tile {
+  width: var(--tile);
+  height: var(--tile-h);
   flex: none;
+  touch-action: pan-y;
+  /* Padding, gaps and the name scale with the tile, so a small tile keeps its name readable. */
+  padding: clamp(5px, calc(var(--tile) * 0.06), 10px);
+  gap: clamp(4px, calc(var(--tile) * 0.05), 9px);
 }
-.group-grid {
+.orbit-tile .tile-name { font-size: clamp(10.5px, calc(var(--tile) * 0.085), 13.5px); padding: 0; }
+.orbit-tile .tile-cover { border-radius: clamp(6px, calc(var(--tile) * 0.07), var(--r-md)); }
+.orbit-tile.dragging { opacity: 0.95; }
+/* The hovered tile (and its recent notes) sits above its neighbours. */
+.orbit-tile:hover,
+.orbit-tile:focus-within { z-index: 30; }
+.lifted { z-index: 40; box-shadow: var(--shadow-lg); cursor: grabbing; }
+.partner-glow {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent), var(--shadow-md);
+}
+
+/* A group: its tiles on a ring around its name. Nothing marks it out until something is dragged. */
+.cluster {
+  position: relative;
+  flex: none;
+  border-radius: 40px;
+  transition: background 160ms ease, box-shadow 160ms ease;
+}
+.cluster > .orbit-tile { position: absolute; }
+.orbit-dragging .cluster { background: color-mix(in srgb, var(--ink) 4%, transparent); }
+.cluster.drop-target { box-shadow: inset 0 0 0 2px var(--accent); }
+.planet.drop-target .planet-orb { border: 2px solid var(--accent); }
+.place-empty {
+  position: absolute;
+  width: var(--tile);
+  height: var(--tile-h);
+  border-radius: var(--r-lg);
+}
+.orbit-dragging .place-empty { border: 1.5px dashed var(--border-2); }
+.orbit-tile.drop-follow { outline: 2px dashed var(--accent); outline-offset: 2px; }
+.place-empty.drop-target { border: 2px solid var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.cluster-drop-before::before {
+  content: "";
+  position: absolute;
+  left: 22%;
+  right: 22%;
+  top: -17px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.cluster-hub {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: clamp(4px, calc(var(--tile) * 0.042), 7px) clamp(9px, calc(var(--tile) * 0.09), 15px);
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: clamp(11px, calc(var(--tile) * 0.08), 13.5px);
+  font-weight: 650;
+  box-shadow: var(--shadow-sm);
+  cursor: grab;
+  touch-action: pan-y;
+  user-select: none;
+}
+.cluster-hub:hover { border-color: var(--border-2); }
+.cluster-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cluster-count { color: var(--ink-3); font-size: 12px; font-weight: 600; }
+
+.planet {
+  position: relative;
+  flex: none;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(var(--home-tile-min, 168px), 1fr));
-  gap: clamp(12px, calc(var(--home-tile-min, 168px) * 0.1), 18px);
-  padding: 22px 24px 28px;
-  overflow: auto;
-  flex: 1;
-  min-height: 0;
-  align-content: start;
-  background: var(--bg);
+  justify-items: center;
+  gap: 10px;
+  padding: 6px;
+  border: none;
+  border-radius: 28px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  cursor: grab;
+  touch-action: pan-y;
 }
-.group-empty {
-  grid-column: 1 / -1;
+/* A folded group: its covers circling a small orb, its name in the same pill as an open group. */
+.planet-orb {
+  position: relative;
+  width: 118px;
+  height: 118px;
+  border-radius: 50%;
+  margin: 18px 18px 0; /* the covers circle just outside it */
+  border: 1px dashed var(--border-2);
+  transition: transform 220ms cubic-bezier(0.2, 0.9, 0.3, 1.1);
+}
+.planet-orb::before {
+  content: "";
+  position: absolute;
+  inset: 37px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, hsl(var(--hue) 70% 72%), hsl(var(--hue) 50% 42%));
+  box-shadow: 0 6px 18px hsl(var(--hue) 50% 35% / 0.35);
+}
+.planet:hover .planet-orb { transform: scale(1.06) rotate(12deg); }
+.planet-moon {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 34px;
+  height: 26px;
+  margin: -13px 0 0 -17px;
+  border-radius: 7px;
+  overflow: hidden;
   display: grid;
   place-items: center;
-  gap: 8px;
-  padding: 48px 16px;
-  color: var(--ink-3);
-  text-align: center;
+  color: rgba(255, 255, 255, 0.9);
+  box-shadow: var(--shadow-sm);
+  transform: rotate(var(--a)) translate(59px) rotate(calc(-1 * var(--a)));
 }
-.group-empty .big,
+.planet:hover .planet-moon { transform: rotate(var(--a)) translate(59px) rotate(calc(-1 * var(--a) - 12deg)); }
+.planet-moon img { width: 100%; height: 100%; object-fit: cover; }
+.planet-moon .fallback { position: static; }
+.planet-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 180px;
+  padding: 7px 15px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 13.5px;
+  font-weight: 650;
+  box-shadow: var(--shadow-sm);
+}
+.planet:hover .planet-pill { border-color: var(--border-2); }
+
+/* Recent notes fanning out under a notebook. */
+.sats {
+  position: absolute;
+  left: 50%;
+  top: calc(100% - 4px);
+  transform: translateX(-50%);
+  z-index: 35;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: max(100%, 200px);
+  cursor: default;
+}
+.sats-up { top: auto; bottom: calc(100% - 4px); flex-direction: column-reverse; }
+.sats-desc {
+  max-width: 240px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 12px;
+  text-align: center;
+  box-shadow: var(--shadow-sm);
+}
+.sat {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 32px;
+  max-width: 100%;
+  padding: 4px 13px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  box-shadow: var(--shadow-md);
+  cursor: pointer;
+  translate: calc((1 - (var(--i) - 1) * (var(--i) - 1)) * 14px) 0;
+  animation: sat-in 180ms cubic-bezier(0.2, 0.9, 0.3, 1.1) both;
+  animation-delay: calc(var(--i) * 40ms);
+}
+.sat:hover { border-color: var(--accent); color: var(--accent); }
+.sat-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.sat-when { flex: none; color: var(--ink-3); font-size: 11.5px; }
+.sat-more { translate: none; padding: 4px 18px; font-weight: 700; }
+@keyframes sat-in {
+  from { opacity: 0; transform: translateY(-8px) scale(0.9); }
+}
+
+/* Continue: a card in the middle (wide), a strip on top otherwise. */
+.sun { display: flex; color: var(--ink); }
+.sun-card {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  width: min(100%, 300px);
+  padding: 16px 14px 12px;
+  border: 1px solid var(--border);
+  border-radius: 26px;
+  background: radial-gradient(circle at 50% 0%, color-mix(in srgb, var(--accent) 14%, var(--surface)), var(--surface) 72%);
+  box-shadow: 0 10px 40px color-mix(in srgb, var(--accent) 16%, transparent), var(--shadow-sm);
+}
+.sun-strip {
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 auto 22px;
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+.sun-label { padding: 0 8px; color: var(--accent); font-size: 11.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+.sun-main {
+  display: grid;
+  gap: 2px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--r-md);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sun-strip .sun-main { display: flex; align-items: baseline; gap: 8px; padding: 4px 8px; }
+.sun-main b { font-size: 16px; }
+.sun-strip .sun-main b { font-size: 14px; }
+.sun-main span { color: var(--ink-2); font-size: 12.5px; }
+.sun-more {
+  overflow: hidden;
+  padding: 4px 8px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sun-more span { color: var(--ink-3); }
+.sun-main:hover,
+.sun-more:hover { background: var(--accent-soft-2); }
+
+@media (prefers-reduced-motion: reduce) {
+  .sat { animation: none; }
+  .cluster,
+  .orbit-col,
+  .planet-orb { transition: none; }
+}
+
 .empty-state .big.empty-icon {
   display: grid;
   place-items: center;
@@ -812,11 +989,31 @@ textarea.field-textarea:focus, .feedback-box:focus, .brief-prompt-text:focus {
   border-bottom: 1px solid var(--border);
   padding-bottom: 0;
 }
+/* The notebook's header stays one row: as it narrows, the title shortens, then labels give way to
+   their icons, then the tabs tighten. */
+.nb-header { flex-wrap: nowrap; container: nbhead / inline-size; }
+.nb-header > * { flex-shrink: 0; }
+.nb-header > .spacer { flex: 1 1 0; min-width: 0; }
+.nb-header > div:has(> .nb-title-btn) { flex-shrink: 1; min-width: 90px; }
+.nb-header .btn { white-space: nowrap; }
+@container nbhead (max-width: 1240px) {
+  .nb-header .tb-label,
+  .nb-header .pdf-tab-label { display: none; }
+  .nb-header .qa-field kbd { display: none; }
+}
+@container nbhead (max-width: 1060px) {
+  .nb-header .ribbon-tabs { margin-left: 4px; }
+  .nb-header .ribbon-tabs .tab { padding: 7px 10px 9px; }
+  .nb-header .ribbon-tabs .tab.active::after { left: 8px; right: 8px; }
+}
+@container nbhead (max-width: 900px) {
+  .nb-header .qa-field input { width: 64px; }
+}
 .nb-title-btn {
   font-weight: 650;
   font-size: 15px;
   font-family: var(--font-display);
-  max-width: 260px;
+  max-width: min(260px, 100%);
   overflow: hidden;
   text-overflow: ellipsis;
   gap: 6px;

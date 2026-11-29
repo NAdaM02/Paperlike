@@ -125,8 +125,7 @@ fn fail(code: &'static str, detail: impl Into<String>) -> Fail {
 fn last_line(text: &str) -> String {
     text.lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("hint:"))
-        .last()
+        .rfind(|l| !l.is_empty() && !l.starts_with("hint:"))
         .unwrap_or("")
         .chars()
         .take(300)
@@ -330,14 +329,17 @@ fn huge_files(repo: &Repo) -> HugeFiles {
 /// sibling `.tmp` for a moment; a sync at that moment must not commit it.
 const IGNORE_START: &str = "# >>> Paperlike (managed)";
 const IGNORE_END: &str = "# <<< Paperlike";
-const IGNORE_LINES: &str = "*.tmp";
+const IGNORE_LINES: &str = "*.tmp
+*.pdf.part";
 
 /// `existing` with Paperlike's block added or brought up to date; None when it already is.
 fn with_ignore_block(existing: &str) -> Option<String> {
     with_managed_block(existing, IGNORE_LINES)
 }
 
-const ATTR_LINES: &str = "*.note merge=paperlike";
+// The PDF copies are made again on every device, so two versions of one never need a choice.
+const ATTR_LINES: &str = "*.note merge=paperlike
+_PDF/** merge=ours";
 
 fn with_managed_block(existing: &str, lines: &str) -> Option<String> {
     let block = format!("{IGNORE_START}\n{lines}\n{IGNORE_END}\n");
@@ -366,6 +368,7 @@ fn keep_repo_clean(repo: &Repo) {
     if let Some(next) = with_managed_block(&existing, ATTR_LINES) {
         let _ = crate::atomic::atomic_write_string(&attrs, &next, false);
     }
+    let _ = repo.run(&["config", "merge.ours.driver", "true"]);
     if let Some(exe) = merge_exe() {
         let driver = format!("\"{}\" merge-note %O %A %B %P", exe.to_string_lossy().replace('\\', "/"));
         let _ = repo.run(&["config", "merge.paperlike.name", "Paperlike note merge"]);

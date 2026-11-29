@@ -204,7 +204,7 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
     use windows::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
 
     unsafe {
-        let mut input = CRYPT_INTEGER_BLOB {
+        let input = CRYPT_INTEGER_BLOB {
             cbData: plain.len() as u32,
             pbData: plain.as_ptr() as *mut u8,
         };
@@ -213,7 +213,7 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
             pbData: ptr::null_mut(),
         };
         CryptProtectData(
-            &mut input,
+            &input,
             PCWSTR::null(),
             None,
             None,
@@ -240,7 +240,7 @@ fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
     use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
 
     unsafe {
-        let mut input = CRYPT_INTEGER_BLOB {
+        let input = CRYPT_INTEGER_BLOB {
             cbData: sealed.len() as u32,
             pbData: sealed.as_ptr() as *mut u8,
         };
@@ -248,7 +248,7 @@ fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
             cbData: 0,
             pbData: ptr::null_mut(),
         };
-        CryptUnprotectData(&mut input, None, None, None, None, 0, &mut output)
+        CryptUnprotectData(&input, None, None, None, None, 0, &mut output)
             .map_err(|e| e.to_string())?;
         if output.pbData.is_null() || output.cbData == 0 {
             return Err("Could not decrypt the sign-in.".into());

@@ -154,6 +154,10 @@ fn cmd_merge_note(base: &str, ours: &str, theirs: &str, path: Option<&str>) -> R
     }
     let mut file = merged.file;
     note::save_note(Path::new(ours), &mut file)?;
+    // `ours` is git's temporary file: the backup the save made for it would never be used.
+    if let Ok(bak) = crate::atomic::bak_path_for(Path::new(ours)) {
+        let _ = std::fs::remove_file(bak);
+    }
     Ok(())
 }
 
@@ -244,7 +248,7 @@ fn print_items(items: &[HomeItem], depth: usize) {
             HomeItem::Note { path } => {
                 println!("{indent}[note]     {}", path_stem(path));
             }
-            HomeItem::Group { name, items: children } => {
+            HomeItem::Group { name, items: children, .. } => {
                 println!("{indent}[group]    {name}/");
                 print_items(children, depth + 1);
             }

@@ -67,43 +67,77 @@ notebook on Home once a topic is typed.
 Opens the Claude / Gemini pane on the right ([`brief.md`](brief.md), "Asking
 beside the note"). On Home nothing is attached.
 
-### 1.2 Notebook grid
+### 1.2 Home layout (Orbit Home)
 
-- Responsive grid of tiles: cover image (or generic notebook glyph in an
-  auto-colored rounded rect derived from the name hash), name beneath, standalone
-  notes use a note glyph.
-- **Hover** ≥500 ms → tooltip card with the description from `.notebook_data`
-  (nothing if none). Standalone notes: shows full path.
-- **Left click** → open Notebook view (or standalone note view §4).
-- **Right click** (notebooks) → context menu:
-  1. Change name — inline rename on the tile; renames the folder on disk.
-  2. Change image — image file picker; runs the cover pipeline
-     ([`file-formats.md`](file-formats.md) §2.2).
-  3. Change description — small text popover, saves to `.notebook_data`.
-  4. ── separator ──
-  5. Remove from Home — removes the entry from `home.json` only. Never touches
-     disk. No confirmation needed (non-destructive).
-- Right click (standalone notes): Change name / ── / Remove from Home.
-- Missing-on-disk items (folder/file gone): tile grays out with a warning badge;
-  click offers "Locate…" (file picker) or "Remove from Home".
+Code: `src/HomeOrbit.tsx` (layout, gestures, animation), `src/homeLayout.ts` (pure layout,
+tested), data changes in `HomeView.tsx`.
 
-### 1.3 "Manage notebooks" (top-right button)
-
-Enters **manage mode** (button becomes "Done"):
-
-- Tiles jiggle-free but show a grab cursor; **drag & drop reorders** the grid; drop
-  target indicated with an insertion bar.
-- **Grouping, Android-style**: dropping a tile *onto* another (center 60% of the
-  tile as the hit zone — edges mean reorder) creates a **group** containing both.
-  Group tiles render a 2×2 mini-mosaic of member covers and a name (default
-  "Group", inline-renamable). Dropping further tiles onto a group adds them.
-- Clicking a group (in normal mode) opens a centered overlay sub-grid of its
-  members; members open on click. In manage mode, clicking a group opens the same
-  overlay where members can be dragged **out** (onto the dimmed background =
-  remove from group) or reordered. A group with one member left dissolves.
-- Groups are **Home-only** (owner decision): stored purely in `home.json`, no
-  filesystem effect.
-- Esc or "Done" exits manage mode; layout saves on every completed drop.
+- **Tiles**: cover image (or a notebook glyph on a colour from the name hash), name
+  beneath; standalone notes use a note glyph. The size slider in the top bar sets the
+  tile width (112–240 px, default 168).
+- **Groups are clusters**, always open in place: the tiles sit on a ring (more rings
+  past ten) around the group's name and count in the middle, clockwise from the top.
+  Nothing outlines a group; while something is dragged, groups get a faint background
+  and empty places a dashed outline.
+- **Folding**: click the name (or **Fold away**) → the tiles draw into the middle and
+  the group becomes a **planet**: up to five covers circling a small orb, with the same
+  name-and-count pill below. Click it and the tiles fly back out to their places. A pair
+  folds and opens together.
+- **Zones**: left · middle · right. Drag a cluster by its name (or a planet) to another
+  zone or place; it settles there and the others ease aside. Only the zone and the
+  order are stored, never positions, so Home fits any width. Loose notebooks and notes
+  sit in the middle.
+- **Fitting**: Home never scrolls. The layout comes from the Home area (a docked Ask or
+  Study pane narrows it); when it does not fit, the tiles shrink below the size the
+  slider sets until it does. On a landscape area the side groups always stay beside
+  each other with Continue between them; on a portrait one they may stack.
+- **Pairs**: right-click a group's name → **Pair with ‹group›** (and **Unpair**). A pair
+  always sits left and right with the same number of places on the same ring; where
+  one half has nothing, its place stays empty. When paired, courses whose names match
+  after dropping " – Exercise" / " – Tutorial" (`courseKey`, same rule as the Study
+  pane) share a place; after that the places are the owner's, and one rule holds: a
+  place is a course together with the one opposite it. Dropping a tile on another
+  place of its own half makes the two places trade, each with what is opposite it
+  (nothing else moves; the tile opposite the target is marked while dragging).
+  Dropping it on a place of the other half moves it opposite that place, trading with
+  whatever was there: this is how two courses with different names become partners.
+  A tile brought in from outside the pair fills an empty place, or gets a new place
+  (empty opposite) when dropped on a tile. Places empty on both
+  sides close up. In the paired Exercises group a tile whose partner matches shows the
+  course name without the suffix (full name on hover); hovering a tile makes the one
+  at the same place opposite glow. Folding or moving one half does the same to the
+  other; more pairs stack downwards.
+- **Recent notes**: hovering a notebook about 300 ms (mouse or pen) fans out its three
+  most recently changed notes (by file time) with a relative date; a click opens that
+  note in its notebook. A description, if any, shows above them.
+- **Continue**: the most recently changed note on Home (title, notebook, relative
+  date) and two more below it; a click opens it at the view it was left at (the same
+  for the recent notes). Recent notes open upwards near the bottom of Home. Hidden when there
+  is none.
+- **Drag and drop** (mouse after 5 px, pen after 10 px; touch after holding 400 ms so a
+  swipe still scrolls): in a group, drop a tile on another to take its place; between
+  loose tiles, beside one to reorder or on its middle to make a new group; on a
+  group's free space or a planet to add it; anywhere outside a
+  group's circle to take it out of its group (the middle lights up). A group stays with one member; an emptied group goes
+  (and its pair ends).
+- **Touch**: holding a tile shows its recent notes and a "⋯" chip for the menu; holding a
+  group's name opens its menu, whose **Move to the left / middle / right** also serves
+  the keyboard.
+- **Right click** (notebooks): Rename (renames the folder), Change cover, Open Moodle
+  for this course, Export…, Change description, ──, Remove from Home (only
+  `home.json`, never the disk). Standalone notes: Rename / ── / Remove from Home.
+- **Right click** (group name or planet): Rename group, Fold away / Open, Pair with…,
+  Move to…, **Rotate left / Rotate right** (every place moves one step anticlockwise /
+  clockwise, empty places too; a pair turns together), Unpair, ──, Ungroup (the
+  members become loose).
+- Missing-on-disk items gray out with a badge; the menu offers **Locate…**.
+- New notebooks (Add, Detect, Moodle's Add course) join the open cluster that holds
+  the most notebooks from the same folder; otherwise they are loose.
+- Groups are **Home-only** (owner decision): stored in `home.json` (`id`, `zone`,
+  `collapsed`, `pair`, `gaps` — the empty places of a paired group — all optional), no
+  filesystem effect. Removing a notebook from a paired group leaves its place empty.
+- Motion uses transforms only and nothing moves while Home is still; with reduced
+  motion there is none.
 
 ---
 
@@ -358,3 +392,7 @@ Right-click a selection (or a selected area): **Explain from course**, **Learn
 this method**. They open the pane and send that text. The answer language is the
 chip on the row, edited under Settings → Study with About me. Nothing is sent
 until one of these buttons is pressed.
+
+## Contrast
+
+Every text colour (`--ink`, `--ink-2`, `--ink-3`, `--accent`, `--danger`, `--warn`, text on primary buttons) is at least 4.5:1 against the page and panel backgrounds in the Bright, Dark and Mix themes. `node dev-tools/contrast.mjs` measures it from `src/styles.css`. Borders are decorative and stay softer than 3:1 on purpose.

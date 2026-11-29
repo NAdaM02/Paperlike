@@ -102,10 +102,6 @@ pub(crate) fn slot_of(url: &str) -> Option<u32> {
     u.query_pairs().find(|(k, _)| k == "authuser").and_then(|(_, v)| v.parse().ok())
 }
 
-/// Keeps the pane on the remembered Google account, and remembers the one chosen. The pane opens with
-/// the address (`start_url`); if Google still shows another account, it is asked once more by slot
-/// number, and if that does not work either the account on screen is accepted. Once settled, an
-/// account change is the user's choice and is remembered.
 /// The remembered account and slot, read from the encrypted file once and kept in memory: the pane is
 /// looked at every few seconds, and that must cost a string comparison, not a file read and decryption.
 type Remembered = Option<(String, Option<u32>)>;
@@ -126,6 +122,10 @@ fn remember_account(account: &str, slot: Option<u32>) {
     *REMEMBERED.lock().unwrap_or_else(|p| p.into_inner()) = Some(Some((account.to_string(), slot)));
 }
 
+/// Keeps the pane on the remembered Google account, and remembers the one chosen. The pane opens with
+/// the address (`start_url`); if Google still shows another account, it is asked once more by slot
+/// number, and if that does not work either the account on screen is accepted. Once settled, an
+/// account change is the user's choice and is remembered.
 fn settle_account(view: &tauri::Webview, s: &Value) {
     use std::sync::atomic::Ordering::SeqCst;
     let Some(seen) = s["account"].as_str().filter(|a| a.contains('@')) else { return };
@@ -206,6 +206,9 @@ pub(crate) struct Manifest {
     files: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     legacy: std::collections::BTreeSet<String>,
+    /// Sources that came from Moodle files rather than notes; the old-name clean-up leaves them alone.
+    #[serde(default)]
+    files_added: std::collections::BTreeSet<String>,
 }
 
 fn read_manifest(notebook: &str) -> Manifest {
@@ -275,7 +278,11 @@ fn named_copy(path: &std::path::Path, name: &str) -> Result<std::path::PathBuf, 
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let safe: String = name.chars().map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
     let dest = dir.join(safe);
-    std::fs::copy(path, &dest).map_err(|e| e.to_string())?;
+    let bytes = std::fs::copy(path, &dest).map_err(|e| e.to_string())?;
+    // A PDF this small has no pages: sending it would add a source with only a name.
+    if bytes < 500 {
+        return Err(format!("The exported PDF for {name} is empty."));
+    }
     Ok(dest)
 }
 
@@ -476,7 +483,7 @@ pub async fn gnb_add_notes(app: tauri::AppHandle, note_paths: Vec<String>) -> Re
         progress(&app, i, total, &format!("preparing {name}"));
         // Earlier versions also sent a Markdown copy; sources are limited, so it goes.
         let old_md = format!("{name}.md");
-        if manifest.files.contains_key(&old_md) {
+        if manifest.files.contains_key(&old_md) && !manifest.files_added.contains(&old_md) {
             show_tab(&view, "sources").await?;
             let _ = delete_source(&view, &old_md).await;
             manifest.files.remove(&old_md);
@@ -500,7 +507,7 @@ pub async fn gnb_add_notes(app: tauri::AppHandle, note_paths: Vec<String>) -> Re
         let folder = std::path::Path::new(&path).parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         for (file, staged_name) in staged.0 {
             let source_name = if folder.is_empty() { staged_name.clone() } else { format!("{folder} - {staged_name}") };
-            if manifest.files.contains_key(&staged_name) {
+            if manifest.files.contains_key(&staged_name) && !manifest.files_added.contains(&staged_name) {
                 legacy.insert(staged_name.clone());
             }
             let hash = stamp.clone().or_else(|| file_hash(&file)).unwrap_or_default();
@@ -569,6 +576,8 @@ pub async fn gnb_add_media(app: tauri::AppHandle, items: Vec<MediaSource>) -> Re
         let (up, replaced) = upload(&app, &view, &notebook, &mut manifest, &todo).await?;
         out.uploaded = up;
         out.replaced = replaced;
+        manifest.files_added.extend(todo.iter().map(|u| u.name.clone()));
+        write_manifest(&notebook, &manifest);
     }
     progress(&app, total, total, "");
     Ok(out)
@@ -636,7 +645,11 @@ pub async fn gnb_log(app: tauri::AppHandle, line: String) -> Result<String, Stri
     }
     if std::fs::metadata(&path).map(|m| m.len() > 64 * 1024).unwrap_or(false) {
         if let Ok(text) = std::fs::read_to_string(&path) {
-            let _ = std::fs::write(&path, &text[text.len() / 2..]);
+            let mut cut = text.len() / 2;
+            while !text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            let _ = std::fs::write(&path, &text[cut..]);
         }
     }
     let clean = line.replace(['\r', '\n'], " ");
@@ -740,6 +753,10 @@ pub async fn gnb_sync(app: tauri::AppHandle, note_path: String) -> Result<bool, 
     }
     let now = view_of(&s);
     let mut data = crate::notebook::load_notebook_data(&nb).map_err(|e| e.to_string())?;
+    // Only a notebook the user linked (Link) follows the pane; browsing never links one by itself.
+    if data.gemini_notebook_url.is_none() {
+        return Ok(false);
+    }
     if data.gemini_notebook_url.as_deref() == Some(url.as_str()) && data.gemini_view.as_ref() == Some(&now) {
         return Ok(false);
     }

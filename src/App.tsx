@@ -1059,6 +1059,10 @@ export default function App() {
             refreshTiles();
             navigate({ view: "notebook", path });
           }}
+          onOpenNote={(path, notePath) => {
+            refreshTiles();
+            navigate({ view: "notebook", path, notePath });
+          }}
           onExportNotebook={(path) => navigate({ view: "notebook", path, exportAll: true })}
           onOpenStandalone={(path) => {
             refreshTiles();

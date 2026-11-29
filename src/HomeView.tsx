@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { api, DetectedItem, HomeTile, SearchHit, Settings } from "./api";
+import { api, DetectedItem, HomeTile, RecentNote, SearchHit, Settings } from "./api";
+import { HomeOrbit, type DropTarget, type OrbitControl } from "./HomeOrbit";
+import { pairPlaces, resolvePairs, type LayoutGroup, type Zone } from "./homeLayout";
 import { QuickAskField, QuickSeed } from "./QuickAsk";
 import { openStudyMenu } from "./StudyMenu";
 import { messages } from "./copy/messages";
@@ -15,7 +17,6 @@ import {
   Modal,
   PromptDialog,
   PromptState,
-  coverGradient,
   pickLocalImage,
 } from "./ui";
 import {
@@ -29,6 +30,8 @@ import {
   IcPlus,
   IcRadar,
   IcRename,
+  IcRotateCcw,
+  IcRotateCw,
   IcSearch,
   IcExport,
   IcSettings,
@@ -91,11 +94,37 @@ function flipHomeTiles(root: HTMLElement | null, apply: () => void) {
 type HomeItemJson =
   | { kind: "notebook"; path: string }
   | { kind: "note"; path: string }
-  | { kind: "group"; name: string; items: HomeItemJson[] };
+  | {
+      kind: "group";
+      name: string;
+      items: HomeItemJson[];
+      id?: string;
+      zone?: string;
+      collapsed?: boolean;
+      pair?: string;
+      gaps?: number[];
+    };
+type GroupJson = Extract<HomeItemJson, { kind: "group" }>;
+
+const gid = (g: GroupJson) => g.id ?? `group:${g.name}`;
+const groupsOf = (items: HomeItemJson[]) => items.filter((i): i is GroupJson => i.kind === "group");
+const newGroupId = () => `g${Date.now().toString(16)}${Math.random().toString(16).slice(2, 6)}`;
+
+/** Clusters that lost their last item go; their partner is no longer paired. */
+function dropEmptyGroups(items: HomeItemJson[]) {
+  const gone = new Set(groupsOf(items).filter((g) => !g.items.length).map(gid));
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (it.kind === "group" && gone.has(gid(it))) items.splice(i, 1);
+  }
+  for (const g of groupsOf(items)) if (g.pair && gone.has(g.pair)) delete g.pair;
+}
 
 type Props = {
   onOpenNotebook: (path: string) => void;
   onOpenStandalone: (path: string) => void;
+  /** Open a note inside its notebook (recent notes, Continue). */
+  onOpenNote?: (notebookPath: string, notePath: string) => void;
   onToast: (msg: string) => void;
   onOpenSearch: () => void;
   onBlankNote: () => void;
@@ -125,6 +154,7 @@ type ScanProgress = { walked: number; found: number; path: string };
 export function HomeView({
   onOpenNotebook,
   onOpenStandalone,
+  onOpenNote,
   onToast,
   onOpenSearch,
   onBlankNote,
@@ -147,32 +177,14 @@ export function HomeView({
   const [ctx, setCtx] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState>(null);
   const [prompt, setPrompt] = useState<PromptState>(null);
-  const [groupOpen, setGroupOpen] = useState<string | null>(null);
+  const [recent, setRecent] = useState<Record<string, RecentNote[]>>({});
   const [addMenu, setAddMenu] = useState<{ x: number; y: number } | null>(null);
   const [tileSize, setTileSize] = useState(() =>
     clampHomeTileSize(settings.home_tile_size ?? HOME_TILE_DEFAULT),
   );
-  const dragRef = useRef<{
-    path: string;
-    x: number;
-    y: number;
-    cx: number;
-    cy: number;
-    active: boolean;
-    pointerId: number;
-    group?: string;
-  } | null>(null);
-  const dropHintRef = useRef<{ path: string; zone: "before" | "after" | "into" } | null>(null);
-  const suppressClick = useRef(false);
   const shellRef = useRef<HTMLDivElement>(null);
+  const orbitRef = useRef<OrbitControl | null>(null);
   const tileSizeSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const draggingPathRef = useRef<string | null>(null);
-  const [dropHint, setDropHint] = useState<{ path: string; zone: "before" | "after" | "into" } | null>(null);
-  const [draggingPath, setDraggingPath] = useState<string | null>(null);
-
-  useEffect(() => {
-    draggingPathRef.current = draggingPath;
-  }, [draggingPath]);
 
   useEffect(() => {
     setTileSize(clampHomeTileSize(settings.home_tile_size ?? HOME_TILE_DEFAULT));
@@ -191,7 +203,7 @@ export function HomeView({
       if (next === tileSize) return;
       const root = shellRef.current;
       // Set the CSS var synchronously so FLIP measures the reflowed layout.
-      flipHomeTiles(draggingPathRef.current ? null : root, () => {
+      flipHomeTiles(root, () => {
         root?.style.setProperty("--home-tile-min", `${next}px`);
         setTileSize(next);
       });
@@ -206,10 +218,6 @@ export function HomeView({
     [tileSize, settings, onSettingsChange, onToast],
   );
 
-  const setHint = (h: { path: string; zone: "before" | "after" | "into" } | null) => {
-    dropHintRef.current = h;
-    setDropHint(h);
-  };
 
   const refresh = useCallback(async () => {
     try {
@@ -223,14 +231,28 @@ export function HomeView({
     refresh();
   }, [refresh, reloadKey]);
 
+  // Recent notes for the notebooks on Home, after the first paint, so Home never waits on the disk.
   useEffect(() => {
-    if (!groupOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setGroupOpen(null);
+    const paths = tiles
+      .flatMap((t) => (t.kind === "group" ? (t.group_items ?? []) : [t]))
+      .filter((t) => !t.missing)
+      .map((t) => t.path);
+    if (!paths.length) {
+      setRecent({});
+      return;
+    }
+    let dead = false;
+    const id = window.setTimeout(() => {
+      api
+        .homeRecent(paths)
+        .then((r) => !dead && setRecent(r))
+        .catch(() => {});
+    }, 0);
+    return () => {
+      dead = true;
+      window.clearTimeout(id);
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [groupOpen]);
+  }, [tiles]);
 
   /* ── adding ── */
   const addNotebooks = async () => {
@@ -350,119 +372,351 @@ export function HomeView({
     await refresh();
   };
 
-  const keyOf = (it: HomeItemJson) => (it.kind === "group" ? `group:${it.name}` : it.path);
+  const nameOf = (path: string) => {
+    for (const t of tiles) {
+      if (t.path === path) return t.name;
+      const hit = t.group_items?.find((g) => g.path === path);
+      if (hit) return hit.name;
+    }
+    return "Note";
+  };
+  const layoutGroups = (items: HomeItemJson[]): LayoutGroup[] =>
+    groupsOf(items).map((g) => ({
+      id: gid(g),
+      zone: g.zone,
+      pair: g.pair,
+      collapsed: g.collapsed,
+      gaps: g.gaps,
+      items: g.items.flatMap((i) => (i.kind === "group" ? [] : [{ path: i.path, name: nameOf(i.path) }])),
+    }));
+  /** The partner of a cluster in a valid pair, and whether `id` is the left one. */
+  const partnerOf = (items: HomeItemJson[], id: string) => {
+    const pairs = resolvePairs(layoutGroups(items));
+    const leftId = pairs.has(id) ? id : [...pairs].find(([, r]) => r === id)?.[0];
+    if (!leftId) return null;
+    const other = leftId === id ? pairs.get(id)! : leftId;
+    const g = groupsOf(items).find((x) => gid(x) === other);
+    return g ? { group: g, isLeft: leftId === id, pairs } : null;
+  };
 
-  const moveTile = async (fromKey: string, toKey: string, zone: "before" | "after" | "into") => {
-    if (fromKey === toKey) return;
+  /** A group's places: members in order with its empty places (paired groups only) kept. */
+  type Place = HomeItemJson | null;
+  const placesOf = (g: GroupJson): Place[] => {
+    const empty = new Set(g.gaps ?? []);
+    const out: Place[] = [];
+    for (let k = 0, i = 0; i < g.items.length; k++) out.push(empty.has(k) ? null : g.items[i++]);
+    return out;
+  };
+  const setPlaces = (g: GroupJson, places: Place[], paired: boolean) => {
+    let end = places.length;
+    while (end > 0 && !places[end - 1]) end--;
+    const kept = places.slice(0, end);
+    g.items = kept.filter((x): x is HomeItemJson => !!x);
+    if (paired) g.gaps = kept.flatMap((x, k) => (x ? [] : [k]));
+    else delete g.gaps;
+  };
+  /** Pairs stored exactly as Home shows them (a new pair lined up by name, places empty on both
+   * sides gone); groups without a pair keep no empty places. */
+  const normalizePlaces = (items: HomeItemJson[]) => {
+    const byId = new Map(groupsOf(items).map((g) => [gid(g), g]));
+    const lay = new Map(layoutGroups(items).map((g) => [g.id, g]));
+    const paired = new Set<string>();
+    for (const [l, r] of resolvePairs([...lay.values()])) {
+      const [left, right] = [byId.get(l)!, byId.get(r)!];
+      const objs = new Map([...left.items, ...right.items].flatMap((i) => (i.kind === "group" ? [] : [[i.path, i] as const])));
+      const p = pairPlaces(lay.get(l)!, lay.get(r)!);
+      setPlaces(left, p.l.map((x) => (x ? objs.get(x) ?? null : null)), true);
+      setPlaces(right, p.r.map((x) => (x ? objs.get(x) ?? null : null)), true);
+      paired.add(l).add(r);
+    }
+    for (const g of groupsOf(items)) if (!paired.has(gid(g))) delete g.gaps;
+  };
+
+  const moveItem = async (path: string, target: DropTarget) => {
     try {
       const items = await loadItems();
-      const fromIdx = items.findIndex((i) => keyOf(i) === fromKey);
-      if (fromIdx < 0) return;
-      const [moved] = items.splice(fromIdx, 1);
-      const toIdx = items.findIndex((i) => keyOf(i) === toKey);
-      if (toIdx < 0) {
-        items.splice(fromIdx, 0, moved);
-        return;
-      }
-      if (zone === "into" && moved.kind !== "group") {
-        const target = items[toIdx];
-        if (target.kind === "group") {
-          target.items.push(moved);
-        } else {
-          const a =
-            tiles.find((t) => t.kind !== "group" && t.path === target.path)?.name ?? "Note";
-          const b =
-            tiles.find((t) => t.kind !== "group" && t.path === moved.path)?.name ?? "Note";
-          items[toIdx] = { kind: "group", name: makeGroupName(a, b), items: [target, moved] };
-        }
+      normalizePlaces(items);
+      const all = groupsOf(items);
+      const holds = (g: GroupJson, p: string) => g.items.some((i) => i.kind !== "group" && i.path === p);
+      const isAt = (x: Place, p: string) => !!x && x.kind !== "group" && x.path === p;
+      const from = all.find((g) => holds(g, path)) ?? null;
+      const into =
+        target.kind === "group"
+          ? all.find((g) => gid(g) === target.id)
+          : target.kind === "place"
+            ? all.find((g) => gid(g) === target.group)
+            : target.kind === "tile"
+              ? all.find((g) => holds(g, target.path))
+              : undefined;
+      if (!from && !into && target.kind === "loose") return; // already loose
+
+      // Take it out. In a paired group its place stays, empty.
+      let moved: HomeItemJson;
+      let fromPlaces: Place[] = [];
+      let src = -1;
+      const fromPair = from ? partnerOf(items, gid(from)) : null;
+      if (from) {
+        fromPlaces = placesOf(from);
+        src = fromPlaces.findIndex((x) => isAt(x, path));
+        moved = fromPlaces[src]!;
+        if (fromPair) fromPlaces[src] = null;
+        else fromPlaces.splice(src, 1);
+        if (from !== into) setPlaces(from, fromPlaces, !!fromPair);
       } else {
-        const insertAt = zone === "before" ? toIdx : toIdx + 1;
-        items.splice(insertAt, 0, moved);
+        const at = items.findIndex((i) => i.kind !== "group" && i.path === path);
+        if (at < 0) return;
+        [moved] = items.splice(at, 1);
       }
+
+      if (into) {
+        const pair = partnerOf(items, gid(into));
+        const P = into === from ? fromPlaces : placesOf(into);
+        const k = target.kind === "place" ? target.index : target.kind === "tile" ? P.findIndex((x) => isAt(x, target.path)) : -1;
+        if (pair) {
+          // One rule for a pair: a place is a course and the one opposite it.
+          const O = placesOf(pair.group);
+          const pad = (a: Place[], n: number) => {
+            while (a.length < n) a.push(null);
+          };
+          if (into === from) {
+            // Within one half: the two places trade, each with what is opposite it. Nothing else moves.
+            if (k < 0) return;
+            P[src] = moved;
+            const n = Math.max(P.length, O.length, k + 1);
+            pad(P, n);
+            pad(O, n);
+            [P[src], P[k]] = [P[k], P[src]];
+            [O[src], O[k]] = [O[k], O[src]];
+            setPlaces(pair.group, O, true);
+            setPlaces(into, P, true);
+          } else if (pair.group === from) {
+            // Onto the other half: it moves opposite the place it was dropped on, trading with
+            // whatever was there. This is how two courses with different names become partners.
+            if (k < 0) return;
+            pad(fromPlaces, k + 1);
+            fromPlaces[src] = fromPlaces[k];
+            fromPlaces[k] = moved;
+            setPlaces(from, fromPlaces, true);
+          } else {
+            // From outside the pair: into an empty place, or a new place (empty opposite).
+            if (k >= 0 && !P[k]) {
+              pad(P, k);
+              P[k] = moved;
+            } else if (k >= 0) {
+              P.splice(k, 0, moved);
+              pad(O, k);
+              O.splice(k, 0, null);
+              setPlaces(pair.group, O, true);
+            } else {
+              pad(P, Math.max(P.length, O.length));
+              P.push(moved);
+            }
+            setPlaces(into, P, true);
+          }
+        } else {
+          if (k >= 0) {
+            // It takes that tile's place; moving forwards, it lands after it.
+            P.splice(into === from && src <= k ? k + 1 : k, 0, moved);
+          } else P.push(moved);
+          setPlaces(into, P, false);
+        }
+      } else if (target.kind === "loose") {
+        items.splice(items.indexOf(from!) + 1, 0, moved);
+      } else if (target.kind === "tile") {
+        const ti = items.findIndex((i) => i.kind !== "group" && i.path === target.path);
+        if (ti < 0) return;
+        const t = items[ti];
+        if (target.side === "into" && t.kind !== "group") {
+          items[ti] = {
+            kind: "group",
+            id: newGroupId(),
+            name: makeGroupName(nameOf(t.path), nameOf(path)),
+            items: [t, moved],
+            zone: "center",
+          };
+        } else items.splice(target.side === "before" ? ti : ti + 1, 0, moved);
+      } else return;
+      dropEmptyGroups(items);
+      normalizePlaces(items);
       await saveItems(items);
     } catch (e) {
       onToast(`Couldn't rearrange: ${e}`);
     }
   };
 
-  const moveWithinGroup = async (
-    groupName: string,
-    fromPath: string,
-    toPath: string,
-    zone: "before" | "after",
-  ) => {
-    if (fromPath === toPath) return;
+  const moveCluster = async (id: string, zone: Zone, before: string | null) => {
     try {
       const items = await loadItems();
-      const g = items.find((i) => i.kind === "group" && i.name === groupName);
-      if (!g || g.kind !== "group") return;
-      const fromIdx = g.items.findIndex((i) => i.kind !== "group" && i.path === fromPath);
-      if (fromIdx < 0) return;
-      const [moved] = g.items.splice(fromIdx, 1);
-      const toIdx = g.items.findIndex((i) => i.kind !== "group" && i.path === toPath);
-      if (toIdx < 0) {
-        g.items.splice(fromIdx, 0, moved);
+      const g = groupsOf(items).find((x) => gid(x) === id);
+      if (!g) return;
+      const p = partnerOf(items, id);
+      let mover = g;
+      if (p) {
+        // A pair always sits left and right; dropping it on the other side swaps the two.
+        const now = p.isLeft ? "left" : "right";
+        const side = zone === "center" ? now : zone;
+        g.zone = side;
+        p.group.zone = side === "left" ? "right" : "left";
+        mover = side === "left" ? g : p.group;
+        const hit = before ? [...p.pairs].find(([l, r]) => l === before || r === before) : undefined;
+        if (hit) before = hit[0];
+      } else g.zone = zone;
+      if (before !== gid(mover)) {
+        items.splice(items.indexOf(mover), 1);
+        const bi = before ? items.findIndex((x) => x.kind === "group" && gid(x) === before) : -1;
+        if (bi >= 0) items.splice(bi, 0, mover);
+        else items.push(mover);
+      }
+      await saveItems(items);
+    } catch (e) {
+      onToast(`Couldn't move: ${e}`);
+    }
+  };
+
+  /** Edits one cluster (its partner is passed along), then saves. */
+  const editGroups = async (
+    id: string,
+    edit: (g: GroupJson, items: HomeItemJson[], partner: GroupJson | null) => void,
+  ) => {
+    try {
+      const items = await loadItems();
+      const g = groupsOf(items).find((x) => gid(x) === id);
+      if (!g) return;
+      edit(g, items, partnerOf(items, id)?.group ?? null);
+      dropEmptyGroups(items);
+      normalizePlaces(items);
+      await saveItems(items);
+    } catch (e) {
+      onToast(String(e));
+    }
+  };
+
+  const toggleCollapse = (id: string) =>
+    editGroups(id, (g, _items, partner) => {
+      const next = !g.collapsed;
+      g.collapsed = next;
+      if (partner) partner.collapsed = next;
+    });
+
+  const pairWith = (id: string, otherId: string) =>
+    editGroups(id, (g, items) => {
+      const o = groupsOf(items).find((x) => gid(x) === otherId);
+      if (!o) return;
+      for (const x of groupsOf(items)) {
+        if (x === g || x === o || x.pair === gid(g) || x.pair === gid(o)) delete x.pair;
+      }
+      g.pair = gid(o);
+      o.pair = gid(g);
+      // Lined up by name once; after that the places are the owner's.
+      delete g.gaps;
+      delete o.gaps;
+      if (g.zone === "right") o.zone = "left";
+      else {
+        g.zone = "left";
+        o.zone = "right";
+      }
+      g.collapsed = false;
+      o.collapsed = false;
+    });
+
+  /** Turns a group one place clockwise (1) or anticlockwise (-1); a pair turns together. */
+  const rotateGroup = (id: string, dir: 1 | -1) => {
+    orbitRef.current?.capture();
+    return editGroups(id, (g, _items, partner) => {
+      const turn = <T,>(a: T[]) => (dir === 1 ? [a[a.length - 1], ...a.slice(0, -1)] : [...a.slice(1), a[0]]);
+      if (!partner) {
+        g.items = turn(g.items);
         return;
       }
-      const insertAt = zone === "before" ? toIdx : toIdx + 1;
-      g.items.splice(insertAt, 0, moved);
-      await saveItems(items);
-    } catch (e) {
-      onToast(`Couldn't rearrange: ${e}`);
-    }
+      const [P, O] = [placesOf(g), placesOf(partner)];
+      const n = Math.max(P.length, O.length);
+      while (P.length < n) P.push(null);
+      while (O.length < n) O.push(null);
+      setPlaces(g, turn(P), true);
+      setPlaces(partner, turn(O), true);
+    });
   };
 
-  const removeFromGroup = async (groupName: string, path: string) => {
-    try {
-      const items = await loadItems();
-      const g = items.find((i) => i.kind === "group" && i.name === groupName);
-      if (!g || g.kind !== "group") return;
-      const idx = g.items.findIndex((i) => i.kind !== "group" && i.path === path);
-      if (idx < 0) return;
-      const [moved] = g.items.splice(idx, 1);
-      const gi = items.indexOf(g);
-      items.splice(gi + 1, 0, moved);
-      if (g.items.length <= 1) {
-        if (g.items.length === 1) items.splice(items.indexOf(g), 1, g.items[0]);
-        else items.splice(items.indexOf(g), 1);
-        setGroupOpen(null);
-      }
-      await saveItems(items);
-    } catch (e) {
-      onToast(`Couldn't ungroup: ${e}`);
-    }
-  };
+  const unpair = (id: string) =>
+    editGroups(id, (g, _items, partner) => {
+      delete g.pair;
+      if (partner) delete partner.pair;
+    });
 
-  const renameGroup = (oldName: string) => {
+  const ungroup = (id: string) =>
+    editGroups(id, (g, items, partner) => {
+      if (partner) delete partner.pair;
+      items.splice(items.indexOf(g), 1, ...g.items);
+    });
+
+  const renameGroup = (id: string) => {
+    const tile = tiles.find((t) => t.kind === "group" && (t.group_id ?? t.path) === id);
     setPrompt({
       title: "Rename group",
       label: "Group name",
-      initial: oldName,
+      initial: tile?.name ?? "",
       onOk: async (name) => {
         if (!name.trim()) return;
-        const items = await loadItems();
-        const g = items.find((i) => i.kind === "group" && i.name === oldName);
-        if (g && g.kind === "group") g.name = name.trim();
-        await saveItems(items);
-        if (groupOpen === oldName) setGroupOpen(name.trim());
+        await editGroups(id, (g) => {
+          g.name = name.trim();
+        });
       },
     });
   };
 
+  const clusterMenu = (id: string, x: number, y: number) => {
+    const me = tiles.find((t) => t.kind === "group" && (t.group_id ?? t.path) === id);
+    if (!me) return;
+    const fold: MenuItem = {
+      label: me.collapsed ? "Open" : "Fold away",
+      icon: <IcGrid size={14} />,
+      onClick: () => (orbitRef.current ? orbitRef.current.toggle(id) : void toggleCollapse(id)),
+    };
+    if (expired) {
+      setCtx({ x, y, items: [fold] });
+      return;
+    }
+    const idOf = (t: HomeTile) => t.group_id ?? t.path;
+    const others = tiles.filter((t) => t.kind === "group" && idOf(t) !== id && idOf(t) !== me.pair);
+    const items: MenuItem[] = [
+      { label: "Rename group", icon: <IcRename size={14} />, onClick: () => renameGroup(id) },
+      fold,
+      ...others.map(
+        (o): MenuItem => ({
+          label: `Pair with ${o.name}`,
+          icon: <IcBook size={14} />,
+          onClick: () => void pairWith(id, idOf(o)),
+        }),
+      ),
+    ];
+    // Also how touch and the keyboard move a group.
+    const zoneNames: [Zone, string][] = [["left", "Move to the left"], ["center", "Move to the middle"], ["right", "Move to the right"]];
+    const here = me.zone === "left" || me.zone === "right" ? me.zone : "center";
+    for (const [z, label] of zoneNames) {
+      if (z !== here && !(me.pair && z === "center"))
+        items.push({
+          label,
+          icon: <IcGrid size={14} />,
+          onClick: () => {
+            orbitRef.current?.capture();
+            void moveCluster(id, z, null);
+          },
+        });
+    }
+    if (!me.collapsed && (me.group_items?.length ?? 0) > 1) {
+      items.push(
+        { label: "Rotate left", icon: <IcRotateCcw size={14} />, onClick: () => void rotateGroup(id, -1) },
+        { label: "Rotate right", icon: <IcRotateCw size={14} />, onClick: () => void rotateGroup(id, 1) },
+      );
+    }
+    if (me.pair) items.push({ label: "Unpair", icon: <IcUngroup size={14} />, onClick: () => void unpair(id) });
+    items.push("sep", { label: "Ungroup", icon: <IcUngroup size={14} />, onClick: () => void ungroup(id) });
+    setCtx({ x, y, items });
+  };
+
   /* ── tile actions ── */
   const tileMenu = (tile: HomeTile): MenuItem[] => {
-    if (expired) {
-      if (tile.kind === "group") {
-        return [{ label: "Open group", icon: <IcGrid size={14} />, onClick: () => setGroupOpen(tile.name) }];
-      }
-      return [];
-    }
-    if (tile.kind === "group") {
-      return [
-        { label: "Open group", icon: <IcGrid size={14} />, onClick: () => setGroupOpen(tile.name) },
-        { label: "Rename group", icon: <IcRename size={14} />, onClick: () => renameGroup(tile.name) },
-      ];
-    }
+    if (expired) return [];
     const items: MenuItem[] = [];
     if (tile.missing) {
       items.push({
@@ -589,10 +843,6 @@ export function HomeView({
   };
 
   const openTile = (tile: HomeTile) => {
-    if (tile.kind === "group") {
-      setGroupOpen(tile.name);
-      return;
-    }
     if (tile.missing) {
       onToast("Missing on disk — right-click to locate or remove");
       return;
@@ -601,208 +851,13 @@ export function HomeView({
     else onOpenStandalone(tile.path);
   };
 
-  /* ── pointer drag (HTML5 DnD is unreliable in WebView2) ── */
-  const zoneAt = (
-    clientX: number,
-    el: HTMLElement,
-    allowInto: boolean,
-  ): "before" | "after" | "into" => {
-    const r = el.getBoundingClientRect();
-    const rel = (clientX - r.left) / Math.max(1, r.width);
-    if (allowInto && rel > 0.33 && rel < 0.67) return "into";
-    return rel <= 0.5 ? "before" : "after";
-  };
-
-  const tileUnderPoint = (clientX: number, clientY: number, group?: string): HTMLElement | null => {
-    const sel = group ? ".group-grid .tile[data-path]" : ".home-grid .tile[data-path]";
-    const nodes = document.querySelectorAll<HTMLElement>(sel);
-    for (const el of nodes) {
-      const r = el.getBoundingClientRect();
-      if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
-        return el;
-      }
-    }
-    return null;
-  };
-
-  const updateDropTarget = (clientX: number, clientY: number, fromPath: string, group?: string) => {
-    const best = tileUnderPoint(clientX, clientY, group);
-    const path = best?.dataset.path;
-    if (!best || !path || path === fromPath) {
-      if (dropHintRef.current) setHint(null);
-      return;
-    }
-    const zone = zoneAt(clientX, best, !group);
-    const prev = dropHintRef.current;
-    if (!prev || prev.path !== path || prev.zone !== zone) setHint({ path, zone });
-  };
-
-  const endDrag = async () => {
-    const d = dragRef.current;
-    dragRef.current = null;
-    const hint = dropHintRef.current;
-    setDraggingPath(null);
-    setHint(null);
-    if (!d?.active) return;
-    suppressClick.current = true;
-    if (d.group) {
-      if (hint && hint.path !== d.path) {
-        await moveWithinGroup(
-          d.group,
-          d.path,
-          hint.path,
-          hint.zone === "before" ? "before" : "after",
-        );
-      } else if (!tileUnderPoint(d.cx, d.cy, d.group)) {
-        // Dropped on empty group chrome → remove from group.
-        await removeFromGroup(d.group, d.path);
-      }
-      return;
-    }
-    if (hint && hint.path !== d.path) await moveTile(d.path, hint.path, hint.zone);
-  };
-
-  const renderTile = (tile: HomeTile, inGroup?: string) => (
-    <div
-      key={tile.path}
-      data-path={tile.path}
-      role="button"
-      tabIndex={0}
-      aria-label={tile.name || "Untitled"}
-      className={[
-        "tile",
-        tile.missing ? "missing" : "",
-        draggingPath === tile.path ? "dragging" : "",
-        dropHint?.path === tile.path
-          ? `drop-${inGroup && dropHint.zone === "into" ? "after" : dropHint.zone}`
-          : "",
-      ].join(" ")}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          openTile(tile);
-        }
-      }}
-      onPointerDown={(e) => {
-        if (e.button !== 0) return;
-        if ((e.target as HTMLElement).closest("button, input, a")) return;
-        try {
-          (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-        } catch {
-          /* ignore */
-        }
-        dragRef.current = {
-          path: tile.path,
-          x: e.clientX,
-          y: e.clientY,
-          cx: e.clientX,
-          cy: e.clientY,
-          active: false,
-          pointerId: e.pointerId,
-          group: inGroup,
-        };
-      }}
-      onPointerMove={(e) => {
-        const d = dragRef.current;
-        if (!d || d.pointerId !== e.pointerId || d.path !== tile.path) return;
-        d.cx = e.clientX;
-        d.cy = e.clientY;
-        const dx = e.clientX - d.x;
-        const dy = e.clientY - d.y;
-        if (!d.active) {
-          if (dx * dx + dy * dy < 49) return;
-          d.active = true;
-          suppressClick.current = true;
-          setDraggingPath(d.path);
-        }
-        updateDropTarget(e.clientX, e.clientY, d.path, d.group);
-      }}
-      onPointerUp={async (e) => {
-        const d = dragRef.current;
-        if (!d || d.pointerId !== e.pointerId || d.path !== tile.path) return;
-        try {
-          (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
-        } catch {
-          /* ignore */
-        }
-        d.cx = e.clientX;
-        d.cy = e.clientY;
-        const wasDrag = d.active;
-        await endDrag();
-        if (!wasDrag && !suppressClick.current) openTile(tile);
-        if (wasDrag) {
-          window.setTimeout(() => {
-            suppressClick.current = false;
-          }, 0);
-        }
-      }}
-      onPointerCancel={() => {
-        void endDrag();
-      }}
-      onClick={(e) => {
-        if (suppressClick.current) {
-          e.preventDefault();
-          e.stopPropagation();
-          suppressClick.current = false;
-        }
-      }}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        setCtx({ x: e.clientX, y: e.clientY, items: tileMenu(tile) });
-      }}
-    >
-      <div className="tile-cover" style={{ background: coverGradient(tile.name) }}>
-        {tile.kind === "group" ? (
-          <div className="mosaic">
-            {(tile.group_items ?? []).slice(0, 4).map((g) => (
-              <div key={g.path} style={{ background: coverGradient(g.name) }}>
-                {g.cover_png_base64 ? (
-                  <img src={`data:image/png;base64,${g.cover_png_base64}`} alt="" draggable={false} />
-                ) : g.kind === "note" ? (
-                  <IcDoc size={16} />
-                ) : (
-                  <IcBook size={16} />
-                )}
-              </div>
-            ))}
-          </div>
-        ) : tile.cover_png_base64 ? (
-          <img src={`data:image/png;base64,${tile.cover_png_base64}`} alt="" draggable={false} />
-        ) : (
-          <div className="fallback">{tile.kind === "note" ? <IcDoc size={34} /> : <IcBook size={34} />}</div>
-        )}
-        {tile.missing && <span className="tile-badge">missing</span>}
-        {inGroup && (
-          <button
-            type="button"
-            className="tile-ungroup"
-            title="Remove from group"
-            aria-label="Remove from group"
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation();
-              void removeFromGroup(inGroup, tile.path);
-            }}
-          >
-            <IcUngroup size={14} />
-          </button>
-        )}
-      </div>
-      <div className="tile-name">{tile.name || "Untitled"}</div>
-      {tile.description && !inGroup && <div className="tile-tip">{tile.description}</div>}
-    </div>
-  );
-
-  const groupTiles = groupOpen
-    ? tiles.find((t) => t.kind === "group" && t.name === groupOpen)?.group_items ?? []
-    : [];
 
   const tileMinStyle = { ["--home-tile-min" as string]: `${tileSize}px` };
 
   return (
     <div className="app-shell" ref={shellRef} style={tileMinStyle}>
       {expired && <div className="expiry-banner">{messages.expiredBanner}</div>}
-      <div className="topbar">
+      <div className="topbar home-topbar">
         <div className="topbar-start">
           <div className="brand">
             Paperlike
@@ -815,7 +870,7 @@ export function HomeView({
             disabled={expired}
             title={expired ? messages.expiredBanner : "Start a new note"}
           >
-            <IcPlus size={15} /> New note
+            <IcPlus size={15} /> <span className="tb-label">New note</span>
           </button>
           <button
             className="btn outline"
@@ -828,7 +883,7 @@ export function HomeView({
               setAddMenu({ x: r.left, y: r.bottom + 4 });
             }}
           >
-            <IcPlus size={15} /> Add
+            <IcPlus size={15} /> <span className="tb-label">Add</span>
             <IcChevron size={12} />
           </button>
         </div>
@@ -857,7 +912,7 @@ export function HomeView({
             disabled={expired}
             onClick={(e) => openStudyMenu({ anchor: e.currentTarget.getBoundingClientRect() })}
           >
-            <IcAsk size={15} /> Study
+            <IcAsk size={15} /> <span className="tb-label">Study</span>
           </button>
           <button className="btn icon" data-tour="home-settings" title="Settings" aria-label="Settings" onClick={onOpenSettings}>
             <IcSettings size={16} />
@@ -870,9 +925,25 @@ export function HomeView({
       )}
 
       <div className="home-scroll">
-        <div className="grid home-grid" data-tour="home-grid">
-          {tiles.map((t) => renderTile(t))}
-        </div>
+        {!!tiles.length && (
+          <HomeOrbit
+            tiles={tiles}
+            tileSize={tileSize}
+            recent={recent}
+            locked={expired}
+            onOpen={openTile}
+            onOpenNote={(notebook, note) => (notebook ? onOpenNote?.(notebook, note) : onOpenStandalone(note))}
+            onTileMenu={(tile, x, y) => {
+              const items = tileMenu(tile);
+              if (items.length) setCtx({ x, y, items });
+            }}
+            onClusterMenu={clusterMenu}
+            onMoveItem={moveItem}
+            onMoveCluster={moveCluster}
+            onToggleCollapse={toggleCollapse}
+            controlRef={orbitRef}
+          />
+        )}
         {!tiles.length && (
           <div className="empty-state">
             <div className="big empty-icon" aria-hidden>
@@ -1007,46 +1078,6 @@ export function HomeView({
         </Modal>
       )}
 
-      {/* group overlay */}
-      {groupOpen && (
-        <div
-          className="group-overlay"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setGroupOpen(null);
-          }}
-        >
-          <div className="group-panel" role="dialog" aria-label={groupOpen}>
-            <header className="group-panel-head">
-              <div className="group-panel-titles">
-                <h2>{groupOpen}</h2>
-                <p>
-                  {groupTiles.length} item{groupTiles.length === 1 ? "" : "s"} · drag to reorder ·
-                  drop on empty space to remove
-                </p>
-              </div>
-              <div className="group-panel-actions">
-                <button className="btn outline" onClick={() => renameGroup(groupOpen)}>
-                  <IcRename size={14} /> Rename
-                </button>
-                <button className="btn primary" onClick={() => setGroupOpen(null)}>
-                  Done
-                </button>
-              </div>
-            </header>
-            <div className="group-grid">
-              {groupTiles.map((t) => renderTile(t, groupOpen))}
-              {!groupTiles.length && (
-                <div className="group-empty">
-                  <div className="big empty-icon" aria-hidden>
-                    <IcGrid size={36} />
-                  </div>
-                  <div>This group is empty</div>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
 
       {ctx && <ContextMenu x={ctx.x} y={ctx.y} items={ctx.items} onClose={() => setCtx(null)} />}
       <ConfirmDialog state={confirm} onClose={() => setConfirm(null)} />

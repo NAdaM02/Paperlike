@@ -31,7 +31,7 @@ Sizes: **S** ≈ ≤1 day · **M** ≈ 2–4 days · **L** ≈ 1–2 weeks.
 | B4b PDF copies in the synced repo | done: `_PDF/…`, two switches under Sync github, hash skip, delete/rename; not run against a real GitHub remote |
 | C3 merge of two devices' notes | done: `note_merge.rs`, `paperlike merge-note`, managed `.gitattributes` and driver config; not run through a real two-device merge |
 | C2 follow-ups | done: toast for notes over 50 MB, GH001 "too-big" status, Undo the unpushed commit (temp-repo test) |
-| G2 Analyze from a render | done in code: `try_render_area`, painted capture and built-in redraw as fallbacks; one headless test; not compared for speed |
+| G2 areas from a render | done for quick-question, quiz and Study areas (`renderNoteArea`); the Analyze overlay still captures the painted screen on purpose (folds) until the two are compared by eye; not compared for speed |
 | F3/F4/F6/F7 Ask pane | done in part: conversations per note + History, Pin selection, Alt+1/2/3, Esc, About me and language on fixed prompts; not done: Ctrl+J change |
 | N1 Gemini Notebook, later work | done in code: replace changed notes instead of adding, remember notebook + tab + source across restarts and sign-in, Lectures + Exercises share one notebook, failure log + Details, More menu, per-pane widths, podcast download. **Not yet run end to end with the owner** (source-row selectors for delete are guesses) |
 | X1/X2 tests and CI | vitest (34 tests), `.github/workflows/ci.yml` (Windows; clippy baseline 23); CI not run on GitHub yet |

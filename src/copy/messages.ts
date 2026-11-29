@@ -159,7 +159,7 @@ export const messages = {
   noNotesToExport: "No notes to export",
   importMarkdownTitle: "Import a Paperlike Markdown export",
   homeDragHint:
-    "Drag a notebook onto another to group them, and drag tiles to reorder.",
+    "Drop a notebook on another to make a group. Drag a group by its name to move it, click the name to fold it away.",
   shortcutsTitle: "Keyboard shortcuts",
   hideTitle: "Hide title",
   showTitle: "Show the title",

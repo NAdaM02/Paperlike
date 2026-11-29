@@ -641,7 +641,7 @@ fn entry_attributes(ent: &fs::DirEntry) -> u32 {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        return ent.metadata().map(|meta| meta.file_attributes()).unwrap_or(0);
+        ent.metadata().map(|meta| meta.file_attributes()).unwrap_or(0)
     }
     #[cfg(not(windows))]
     {
@@ -662,7 +662,7 @@ fn marker_present(dir: &Path) -> bool {
         use windows::Win32::Storage::FileSystem::GetFileAttributesW;
         let wide: Vec<u16> = marker.as_os_str().encode_wide().chain(Some(0)).collect();
         let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
-        return attrs != u32::MAX;
+        attrs != u32::MAX
     }
     #[cfg(not(windows))]
     {
@@ -670,6 +670,7 @@ fn marker_present(dir: &Path) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record(
     found: &mut Vec<DetectedItem>,
     seen: &mut HashSet<String>,

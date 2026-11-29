@@ -37,13 +37,15 @@ A browser left behind by a crash is stopped and the launch tried again.
 the bundled Selawik (Latin only, same metrics) and falls back to its own sans font for
 Greek and Cyrillic.
 
-**Areas for Analyze.** The same print page draws a rectangle of a note as a PNG
-(`render_export::try_render_area`, `Page.captureScreenshot` at the Analyze dpi, one browser
-call per shot; the editor's current objects are sent, so unsaved edits are in it). Analyze uses
-it first: nothing from the screen (no minimap, no panning into view), any part of an open note,
-the same picture however the note is scrolled. Without a browser the painted screen is captured
-instead (it shows folds), and a note that is not open uses the built-in redraw. Lecture PDFs
-are drawn as pictures in an area. Speed against the screenshot path has not been measured.
+**Areas as pictures.** The same print page can draw a rectangle of a note as a PNG
+(`render_export::try_render_area`, `Page.captureScreenshot` at the requested dpi; the editor's current
+objects are sent, so unsaved edits are in it). `noteRender.renderNoteArea` uses it first: nothing from the
+screen, any part of an open note, the same picture however the note is scrolled. It serves the quick
+question's area, the quiz area and the Study pane's handwriting transcription. Without a browser the
+painted screen is captured instead (it shows folds), and a note that is not open uses the built-in
+redraw. Lecture PDFs are drawn as pictures in an area. **The Analyze overlay itself still captures the
+painted screen** (`Analyze.captureArea`), the version known to include folds and every overlay-free
+detail; moving it to the renderer waits until the renderer's pictures have been compared with it by eye.
 
 **Fallback.** If the print bundle or a browser is missing or the print fails, the
 built-in `printpdf` exporter writes the file (no math rendering, built-in fonts), as

@@ -10,7 +10,17 @@ export type HomeTile = {
   missing: boolean;
   group_name?: string | null;
   group_items?: HomeTile[] | null;
+  /** Clusters only: stable id, zone ("left" | "center" | "right"), folded, partner id. */
+  group_id?: string | null;
+  zone?: string | null;
+  collapsed?: boolean;
+  pair?: string | null;
+  /** Paired groups: indices of empty places. */
+  gaps?: number[] | null;
 };
+
+/** A note changed recently, by file time (ms since 1970). */
+export type RecentNote = { path: string; title: string; modified: number };
 
 export type GitSyncConflict = {
   path: string;
@@ -478,6 +488,7 @@ export const api = {
   addToHome: (paths: string[], makeNotebook = true) =>
     invoke("add_to_home", { paths, makeNotebook }),
   removeFromHome: (path: string) => invoke("remove_from_home", { path }),
+  homeRecent: (paths: string[]) => invoke<Record<string, RecentNote[]>>("home_recent", { paths }),
   detectNotes: () => invoke<DetectedItem[]>("detect_notes"),
   applyDetect: (add: DetectedItem[], ignore: string[]) =>
     invoke("apply_detect", { add, ignore }),

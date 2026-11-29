@@ -96,15 +96,22 @@ AppData is migrated into the chosen path (or the AppData `checklist.md`) when th
   "items": [                           // grid order = array order
     { "kind": "notebook", "path": "C:\\Notes\\Aerospace" },
     { "kind": "note",     "path": "C:\\Notes\\loose.note" },
-    { "kind": "group", "name": "Uni", "items": [
+    { "kind": "group", "name": "Lectures", "items": [
         { "kind": "notebook", "path": "C:\\Notes\\Calc" },
         { "kind": "notebook", "path": "C:\\Notes\\Physics" }
-    ] }
+      ],
+      "id": "g18c2f3a1b9e0",   // stable; made on load when missing
+      "zone": "left",          // "left" | "center" | "right", default center
+      "collapsed": false,      // folded into a planet; left out when false
+      "pair": "g18c2f3a1c004", // the partner group's id, if paired
+      "gaps": [2]              // paired only: empty places (indices), so both halves line up
+    }
   ]
 }
 ```
 
-Groups are Home-only and never nest (a group cannot contain a group).
+Groups are Home-only and never nest (a group cannot contain a group). The order within a
+zone is the array order; loose items are in the middle (ui-flows §1.2).
 
 ### `ignored.json`
 

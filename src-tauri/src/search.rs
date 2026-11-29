@@ -388,6 +388,14 @@ pub fn index_pdfs_in_background(app: tauri::AppHandle, home: Vec<HomeItem>) {
         return;
     }
     std::thread::spawn(move || {
+        // Clears the flag even if the run panics, so a later search can start another.
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                INDEXING.store(false, Ordering::Release);
+            }
+        }
+        let _done = Done;
         let paths = AppPaths::resolve();
         let mut targets: Vec<String> = Vec::new();
         fn collect(items: &[HomeItem], out: &mut Vec<String>) {
@@ -411,7 +419,6 @@ pub fn index_pdfs_in_background(app: tauri::AppHandle, home: Vec<HomeItem>) {
             }
         }
         let _ = app.emit("pdf-index", serde_json::json!({ "state": "done", "done": total, "total": total }));
-        INDEXING.store(false, Ordering::Release);
     });
 }
 
