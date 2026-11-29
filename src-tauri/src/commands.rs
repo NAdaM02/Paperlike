@@ -199,12 +199,79 @@ fn place_with_folder_mates(items: &mut Vec<HomeItem>, new: HomeItem) {
     }
     match best {
         Some((i, _)) => {
-            if let HomeItem::Group { items: members, .. } = &mut items[i] {
-                members.push(new);
+            let spot = pair_spot(items, i, &new);
+            if let HomeItem::Group { items: members, gaps, .. } = &mut items[i] {
+                match (spot, gaps.as_mut()) {
+                    (Some(at), Some(gaps)) => put_at_place(members, gaps, new, at),
+                    _ => members.push(new),
+                }
             }
         }
         None => items.push(new),
     }
+}
+
+fn item_path(it: &HomeItem) -> Option<&str> {
+    match it {
+        HomeItem::Notebook { path } | HomeItem::Note { path } => Some(path),
+        HomeItem::Group { .. } => None,
+    }
+}
+
+/// A group's places: each holds the index of a member, or nothing (an empty place of a pair).
+fn group_places(len: usize, gaps: &[u32]) -> Vec<Option<usize>> {
+    let mut out = Vec::new();
+    let (mut i, mut k) = (0usize, 0u32);
+    while i < len {
+        if gaps.contains(&k) {
+            out.push(None);
+        } else {
+            out.push(Some(i));
+            i += 1;
+        }
+        k += 1;
+    }
+    out
+}
+
+/// Where a new member of half of a pair goes, so the pair stays lined up: opposite its course
+/// in the other half when that place is free here, else a new place after both halves.
+/// None when the group is not laid out as a pair yet (Home lines it up by name then).
+fn pair_spot(items: &[HomeItem], group: usize, new: &HomeItem) -> Option<usize> {
+    let HomeItem::Group { items: members, gaps: Some(gaps), pair: Some(pair), .. } = &items[group] else { return None };
+    let partner = items.iter().find_map(|it| match it {
+        HomeItem::Group { id: Some(id), items: m, gaps: Some(g), pair: Some(back), .. } if id == pair && Some(back) == items_id(&items[group]) => Some((m, g)),
+        _ => None,
+    });
+    let (other, other_gaps) = partner?;
+    let mine = group_places(members.len(), gaps);
+    let theirs = group_places(other.len(), other_gaps);
+    let name_key = |p: &str| crate::gnotebook::course_key(&Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+    let key = name_key(item_path(new)?);
+    let free_here = |k: usize| mine.get(k).is_none_or(|x| x.is_none());
+    let opposite = theirs.iter().enumerate().find_map(|(k, x)| {
+        let j = (*x)?;
+        (free_here(k) && item_path(&other[j]).map(name_key).as_deref() == Some(key.as_str())).then_some(k)
+    });
+    Some(opposite.unwrap_or(mine.len().max(theirs.len())))
+}
+
+fn items_id(it: &HomeItem) -> Option<&String> {
+    match it {
+        HomeItem::Group { id, .. } => id.as_ref(),
+        _ => None,
+    }
+}
+
+/// Puts `new` at place `at` of a paired group, keeping every other member at its place.
+fn put_at_place(members: &mut Vec<HomeItem>, gaps: &mut Vec<u32>, new: HomeItem, at: usize) {
+    let mut places: Vec<Option<HomeItem>> = group_places(members.len(), gaps).into_iter().map(|x| x.map(|i| members[i].clone())).collect();
+    while places.len() <= at {
+        places.push(None);
+    }
+    places[at] = Some(new);
+    *gaps = places.iter().enumerate().filter(|(_, x)| x.is_none()).map(|(k, _)| k as u32).collect();
+    *members = places.into_iter().flatten().collect();
 }
 
 /// Takes `path` out of a group. In a paired group its place stays empty, so the halves stay lined up.
@@ -1794,6 +1861,8 @@ fn stage_attachments_work(note_paths: &[String], chat: bool) -> Result<StagedFil
         let base = next_attach_base(&title);
         let mut copies: Vec<(String, Vec<u8>)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        // Lecture PDFs the built-in exporter would leave out (too big to draw as pictures).
+        let mut left_out = false;
         let pdfs: Vec<String> = note
             .media
             .keys()
@@ -1812,6 +1881,7 @@ fn stage_attachments_work(note_paths: &[String], chat: bool) -> Result<StagedFil
             let Some(bytes) = note.media.get(&name).cloned() else { continue };
             if !raster {
                 note.media.remove(&name);
+                left_out = true;
             }
             let mut file_name = safe_pdf_name(&name);
             if !seen.insert(file_name.to_ascii_lowercase()) {
@@ -1826,6 +1896,12 @@ fn stage_attachments_work(note_paths: &[String], chat: bool) -> Result<StagedFil
         let opts = ExportOptions { format: "pdf".into(), page_numbers: true, title_header: Some(title.clone()), export_date: false, geometry_block: false };
         let browser_made = !chat && crate::render_export::try_export(&[(path.clone(), title.clone(), Some(title.clone()))], &pdf, &opts).is_ok();
         if !browser_made {
+            // A Study source without its lecture pages would look empty in Gemini: better not send it.
+            if !chat && left_out {
+                return Err(format!(
+                    "{title}: its lecture PDFs need the PDF renderer, which is not ready yet (it downloads once). Try again in a minute."
+                ));
+            }
             export_caught(&note, &title, &pdf, "pdf")?;
         }
         out.push(pdf);
@@ -3309,6 +3385,47 @@ mod tests {
         // The collapsed cluster has more folder-mates but is left alone.
         assert_eq!((members(&items[0]), members(&items[1]), members(&items[2])), (2, 2, 2));
         assert!(matches!(&items[3], HomeItem::Notebook { path } if path.ends_with("Thing")));
+    }
+
+    #[test]
+    fn a_new_course_lands_opposite_its_partner_in_a_pair() {
+        let nb = |p: &str| HomeItem::Notebook { path: p.into() };
+        let pairs = |left_gaps: Vec<u32>, right_gaps: Vec<u32>| {
+            vec![
+                HomeItem::Group {
+                    name: "Lectures".into(),
+                    items: vec![nb(r"C:\TUM\Lectures\Statics"), nb(r"C:\TUM\Lectures\Lab"), nb(r"C:\TUM\Lectures\Mechanics")],
+                    id: Some("L".into()),
+                    zone: Some("left".into()),
+                    collapsed: false,
+                    pair: Some("E".into()),
+                    gaps: Some(left_gaps),
+                },
+                HomeItem::Group {
+                    name: "Exercises".into(),
+                    items: vec![nb(r"C:\TUM\Exercises\Statics – Exercise")],
+                    id: Some("E".into()),
+                    zone: Some("right".into()),
+                    collapsed: false,
+                    pair: Some("L".into()),
+                    gaps: Some(right_gaps),
+                },
+            ]
+        };
+        // Lectures: Statics, Lab, Mechanics. Exercises: Statics – Exercise only.
+        let mut items = pairs(vec![], vec![]);
+        super::place_with_folder_mates(&mut items, nb(r"C:\TUM\Exercises\Mechanics – Exercise"));
+        let HomeItem::Group { items: right, gaps, .. } = &items[1] else { panic!() };
+        // Opposite Mechanics (place 2), with place 1 left empty.
+        assert_eq!(right.len(), 2);
+        assert_eq!(gaps.as_deref(), Some(&[1u32][..]));
+        // A course with no partner goes after both halves.
+        super::place_with_folder_mates(&mut items, nb(r"C:\TUM\Exercises\Tutorial Only"));
+        let HomeItem::Group { items: right, gaps, .. } = &items[1] else { panic!() };
+        assert_eq!(right.len(), 3);
+        assert_eq!(gaps.as_deref(), Some(&[1u32][..]));
+        let HomeItem::Group { items: left, .. } = &items[0] else { panic!() };
+        assert_eq!(left.len(), 3);
     }
 
     #[test]

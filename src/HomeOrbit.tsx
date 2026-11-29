@@ -9,12 +9,8 @@ import { relativeDay } from "./relativeDate";
 import { coverGradient } from "./ui";
 import { IcBook, IcDoc } from "./icons";
 
-/** Where a dragged tile lands. In a group, "into" a tile means at that tile's place. */
-export type DropTarget =
-  | { kind: "tile"; path: string; side: "before" | "after" | "into" }
-  | { kind: "place"; group: string; index: number }
-  | { kind: "group"; id: string }
-  | { kind: "loose" };
+import type { DropTarget } from "./homeEdit";
+export type { DropTarget };
 
 type ClusterHint = { id: string; zone: Zone; before: string | null };
 
@@ -28,9 +24,10 @@ type Props = {
   onOpenNote: (notebookPath: string | null, notePath: string) => void;
   onTileMenu: (tile: HomeTile, x: number, y: number) => void;
   onClusterMenu: (id: string, x: number, y: number) => void;
-  onMoveItem: (path: string, target: DropTarget) => Promise<void> | void;
-  onMoveCluster: (id: string, zone: Zone, before: string | null) => Promise<void> | void;
-  onToggleCollapse: (id: string) => Promise<void> | void;
+  /** Resolves to false when the drop changed nothing (the tile then slides back). */
+  onMoveItem: (path: string, target: DropTarget) => Promise<boolean> | boolean;
+  onMoveCluster: (id: string, zone: Zone, before: string | null) => Promise<unknown> | void;
+  onToggleCollapse: (id: string) => Promise<unknown> | void;
   hint?: ReactNode;
   /** Lets menu actions animate: `capture` before a change, `toggle` folds with the animation. */
   controlRef?: React.MutableRefObject<OrbitControl | null>;
@@ -412,7 +409,12 @@ export function HomeOrbit(props: Props) {
         capture();
         lifted.current = el;
         window.setTimeout(() => lifted.current === el && glideBack(el), 1500);
-        void props.onMoveItem(tile.path, target);
+        void Promise.resolve(props.onMoveItem(tile.path, target)).then((ok) => {
+          if (!ok && lifted.current === el) {
+            lifted.current = null;
+            glideBack(el);
+          }
+        });
       },
     });
   };

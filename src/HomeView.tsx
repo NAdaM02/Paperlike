@@ -3,8 +3,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { api, DetectedItem, HomeTile, RecentNote, SearchHit, Settings } from "./api";
-import { HomeOrbit, type DropTarget, type OrbitControl } from "./HomeOrbit";
-import { pairPlaces, resolvePairs, type LayoutGroup, type Zone } from "./homeLayout";
+import { HomeOrbit, type OrbitControl } from "./HomeOrbit";
+import type { Zone } from "./homeLayout";
+import * as edit from "./homeEdit";
+import type { DropTarget, HomeItemJson } from "./homeEdit";
 import { QuickAskField, QuickSeed } from "./QuickAsk";
 import { openStudyMenu } from "./StudyMenu";
 import { messages } from "./copy/messages";
@@ -38,14 +40,6 @@ import {
   IcTrash,
   IcUngroup,
 } from "./icons";
-
-/** Short group title from the two tiles that formed it. */
-function makeGroupName(a: string, b: string): string {
-  const left = (a || "Note").trim() || "Note";
-  const right = (b || "Note").trim() || "Note";
-  const joined = `${left} · ${right}`;
-  return joined.length > 36 ? `${joined.slice(0, 33)}…` : joined;
-}
 
 const HOME_TILE_MIN = 112;
 const HOME_TILE_MAX = 240;
@@ -89,35 +83,6 @@ function flipHomeTiles(root: HTMLElement | null, apply: () => void) {
       });
     }
   });
-}
-
-type HomeItemJson =
-  | { kind: "notebook"; path: string }
-  | { kind: "note"; path: string }
-  | {
-      kind: "group";
-      name: string;
-      items: HomeItemJson[];
-      id?: string;
-      zone?: string;
-      collapsed?: boolean;
-      pair?: string;
-      gaps?: number[];
-    };
-type GroupJson = Extract<HomeItemJson, { kind: "group" }>;
-
-const gid = (g: GroupJson) => g.id ?? `group:${g.name}`;
-const groupsOf = (items: HomeItemJson[]) => items.filter((i): i is GroupJson => i.kind === "group");
-const newGroupId = () => `g${Date.now().toString(16)}${Math.random().toString(16).slice(2, 6)}`;
-
-/** Clusters that lost their last item go; their partner is no longer paired. */
-function dropEmptyGroups(items: HomeItemJson[]) {
-  const gone = new Set(groupsOf(items).filter((g) => !g.items.length).map(gid));
-  for (let i = items.length - 1; i >= 0; i--) {
-    const it = items[i];
-    if (it.kind === "group" && gone.has(gid(it))) items.splice(i, 1);
-  }
-  for (const g of groupsOf(items)) if (g.pair && gone.has(g.pair)) delete g.pair;
 }
 
 type Props = {
@@ -378,276 +343,33 @@ export function HomeView({
       const hit = t.group_items?.find((g) => g.path === path);
       if (hit) return hit.name;
     }
-    return "Note";
-  };
-  const layoutGroups = (items: HomeItemJson[]): LayoutGroup[] =>
-    groupsOf(items).map((g) => ({
-      id: gid(g),
-      zone: g.zone,
-      pair: g.pair,
-      collapsed: g.collapsed,
-      gaps: g.gaps,
-      items: g.items.flatMap((i) => (i.kind === "group" ? [] : [{ path: i.path, name: nameOf(i.path) }])),
-    }));
-  /** The partner of a cluster in a valid pair, and whether `id` is the left one. */
-  const partnerOf = (items: HomeItemJson[], id: string) => {
-    const pairs = resolvePairs(layoutGroups(items));
-    const leftId = pairs.has(id) ? id : [...pairs].find(([, r]) => r === id)?.[0];
-    if (!leftId) return null;
-    const other = leftId === id ? pairs.get(id)! : leftId;
-    const g = groupsOf(items).find((x) => gid(x) === other);
-    return g ? { group: g, isLeft: leftId === id, pairs } : null;
+    // Not on screen yet (just added): the folder or file name, as Home will show it.
+    return path.split(/[\\/]/).pop()?.replace(/\.note$/i, "") || "Note";
   };
 
-  /** A group's places: members in order with its empty places (paired groups only) kept. */
-  type Place = HomeItemJson | null;
-  const placesOf = (g: GroupJson): Place[] => {
-    const empty = new Set(g.gaps ?? []);
-    const out: Place[] = [];
-    for (let k = 0, i = 0; i < g.items.length; k++) out.push(empty.has(k) ? null : g.items[i++]);
-    return out;
-  };
-  const setPlaces = (g: GroupJson, places: Place[], paired: boolean) => {
-    let end = places.length;
-    while (end > 0 && !places[end - 1]) end--;
-    const kept = places.slice(0, end);
-    g.items = kept.filter((x): x is HomeItemJson => !!x);
-    if (paired) g.gaps = kept.flatMap((x, k) => (x ? [] : [k]));
-    else delete g.gaps;
-  };
-  /** Pairs stored exactly as Home shows them (a new pair lined up by name, places empty on both
-   * sides gone); groups without a pair keep no empty places. */
-  const normalizePlaces = (items: HomeItemJson[]) => {
-    const byId = new Map(groupsOf(items).map((g) => [gid(g), g]));
-    const lay = new Map(layoutGroups(items).map((g) => [g.id, g]));
-    const paired = new Set<string>();
-    for (const [l, r] of resolvePairs([...lay.values()])) {
-      const [left, right] = [byId.get(l)!, byId.get(r)!];
-      const objs = new Map([...left.items, ...right.items].flatMap((i) => (i.kind === "group" ? [] : [[i.path, i] as const])));
-      const p = pairPlaces(lay.get(l)!, lay.get(r)!);
-      setPlaces(left, p.l.map((x) => (x ? objs.get(x) ?? null : null)), true);
-      setPlaces(right, p.r.map((x) => (x ? objs.get(x) ?? null : null)), true);
-      paired.add(l).add(r);
-    }
-    for (const g of groupsOf(items)) if (!paired.has(gid(g))) delete g.gaps;
-  };
-
-  const moveItem = async (path: string, target: DropTarget) => {
+  /** Loads home.json, applies one change (homeEdit.ts) and saves it if anything changed. */
+  const change = async (apply: (items: HomeItemJson[]) => boolean, failed = "Couldn't rearrange"): Promise<boolean> => {
     try {
       const items = await loadItems();
-      normalizePlaces(items);
-      const all = groupsOf(items);
-      const holds = (g: GroupJson, p: string) => g.items.some((i) => i.kind !== "group" && i.path === p);
-      const isAt = (x: Place, p: string) => !!x && x.kind !== "group" && x.path === p;
-      const from = all.find((g) => holds(g, path)) ?? null;
-      const into =
-        target.kind === "group"
-          ? all.find((g) => gid(g) === target.id)
-          : target.kind === "place"
-            ? all.find((g) => gid(g) === target.group)
-            : target.kind === "tile"
-              ? all.find((g) => holds(g, target.path))
-              : undefined;
-      if (!from && !into && target.kind === "loose") return; // already loose
-
-      // Take it out. In a paired group its place stays, empty.
-      let moved: HomeItemJson;
-      let fromPlaces: Place[] = [];
-      let src = -1;
-      const fromPair = from ? partnerOf(items, gid(from)) : null;
-      if (from) {
-        fromPlaces = placesOf(from);
-        src = fromPlaces.findIndex((x) => isAt(x, path));
-        moved = fromPlaces[src]!;
-        if (fromPair) fromPlaces[src] = null;
-        else fromPlaces.splice(src, 1);
-        if (from !== into) setPlaces(from, fromPlaces, !!fromPair);
-      } else {
-        const at = items.findIndex((i) => i.kind !== "group" && i.path === path);
-        if (at < 0) return;
-        [moved] = items.splice(at, 1);
-      }
-
-      if (into) {
-        const pair = partnerOf(items, gid(into));
-        const P = into === from ? fromPlaces : placesOf(into);
-        const k = target.kind === "place" ? target.index : target.kind === "tile" ? P.findIndex((x) => isAt(x, target.path)) : -1;
-        if (pair) {
-          // One rule for a pair: a place is a course and the one opposite it.
-          const O = placesOf(pair.group);
-          const pad = (a: Place[], n: number) => {
-            while (a.length < n) a.push(null);
-          };
-          if (into === from) {
-            // Within one half: the two places trade, each with what is opposite it. Nothing else moves.
-            if (k < 0) return;
-            P[src] = moved;
-            const n = Math.max(P.length, O.length, k + 1);
-            pad(P, n);
-            pad(O, n);
-            [P[src], P[k]] = [P[k], P[src]];
-            [O[src], O[k]] = [O[k], O[src]];
-            setPlaces(pair.group, O, true);
-            setPlaces(into, P, true);
-          } else if (pair.group === from) {
-            // Onto the other half: it moves opposite the place it was dropped on, trading with
-            // whatever was there. This is how two courses with different names become partners.
-            if (k < 0) return;
-            pad(fromPlaces, k + 1);
-            fromPlaces[src] = fromPlaces[k];
-            fromPlaces[k] = moved;
-            setPlaces(from, fromPlaces, true);
-          } else {
-            // From outside the pair: into an empty place, or a new place (empty opposite).
-            if (k >= 0 && !P[k]) {
-              pad(P, k);
-              P[k] = moved;
-            } else if (k >= 0) {
-              P.splice(k, 0, moved);
-              pad(O, k);
-              O.splice(k, 0, null);
-              setPlaces(pair.group, O, true);
-            } else {
-              pad(P, Math.max(P.length, O.length));
-              P.push(moved);
-            }
-            setPlaces(into, P, true);
-          }
-        } else {
-          if (k >= 0) {
-            // It takes that tile's place; moving forwards, it lands after it.
-            P.splice(into === from && src <= k ? k + 1 : k, 0, moved);
-          } else P.push(moved);
-          setPlaces(into, P, false);
-        }
-      } else if (target.kind === "loose") {
-        items.splice(items.indexOf(from!) + 1, 0, moved);
-      } else if (target.kind === "tile") {
-        const ti = items.findIndex((i) => i.kind !== "group" && i.path === target.path);
-        if (ti < 0) return;
-        const t = items[ti];
-        if (target.side === "into" && t.kind !== "group") {
-          items[ti] = {
-            kind: "group",
-            id: newGroupId(),
-            name: makeGroupName(nameOf(t.path), nameOf(path)),
-            items: [t, moved],
-            zone: "center",
-          };
-        } else items.splice(target.side === "before" ? ti : ti + 1, 0, moved);
-      } else return;
-      dropEmptyGroups(items);
-      normalizePlaces(items);
+      if (!apply(items)) return false;
       await saveItems(items);
+      return true;
     } catch (e) {
-      onToast(`Couldn't rearrange: ${e}`);
+      onToast(`${failed}: ${e}`);
+      return false;
     }
   };
-
-  const moveCluster = async (id: string, zone: Zone, before: string | null) => {
-    try {
-      const items = await loadItems();
-      const g = groupsOf(items).find((x) => gid(x) === id);
-      if (!g) return;
-      const p = partnerOf(items, id);
-      let mover = g;
-      if (p) {
-        // A pair always sits left and right; dropping it on the other side swaps the two.
-        const now = p.isLeft ? "left" : "right";
-        const side = zone === "center" ? now : zone;
-        g.zone = side;
-        p.group.zone = side === "left" ? "right" : "left";
-        mover = side === "left" ? g : p.group;
-        const hit = before ? [...p.pairs].find(([l, r]) => l === before || r === before) : undefined;
-        if (hit) before = hit[0];
-      } else g.zone = zone;
-      if (before !== gid(mover)) {
-        items.splice(items.indexOf(mover), 1);
-        const bi = before ? items.findIndex((x) => x.kind === "group" && gid(x) === before) : -1;
-        if (bi >= 0) items.splice(bi, 0, mover);
-        else items.push(mover);
-      }
-      await saveItems(items);
-    } catch (e) {
-      onToast(`Couldn't move: ${e}`);
-    }
-  };
-
-  /** Edits one cluster (its partner is passed along), then saves. */
-  const editGroups = async (
-    id: string,
-    edit: (g: GroupJson, items: HomeItemJson[], partner: GroupJson | null) => void,
-  ) => {
-    try {
-      const items = await loadItems();
-      const g = groupsOf(items).find((x) => gid(x) === id);
-      if (!g) return;
-      edit(g, items, partnerOf(items, id)?.group ?? null);
-      dropEmptyGroups(items);
-      normalizePlaces(items);
-      await saveItems(items);
-    } catch (e) {
-      onToast(String(e));
-    }
-  };
-
-  const toggleCollapse = (id: string) =>
-    editGroups(id, (g, _items, partner) => {
-      const next = !g.collapsed;
-      g.collapsed = next;
-      if (partner) partner.collapsed = next;
-    });
-
-  const pairWith = (id: string, otherId: string) =>
-    editGroups(id, (g, items) => {
-      const o = groupsOf(items).find((x) => gid(x) === otherId);
-      if (!o) return;
-      for (const x of groupsOf(items)) {
-        if (x === g || x === o || x.pair === gid(g) || x.pair === gid(o)) delete x.pair;
-      }
-      g.pair = gid(o);
-      o.pair = gid(g);
-      // Lined up by name once; after that the places are the owner's.
-      delete g.gaps;
-      delete o.gaps;
-      if (g.zone === "right") o.zone = "left";
-      else {
-        g.zone = "left";
-        o.zone = "right";
-      }
-      g.collapsed = false;
-      o.collapsed = false;
-    });
-
-  /** Turns a group one place clockwise (1) or anticlockwise (-1); a pair turns together. */
+  const moveItem = (path: string, target: DropTarget) => change((items) => edit.moveItem(items, path, target, nameOf));
+  const moveCluster = (id: string, zone: Zone, before: string | null) =>
+    change((items) => edit.moveCluster(items, id, zone, before, nameOf), "Couldn't move");
+  const toggleCollapse = (id: string) => change((items) => edit.toggleCollapse(items, id, nameOf));
+  const pairWith = (id: string, otherId: string) => change((items) => edit.pairWith(items, id, otherId, nameOf));
   const rotateGroup = (id: string, dir: 1 | -1) => {
     orbitRef.current?.capture();
-    return editGroups(id, (g, _items, partner) => {
-      const turn = <T,>(a: T[]) => (dir === 1 ? [a[a.length - 1], ...a.slice(0, -1)] : [...a.slice(1), a[0]]);
-      if (!partner) {
-        g.items = turn(g.items);
-        return;
-      }
-      const [P, O] = [placesOf(g), placesOf(partner)];
-      const n = Math.max(P.length, O.length);
-      while (P.length < n) P.push(null);
-      while (O.length < n) O.push(null);
-      setPlaces(g, turn(P), true);
-      setPlaces(partner, turn(O), true);
-    });
+    return change((items) => edit.rotateGroup(items, id, dir, nameOf));
   };
-
-  const unpair = (id: string) =>
-    editGroups(id, (g, _items, partner) => {
-      delete g.pair;
-      if (partner) delete partner.pair;
-    });
-
-  const ungroup = (id: string) =>
-    editGroups(id, (g, items, partner) => {
-      if (partner) delete partner.pair;
-      items.splice(items.indexOf(g), 1, ...g.items);
-    });
+  const unpair = (id: string) => change((items) => edit.unpair(items, id, nameOf));
+  const ungroup = (id: string) => change((items) => edit.ungroup(items, id, nameOf));
 
   const renameGroup = (id: string) => {
     const tile = tiles.find((t) => t.kind === "group" && (t.group_id ?? t.path) === id);
@@ -656,10 +378,7 @@ export function HomeView({
       label: "Group name",
       initial: tile?.name ?? "",
       onOk: async (name) => {
-        if (!name.trim()) return;
-        await editGroups(id, (g) => {
-          g.name = name.trim();
-        });
+        await change((items) => edit.renameGroup(items, id, name, nameOf));
       },
     });
   };

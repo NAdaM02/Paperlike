@@ -137,7 +137,9 @@ tested), data changes in `HomeView.tsx`.
   members become loose).
 - Missing-on-disk items gray out with a badge; the menu offers **Locate…**.
 - New notebooks (Add, Detect, Moodle's Add course) join the open cluster that holds
-  the most notebooks from the same folder; otherwise they are loose.
+  the most notebooks from the same folder; otherwise they are loose. In half of a pair a
+  new course goes opposite its course in the other half when that place is free, else
+  to a new place after both halves, so the pair stays lined up.
 - Groups are **Home-only** (owner decision): stored in `home.json` (`id`, `zone`,
   `collapsed`, `pair`, `gaps` — the empty places of a paired group — all optional), no
   filesystem effect. Removing a notebook from a paired group leaves its place empty.
