@@ -1432,6 +1432,9 @@ pub async fn assistant_show(
         view.show().map_err(err_str)?;
         return Ok(false);
     }
+    if host == "notebook" {
+        crate::gnotebook::account_session_reset();
+    }
     let (load_app, load_host) = (app.clone(), host.clone());
     // Once a pane is attached the window holds several webviews, so it is no longer a WebviewWindow.
     let window = app.get_window("main").ok_or("main window is missing")?;

@@ -80,8 +80,90 @@ pub(crate) async fn show_tab(view: &tauri::Webview, name: &str) -> Result<(), St
 pub async fn gnb_state(app: tauri::AppHandle) -> Result<Value, String> {
     let Ok(view) = pane(&app) else { return Ok(json!({ "open": false })) };
     let mut s = call(&view, "state()").await.unwrap_or_else(|_| json!({}));
+    settle_account(&view, &s);
     s["open"] = json!(true);
     Ok(s)
+}
+
+/// The account has been confirmed in this pane (it opened on the remembered one, or the user chose
+/// another after that). Until then, a different account on screen is Google's default, not a choice.
+static ACCOUNT_SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ACCOUNT_TRIES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// A new pane: its account is not confirmed yet.
+pub(crate) fn account_session_reset() {
+    ACCOUNT_SETTLED.store(false, std::sync::atomic::Ordering::SeqCst);
+    ACCOUNT_TRIES.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// `authuser=<n>` of an address, when it is a number.
+pub(crate) fn slot_of(url: &str) -> Option<u32> {
+    let u = url::Url::parse(url).ok()?;
+    u.query_pairs().find(|(k, _)| k == "authuser").and_then(|(_, v)| v.parse().ok())
+}
+
+/// Keeps the pane on the remembered Google account, and remembers the one chosen. The pane opens with
+/// the address (`start_url`); if Google still shows another account, it is asked once more by slot
+/// number, and if that does not work either the account on screen is accepted. Once settled, an
+/// account change is the user's choice and is remembered.
+/// The remembered account and slot, read from the encrypted file once and kept in memory: the pane is
+/// looked at every few seconds, and that must cost a string comparison, not a file read and decryption.
+type Remembered = Option<(String, Option<u32>)>;
+static REMEMBERED: std::sync::Mutex<Option<Remembered>> = std::sync::Mutex::new(None);
+
+fn remembered() -> Remembered {
+    let mut cache = REMEMBERED.lock().unwrap_or_else(|p| p.into_inner());
+    cache
+        .get_or_insert_with(|| {
+            let paths = crate::state::AppPaths::resolve();
+            crate::secret_store::load_gemini_account(&paths).map(|a| (a, crate::secret_store::load_gemini_slot(&paths)))
+        })
+        .clone()
+}
+
+fn remember_account(account: &str, slot: Option<u32>) {
+    let _ = crate::secret_store::save_gemini_account(&crate::state::AppPaths::resolve(), account, slot);
+    *REMEMBERED.lock().unwrap_or_else(|p| p.into_inner()) = Some(Some((account.to_string(), slot)));
+}
+
+fn settle_account(view: &tauri::Webview, s: &Value) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let Some(seen) = s["account"].as_str().filter(|a| a.contains('@')) else { return };
+    if s["signedOut"] == json!(true) {
+        return;
+    }
+    let slot = s["url"].as_str().and_then(slot_of);
+    let known = remembered();
+    // The usual case, every few seconds: the remembered account is on screen. Nothing to do.
+    if ACCOUNT_SETTLED.load(SeqCst) && known.as_ref().is_some_and(|(a, k)| a == seen && (slot.is_none() || slot == *k)) {
+        return;
+    }
+    let remember = || remember_account(seen, slot);
+    match known {
+        None => {
+            ACCOUNT_SETTLED.store(true, SeqCst);
+            remember();
+        }
+        Some((r, saved)) if r == seen => {
+            ACCOUNT_SETTLED.store(true, SeqCst);
+            if slot.is_some() && slot != saved {
+                remember();
+            }
+        }
+        Some(_) if ACCOUNT_SETTLED.load(SeqCst) => remember(),
+        Some((_, saved_slot)) => {
+            if ACCOUNT_TRIES.fetch_add(1, SeqCst) == 0 {
+                if let Some(n) = saved_slot {
+                    if let Ok(u) = format!("https://notebook.google.com/?authuser={n}").parse() {
+                        let _ = view.navigate(u);
+                        return;
+                    }
+                }
+            }
+            ACCOUNT_SETTLED.store(true, SeqCst);
+            remember();
+        }
+    }
 }
 
 /// The notebook folder that holds this note, when the note lives in one.
@@ -693,24 +775,24 @@ pub(crate) fn with_account(url: &str, account: Option<&str>) -> String {
 /// Where the Study pane starts: Gemini Notebook's list, as the account used last (kept encrypted
 /// on this PC) when there is one, so it opens on that account instead of Google's default.
 pub(crate) fn start_url() -> String {
-    let account = crate::secret_store::load_gemini_account(&crate::state::AppPaths::resolve());
+    let account = remembered().map(|(a, _)| a);
     with_account("https://notebook.google.com/", account.as_deref())
 }
 
 /// The Google account the pane is signed in with now, remembered for the next start.
 #[tauri::command]
 pub fn gnb_set_account(account: String) -> Result<(), String> {
-    let paths = crate::state::AppPaths::resolve();
-    if crate::secret_store::load_gemini_account(&paths).as_deref() == Some(account.trim()) {
+    if remembered().is_some_and(|(a, _)| a == account.trim()) {
         return Ok(());
     }
-    crate::secret_store::save_gemini_account(&paths, &account)
+    remember_account(account.trim(), None);
+    Ok(())
 }
 
 /// The remembered account, if any.
 #[tauri::command]
 pub fn gnb_account() -> Option<String> {
-    crate::secret_store::load_gemini_account(&crate::state::AppPaths::resolve())
+    remembered().map(|(a, _)| a)
 }
 
 /// Opens the Gemini Notebook list for `account` (the one used last), so the pane starts on the
@@ -739,7 +821,7 @@ pub async fn gnb_open_linked(app: tauri::AppHandle, note_path: String, account: 
         }
         pause(200).await;
     };
-    let account = account.or_else(|| crate::secret_store::load_gemini_account(&crate::state::AppPaths::resolve()));
+    let account = account.or_else(|| remembered().map(|(a, _)| a));
     let parsed: url::Url = with_account(&url, account.as_deref()).parse().map_err(|e: url::ParseError| e.to_string())?;
     view.navigate(parsed).map_err(|e| e.to_string())?;
     // Back to the tab and source it was on. A miss is harmless: the notebook is open.
@@ -945,6 +1027,13 @@ pub async fn gnb_go(app: tauri::AppHandle, url: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_slot_is_read_from_the_address() {
+        assert_eq!(slot_of("https://notebook.google.com/notebook/abc?authuser=2"), Some(2));
+        assert_eq!(slot_of("https://notebook.google.com/?authuser=me%40x.org"), None);
+        assert_eq!(slot_of("https://notebook.google.com/"), None);
+    }
 
     #[test]
     fn the_account_is_asked_for_by_address() {

@@ -162,18 +162,33 @@ fn gemini_account_path(paths: &AppPaths) -> PathBuf {
 /// The Google account last used in the Study pane (its address), encrypted for this Windows user like
 /// the Moodle sign-in. The Google login itself stays in the pane's own browser profile; this only
 /// says which of the signed-in accounts to use, so the pane opens on it.
-pub fn save_gemini_account(paths: &AppPaths, account: &str) -> Result<(), String> {
+/// `slot` is Google's number for the account in this browser (`authuser=2`), kept as a fallback for
+/// pages that do not take the address.
+pub fn save_gemini_account(paths: &AppPaths, account: &str, slot: Option<u32>) -> Result<(), String> {
     paths.ensure().map_err(|e| e.to_string())?;
-    let sealed = dpapi_protect(account.trim().as_bytes())?;
+    let text = match slot {
+        Some(n) => format!("{}\n{n}", account.trim()),
+        None => account.trim().to_string(),
+    };
+    let sealed = dpapi_protect(text.as_bytes())?;
     atomic_write(&gemini_account_path(paths), &sealed)
 }
 
-pub fn load_gemini_account(paths: &AppPaths) -> Option<String> {
+fn read_gemini_account(paths: &AppPaths) -> Option<(String, Option<u32>)> {
     let sealed = fs::read(gemini_account_path(paths)).ok()?;
-    let plain = dpapi_unprotect(&sealed).ok()?;
-    let account = String::from_utf8(plain).ok()?;
-    let account = account.trim();
-    (account.contains('@') && !account.contains(char::is_whitespace)).then(|| account.to_string())
+    let plain = String::from_utf8(dpapi_unprotect(&sealed).ok()?).ok()?;
+    let mut lines = plain.lines();
+    let account = lines.next()?.trim().to_string();
+    let slot = lines.next().and_then(|l| l.trim().parse().ok());
+    (account.contains('@') && !account.contains(char::is_whitespace)).then_some((account, slot))
+}
+
+pub fn load_gemini_account(paths: &AppPaths) -> Option<String> {
+    read_gemini_account(paths).map(|(a, _)| a)
+}
+
+pub fn load_gemini_slot(paths: &AppPaths) -> Option<u32> {
+    read_gemini_account(paths).and_then(|(_, s)| s)
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -320,8 +335,11 @@ mod gemini_account_tests {
             index: root.join("index"),
         };
         assert_eq!(load_gemini_account(&paths), None);
-        save_gemini_account(&paths, "  me@mytum.de ").unwrap();
+        save_gemini_account(&paths, "  me@mytum.de ", Some(2)).unwrap();
         assert_eq!(load_gemini_account(&paths).as_deref(), Some("me@mytum.de"));
+        assert_eq!(load_gemini_slot(&paths), Some(2));
+        save_gemini_account(&paths, "me@mytum.de", None).unwrap();
+        assert_eq!(load_gemini_slot(&paths), None);
         // What is on disk is not the address.
         let raw = fs::read(gemini_account_path(&paths)).unwrap();
         assert!(!raw.windows(5).any(|w| w == b"mytum"));

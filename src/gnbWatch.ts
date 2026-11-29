@@ -7,8 +7,7 @@ const STABLE = 3;
 const dirOf = (p: string) => p.replace(/[\\/][^\\/]+$/, "");
 
 /* The Google account used in the pane is kept encrypted on this PC by the app (never in a notebook, which
-   is synced), and the pane opens on it. `known` is the last value this watcher saw or saved. */
-let known: string | null | undefined;
+   is synced), and the pane opens on it: gnotebook.rs `settle_account`. */
 
 /**
  * Keeps the Gemini notebook the pane shows, and where you are in it, saved on the Paperlike
@@ -25,7 +24,6 @@ export function watchGemini(notePath: () => string | undefined, say: (text: stri
   let saved = "";
   let broken = 0;
   let warned = false;
-  let accountChecked = false;
 
   const restore = async (path: string) => {
     restored = true;
@@ -33,28 +31,11 @@ export function watchGemini(notePath: () => string | undefined, say: (text: stri
   };
 
   const tick = async () => {
-    const path = notePath();
-    if (!path) return;
+    // Looking at the pane also keeps its Google account settled and remembered (gnotebook.rs), so it
+    // happens with no note open too.
     const s = await api.gnbState().catch(() => null);
-    if (!s?.open) return;
-    if (s.account) {
-      if (known === undefined) known = await api.gnbAccount().catch(() => null);
-      const want = known;
-      if (!accountChecked) {
-        accountChecked = true;
-        if (want && want !== s.account && !s.signedOut) {
-          // The pane opened on Google's default account: go to the one that was used last.
-          const l = await api.gnbLinked(path).catch(() => null);
-          if (l?.url) await restore(path);
-          else await api.gnbGotoList(want).catch(() => {});
-          return;
-        }
-      }
-      if (s.account !== want) {
-        known = s.account;
-        void api.gnbSetAccount(s.account).catch(() => {});
-      }
-    }
+    const path = notePath();
+    if (!path || !s?.open) return;
     if (s.signedOut) {
       // After the sign-in Google lands on its list: that is where the restore happens.
       restored = false;
