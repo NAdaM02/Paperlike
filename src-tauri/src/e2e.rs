@@ -14,6 +14,10 @@
 //!   test page instead of a real chat site. `"userAgent"` overrides the browser's name.
 //! - `{"token": "…", "paste": ["/path/file.pdf", …], "view": "<label>"}` puts the files on the
 //!   general pasteboard and sends ⌘V's action to that webview, as the chat code does.
+//! - `{"token": "…", "cdp": {"method": "Input.dispatchMouseEvent", "params": {…}}, "view": "<label>"}`
+//!   makes one DevTools-style call through commands::cdp, as the Study pane and the model picker
+//!   do: on macOS WebKit's own mouse clicks and key presses, reaching the page as the user's own.
+//!   The reply is the call's JSON result.
 //! - `{"token": "…", "snap": "/path/file.png"}` saves the page as the window shows it (with
 //!   `"view": "<label>"`, that child webview's page).
 //! - `{"token": "…", "key": {"code": 6, "chars": "z", "mods": ["cmd", "shift"]}}` posts a real
@@ -92,6 +96,9 @@ fn serve(app: AppHandle, stream: TcpStream, token: &str) {
                     let label = req.get("view").and_then(|v| v.as_str()).unwrap_or("main").to_string();
                     let files: Vec<String> = files.iter().filter_map(|f| f.as_str().map(String::from)).collect();
                     paste_files(&app, &label, &files).map(|()| "pasted".to_string())
+                } else if let Some(call) = req.get("cdp") {
+                    let label = req.get("view").and_then(|v| v.as_str()).unwrap_or("main").to_string();
+                    cdp_call(&app, &label, call.clone())
                 } else if let Some(spec) = req.get("childView") {
                     child_view(&app, spec).map(|()| "open".to_string())
                 } else if let Some(path) = req.get("snap").and_then(|v| v.as_str()) {
@@ -493,4 +500,12 @@ fn paste_files(app: &AppHandle, label: &str, files: &[String]) -> Result<(), Str
         crate::commands::copy_files_to_clipboard(files).map_err(|e| e.to_string())?;
     }
     tauri::async_runtime::block_on(crate::mac_webview::paste(&view))
+}
+
+/// One DevTools-style call through commands::cdp, as the Study pane and the model picker make it.
+fn cdp_call(app: &AppHandle, label: &str, call: serde_json::Value) -> Result<String, String> {
+    let view = app.get_webview(label).ok_or_else(|| format!("The {label} webview isn't open."))?;
+    let method = call.get("method").and_then(|v| v.as_str()).ok_or("cdp.method")?.to_string();
+    let params = call.get("params").cloned().unwrap_or_else(|| serde_json::json!({}));
+    tauri::async_runtime::block_on(crate::commands::cdp(&view, &method, params)).map(|v| v.to_string())
 }

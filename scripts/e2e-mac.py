@@ -224,8 +224,10 @@ def quit_app(app_path: Path):
     subprocess.run(["pkill", "-f", str(executable(app_path))], check=False)
     for _ in range(40):
         if not running(app_path):
-            return
+            break
         time.sleep(0.25)
+    # A headless Chrome kept warm for export outlives a killed app.
+    subprocess.run(["pkill", "-f", "Paperlike/cache/render/profile"], check=False)
 
 
 def running(app_path: Path) -> bool:
@@ -253,6 +255,8 @@ def main():
         backup = work / "app-support-backup"
         shutil.copytree(APP_SUPPORT, backup)
     docs_existed = (Path.home() / "Documents" / "Paperlike").exists()
+    caches = Path.home() / "Library" / "Caches" / "Paperlike"
+    caches_existed = caches.exists()
     agent = Path.home() / "Library/LaunchAgents/Paperlike.plist"
     agent_existed = agent.exists()
 
@@ -268,6 +272,8 @@ def main():
             shutil.copytree(backup, APP_SUPPORT)
         if not docs_existed:
             shutil.rmtree(Path.home() / "Documents" / "Paperlike", ignore_errors=True)
+        if not caches_existed:
+            shutil.rmtree(caches, ignore_errors=True)
         if not agent_existed:
             agent.unlink(missing_ok=True)
         shutil.rmtree(work, ignore_errors=True)
@@ -281,7 +287,7 @@ def run(app_path: Path, out: Path, work: Path, agent: Path):
     # ── 1. Starts, shows Home, app data in Application Support ──────────────────────
     app = launch(app_path)
     check("app starts and its test hook answers", True)
-    check("Home renders", app.wait("document.querySelector('.home-grid, .home-empty, .home')", 30))
+    check("Home renders", app.wait("document.querySelector('.home-topbar')", 30))
     time.sleep(1.5)
     app.snap(out / "01-home.png")
     check("app data folder is ~/Library/Application Support/Paperlike", APP_SUPPORT.is_dir(), str(APP_SUPPORT))
@@ -305,7 +311,7 @@ def run(app_path: Path, out: Path, work: Path, agent: Path):
         # A click on a window of an app that isn't in front only brings it forward.
         app.front()
         app.click(tile[0], tile[1])
-    check("clicking the tile opens the notebook", app.wait("document.querySelector('.nb-shell') && !document.querySelector('.home-grid')", 20))
+    check("clicking the tile opens the notebook", app.wait("document.querySelector('.nb-shell') && !document.querySelector('.home-topbar')", 20))
     time.sleep(1)
     notes_before = app.invoke("open_notebook", {"path": nb})["notes"]
 
@@ -442,6 +448,17 @@ def run(app_path: Path, out: Path, work: Path, agent: Path):
     pdfs = [o for o in doc["canvas"]["objects"] if o.get("type") == "pdf"]
     check("dropping a PDF places it on the page", len(pdfs) == 1 and pdfs[0].get("pages") == [1, 2],
           f"{len(pdfs)} PDF object(s), pages {pdfs[0].get('pages') if pdfs else None}")
+    # The PDF's bytes load over plmedia:// (WebKit's custom protocol, which the CSP must allow).
+    media_name = pdfs[0]["media"].removeprefix("media/") if pdfs else ""
+    loaded = app.js(
+        "try { const url = window.__TAURI_INTERNALS__.convertFileSrc(" + json.dumps(media_name) + ", 'plmedia');"
+        " const r = await fetch(url, { headers: { Range: 'bytes=0-3' } });"
+        " return JSON.stringify({ url, status: r.status, head: [...new Uint8Array(await r.arrayBuffer())] }); }"
+        " catch (e) { return JSON.stringify({ error: String(e) }); }"
+    )
+    check("note media loads over plmedia:// (WebKit custom protocol, allowed by the CSP)",
+          isinstance(loaded, dict) and loaded.get("status") in (200, 206) and loaded.get("head") == [37, 80, 68, 70],
+          json.dumps(loaded)[:300])
     app.snap(out / "06-pdf-placed.png")
 
     # ── 8. Export to PDF: the embedded page comes through upright and sharp ───────
@@ -449,6 +466,10 @@ def run(app_path: Path, out: Path, work: Path, agent: Path):
     app.invoke("export_note", {"args": {"notePath": newest, "dest": str(dest), "format": "pdf", "pageNumbers": True,
                                         "titleHeader": None, "exportDate": False, "geometryBlock": False}})
     check("export_note writes a PDF", dest.is_file() and dest.read_bytes()[:5] == b"%PDF-", f"{dest.stat().st_size if dest.exists() else 0} bytes")
+    browser_installed = any(Path("/Applications", name).exists() for name in ("Google Chrome.app", "Microsoft Edge.app", "Chromium.app"))
+    if browser_installed and dest.is_file():
+        # Chromium's PDF writer (Skia) made the file, so the installed browser printed it.
+        check("PDF export prints with the installed Chrome/Edge (headless)", b"Skia/PDF" in dest.read_bytes(), "marker Skia/PDF")
     if dest.is_file():
         info = render_pdf(dest, out / "export")
         pages = info["pages"]
@@ -485,15 +506,26 @@ def run(app_path: Path, out: Path, work: Path, agent: Path):
 
     # ── 12. Opening attachments: documents open, scripts are only revealed ────────
     textedit_was_running = subprocess.run(["pgrep", "-x", "TextEdit"], capture_output=True).returncode == 0
-    txt = base64.b64encode(b"hello from a note\n").decode()
-    how_txt = app.invoke("open_attachment", {"name": "readme.txt", "b64": txt})
-    how_cmd = app.invoke("open_attachment", {"name": "evil.command", "b64": base64.b64encode(b"#!/bin/sh\ntouch /tmp/paperlike-evil\n").decode()})
+    readme = work / "readme.txt"
+    readme.write_bytes(b"hello from a note\n")
+    evil = work / "evil.command"
+    evil.write_bytes(b"#!/bin/sh\ntouch /tmp/paperlike-evil\n")
+    txt_key = app.invoke("media_import", {"path": str(readme)})["key"]
+    how_txt = app.invoke("media_open", {"key": txt_key, "name": "readme.txt"})
+    cmd_key = app.invoke("media_import", {"path": str(evil)})["key"]
+    how_cmd = app.invoke("media_open", {"key": cmd_key, "name": "evil.command"})
     time.sleep(2)
     check("a .txt attachment opens in its app", how_txt.get("how") == "opened", json.dumps(how_txt))
     check("a .command attachment is revealed, never run", how_cmd.get("how") == "shown" and not Path("/tmp/paperlike-evil").exists(), json.dumps(how_cmd))
     if not textedit_was_running:  # only close what this test opened; no Apple events (they need a permission prompt)
         subprocess.run(["pkill", "-x", "TextEdit"], check=False)
     check("reveal_path (Finder)", app.invoke("reveal_path", {"path": str(pdf)}) is None)
+    # An exported file opens in its default app (Finder's open, not explorer's).
+    preview_was_running = subprocess.run(["pgrep", "-x", "Preview"], capture_output=True).returncode == 0
+    check("open_exported opens an exported PDF in its app", app.invoke("open_exported", {"path": str(dest)}) is None)
+    time.sleep(2)
+    if not preview_was_running:  # close only the app this test opened
+        subprocess.run(["pkill", "-x", "Preview"], check=False)
 
     # TextEdit and Finder came to the front; bring Paperlike back.
     time.sleep(2)
@@ -516,7 +548,7 @@ def run(app_path: Path, out: Path, work: Path, agent: Path):
     app.js("location.reload(); return '1';")  # the page reads settings when it loads
     time.sleep(1)
     app = App()
-    app.wait("document.querySelector('.home-grid, .home-empty, .home')", 20)
+    app.wait("document.querySelector('.home-topbar')", 20)
     time.sleep(1)
     app.front()
     app.key("w", "cmd")  # Window → Close Window
@@ -661,6 +693,9 @@ def chat_pane(app: App, out: Path, note: str):
           and any(n.endswith(".md") for n in names) and pdf.get("head") == "25504446" and pdf.get("size", 0) > 100
           and "What is on this page?" in str(typed),
           json.dumps({"result": res, "files": got["files"], "typed": typed}))
+    chat_cache = Path.home() / "Library" / "Caches" / "Paperlike" / "cache" / "chat"
+    check("chat attachments are staged in ~/Library/Caches/Paperlike/cache/chat",
+          chat_cache.is_dir() and any(chat_cache.iterdir()), str(chat_cache))
 
     # A chat that takes files only from the user's own paste: WebKit's ⌘V with the files on the pasteboard.
     open_view("ask-claude", "?only=paste&trusted=1")
@@ -699,6 +734,26 @@ def chat_pane(app: App, out: Path, note: str):
     check("Quick question: with no send button, Return sends it (a trusted key press)",
           last.get("done") and "Echo: Return test" in last.get("text", "") and "Sent by enter, trusted=true" in last.get("text", ""),
           json.dumps(last)[:400])
+
+    # Study and model-picker clicks and Escape: WebKit's own mouse and key events, as the user's.
+    open_view("ask-notebook")
+    sx, sy = view_js("ask-notebook", "const r = document.querySelector('#send').getBoundingClientRect();"
+                     " return JSON.stringify([r.x + r.width / 2, r.y + r.height / 2]);")
+
+    def cdp(method: str, params: dict):
+        app._ask({"cdp": {"method": method, "params": params}, "view": "ask-notebook"})
+
+    cdp("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": sx, "y": sy})
+    cdp("Input.dispatchMouseEvent", {"type": "mousePressed", "x": sx, "y": sy, "button": "left", "clickCount": 1})
+    cdp("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": sx, "y": sy, "button": "left", "clickCount": 1})
+    cdp("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+    cdp("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+    got = fx("ask-notebook")
+    clicked = any(e["way"] == "click" and e["trusted"] and e["target"] == "send" for e in got["events"])
+    escaped = any(e["way"] == "key" and e["key"] == "Escape" and e["trusted"] for e in got["events"])
+    sent = any(x["how"] == "button" and x["trusted"] for x in got["sent"])
+    check("Study and model-picker clicks and Escape reach the page as the user's own", clicked and escaped and sent,
+          json.dumps({"events": got["events"][-4:], "sent": got["sent"]})[:400])
 
     # Send to chat leaves the keyboard in the chat pane; closing the pane gives it back to the page.
     app.invoke("assistant_hide")

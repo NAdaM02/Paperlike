@@ -4,6 +4,9 @@
   drop handlers, a send button and replies in the shapes Paperlike's chat code looks for.
   It records every attach and key event (and whether WebKit marked it as the user's own) in
   window.__fx, and echoes the question and the files' names, sizes and first bytes back.
+  It also records every click (way "click", with the target's id) and Escape key press at the
+  document level in window.__fx.events, each marked trusted or not, for the model-picker and
+  Study clicks the e2e checks.
 
   Query options:
     only=input,paste,drop   which ways of attaching it takes (default: all)
@@ -29,6 +32,8 @@ const q = new URLSearchParams(location.search);
 const only = (q.get("only") || "input,paste,drop").split(",");
 const needTrusted = q.get("trusted") === "1";
 window.__fx = { events: [], files: [], sent: [] };
+document.addEventListener("click", (e) => window.__fx.events.push({ way: "click", trusted: e.isTrusted, target: e.target.id || e.target.tagName }), true);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") window.__fx.events.push({ way: "key", key: e.key, trusted: e.isTrusted }); }, true);
 const app = document.getElementById("app");
 
 if (q.get("login") === "1") {
