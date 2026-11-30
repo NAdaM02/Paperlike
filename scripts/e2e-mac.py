@@ -748,10 +748,17 @@ def chat_pane(app: App, out: Path, note: str):
     cdp("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": sx, "y": sy, "button": "left", "clickCount": 1})
     cdp("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
     cdp("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
-    got = fx("ask-notebook")
-    clicked = any(e["way"] == "click" and e["trusted"] and e["target"] == "send" for e in got["events"])
-    escaped = any(e["way"] == "key" and e["key"] == "Escape" and e["trusted"] for e in got["events"])
-    sent = any(x["how"] == "button" and x["trusted"] for x in got["sent"])
+    # WebKit hands the click to the page a moment later (the app's own clicks wait 250 ms or more
+    # before they look at the page), so read the page until it has arrived, for up to 2 s.
+    got, clicked, escaped, sent = {"events": [], "sent": []}, False, False, False
+    for _ in range(20):
+        got = fx("ask-notebook")
+        clicked = any(e["way"] == "click" and e["trusted"] and e["target"] == "send" for e in got["events"])
+        escaped = any(e["way"] == "key" and e["key"] == "Escape" and e["trusted"] for e in got["events"])
+        sent = any(x["how"] == "button" and x["trusted"] for x in got["sent"])
+        if clicked and escaped and sent:
+            break
+        time.sleep(0.1)
     check("Study and model-picker clicks and Escape reach the page as the user's own", clicked and escaped and sent,
           json.dumps({"events": got["events"][-4:], "sent": got["sent"]})[:400])
 
