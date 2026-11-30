@@ -41,6 +41,7 @@ import {
   IcTrash,
   IcUngroup,
 } from "./icons";
+import { keyLabel } from "./platform";
 
 /** Largest a Home tile gets; Home shrinks them from there until everything fits (HomeOrbit). */
 const HOME_TILE_MAX = 240;
@@ -543,7 +544,7 @@ export function HomeView({
           </button>
         </div>
         <div className="topbar-end">
-          <button className="btn icon" title="Search everywhere (Ctrl+Shift+F)" aria-label="Search everywhere" onClick={onOpenSearch}>
+          <button className="btn icon" title={keyLabel("Search everywhere (Ctrl+Shift+F)")} aria-label="Search everywhere" onClick={onOpenSearch}>
             <IcSearch size={16} />
           </button>
           <QuickAskField onAsk={onQuickAsk} onCalc={onCalc} onAnalyze={onAnalyze} disabled={expired} />
@@ -551,7 +552,7 @@ export function HomeView({
             className="btn outline"
             data-tour="home-ask"
             data-study-button
-            title={expired ? messages.premiumOff : "Ask, Quiz me from notes you pick, study sheets and the AI to use (Ctrl+J)"}
+            title={expired ? messages.premiumOff : keyLabel("Ask, Quiz me from notes you pick, study sheets and the AI to use (Ctrl+J)")}
             disabled={expired}
             onClick={(e) => openStudyMenu({ anchor: e.currentTarget.getBoundingClientRect() })}
           >

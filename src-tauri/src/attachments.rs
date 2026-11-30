@@ -1,10 +1,11 @@
 //! Files entering and leaving notes: pictures, PDFs and file chips (specs/editor.md §2.6).
 //!
 //! They enter the media store (media.rs) by path or as raw bytes and are named by
-//! content key. Opening a file chip writes a copy to a temp folder and hands it to
-//! Windows; that folder is emptied the next time the app starts.
+//! content key. Opening a file chip writes a copy to a temp folder and hands it to the
+//! system; that folder is emptied the next time the app starts.
 
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
 
 use serde::Serialize;
@@ -16,9 +17,23 @@ use crate::media;
 pub const MAX_FILE: u64 = 100 * 1024 * 1024;
 
 /// File types that would run code when opened. These are shown in Explorer instead.
+#[cfg(windows)]
 const RUNNABLE: &[&str] = &[
     "exe", "msi", "msix", "appx", "bat", "cmd", "com", "scr", "pif", "ps1", "psm1", "vbs", "vbe", "js",
     "jse", "wsf", "wsh", "hta", "lnk", "url", "reg", "cpl", "msc", "jar", "inf", "application", "gadget",
+];
+
+/// File types that would run code when opened. These are shown in Finder instead.
+/// The second group is macOS: Terminal runs `.command`/`.tool`/`.terminal` on open, Script
+/// Editor and Automator run their documents, Python Launcher runs `.py`, and the location
+/// files open whatever they point at.
+#[cfg(not(windows))]
+const RUNNABLE: &[&str] = &[
+    "exe", "msi", "msix", "appx", "bat", "cmd", "com", "scr", "pif", "ps1", "psm1", "vbs", "vbe", "js",
+    "jse", "wsf", "wsh", "hta", "lnk", "url", "reg", "cpl", "msc", "jar", "inf", "application", "gadget",
+    "command", "tool", "terminal", "sh", "bash", "zsh", "csh", "tcsh", "ksh", "py", "pyw", "pl", "rb",
+    "app", "pkg", "mpkg", "scpt", "scptd", "applescript", "workflow", "action", "prefpane", "saver",
+    "webloc", "inetloc", "fileloc",
 ];
 
 #[derive(Debug, Serialize)]
@@ -142,13 +157,18 @@ fn open(name: &str, key: &str) -> Result<Opened, String> {
     let bytes = media::read_all(key).map_err(|_| "file-open-failed".to_string())?;
     let file = write_copy(&open_root(), name, &bytes)?;
     let runnable = RUNNABLE.contains(&ext_of(name).as_str());
-    let mut cmd = Command::new("explorer");
-    if runnable {
-        cmd.arg(format!("/select,{}", file.display()));
-    } else {
-        cmd.arg(&file);
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("explorer");
+        if runnable {
+            cmd.arg(format!("/select,{}", file.display()));
+        } else {
+            cmd.arg(&file);
+        }
+        cmd.spawn().map_err(|_| "file-open-failed".to_string())?;
     }
-    cmd.spawn().map_err(|_| "file-open-failed".to_string())?;
+    #[cfg(not(windows))]
+    crate::commands::finder_open(&file, runnable).map_err(|_| "file-open-failed".to_string())?;
     Ok(Opened { how: if runnable { "shown".into() } else { "opened".into() } })
 }
 

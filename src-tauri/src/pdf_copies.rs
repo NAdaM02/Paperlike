@@ -109,6 +109,7 @@ pub fn forget(repo: &Path, note: &Path) {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn the_copy_sits_under_pdf_with_the_notes_own_path() {
         let repo = Path::new(r"C:\Users\me\TUM");

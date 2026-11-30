@@ -75,11 +75,8 @@ fn load_preset(id: &str) -> Result<PresetManifest, String> {
 }
 
 fn default_root_path(name: &str) -> PathBuf {
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let profile = profile.trim().trim_matches('"').to_string();
-        if !profile.is_empty() {
-            return PathBuf::from(profile).join(name);
-        }
+    if let Some(profile) = crate::state::home_dir() {
+        return profile.join(name);
     }
     PathBuf::from(name)
 }

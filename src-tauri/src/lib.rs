@@ -25,10 +25,17 @@ mod gif;
 mod gnotebook;
 mod gnb_podcast;
 mod gitsync;
+#[cfg(target_os = "macos")]
+mod mac_fullscreen;
+#[cfg(target_os = "macos")]
+mod mac_webview;
+mod quit_watch;
 mod checklist;
 mod google_account;
 mod moodle;
 pub mod cli;
+#[cfg(all(feature = "e2e", target_os = "macos"))]
+mod e2e;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -62,6 +69,15 @@ fn show_exit_tray(app: tauri::AppHandle) {
 /// alive behind the icon, or the next launch is the same instance.
 #[tauri::command]
 fn exit_app(app: tauri::AppHandle) {
+    quit_watch::log(&app, "exit");
+    leave(&app);
+}
+
+fn leave(app: &tauri::AppHandle) {
+    // macOS: process::exit below ends Paperlike before RunEvent::Exit, so close the browser kept warm
+    // for PDF export here, or it keeps running on its own.
+    #[cfg(target_os = "macos")]
+    render_export::shutdown();
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_visible(false);
     }
@@ -140,6 +156,10 @@ pub fn run() {
         })
         .setup(|app| {
             apply_window_icon(app)?;
+            #[cfg(target_os = "macos")]
+            install_mac_menu(app)?;
+            #[cfg(target_os = "macos")]
+            mac_fullscreen::watch(app.handle());
             install_tray(app)?;
             #[cfg(target_os = "windows")]
             disable_native_zoom(app);
@@ -158,6 +178,8 @@ pub fn run() {
                     search::index_pdfs_in_background(handle, home.items);
                 }
             });
+            #[cfg(all(feature = "e2e", target_os = "macos"))]
+            e2e::start(app.handle());
             Ok(())
         })
         .manage(AppState { paths })
@@ -166,9 +188,12 @@ pub fn run() {
             shell_open::take_pending_open,
             shell_open::register_file_association,
             set_update_ready,
+            mac_menu_fallback,
             is_force_quit,
             show_exit_tray,
             exit_app,
+            quit_watch::quit_step,
+            quit_watch::quit_cancel,
             update_needs_admin,
             commands::get_settings,
             gitsync::git_sync_status,
@@ -332,8 +357,142 @@ pub fn run() {
             if matches!(event, tauri::RunEvent::Exit) {
                 render_export::shutdown();
             }
+            #[cfg(target_os = "macos")]
+            match event {
+                // Finder: double-click a .note, drop one on the Dock icon, or Open With.
+                // macOS hands the file to the running app instead of starting a second one.
+                tauri::RunEvent::Opened { urls } => shell_open::on_open_urls(_app, &urls),
+                // Dock icon clicked while the window is hidden (closed to the tray).
+                tauri::RunEvent::Reopen { has_visible_windows: false, .. } => shell_open::present_main(_app),
+                _ => {}
+            }
         });
 }
+
+/// Close the window the way the tray's Quit does: the window finishes saving, sync and
+/// a downloaded update, then calls `exit_app`. Used by the tray and by Paperlike → Quit (⌘Q).
+fn request_quit(app: &tauri::AppHandle) {
+    FORCE_QUIT.store(true, Ordering::SeqCst);
+    if let Some(w) = app.get_window("main") {
+        let _ = w.close();
+    } else {
+        app.exit(0);
+    }
+}
+
+/// The macOS menu bar.
+///
+/// - Tauri's default Quit item terminates the process at once, skipping the window's save
+///   prompt, sync and update. Here Quit (⌘Q) goes through [`request_quit`] instead.
+/// - A menu key equivalent is taken before the page sees the key. Undo, Redo, Select All and
+///   Minimize share ⌘Z, ⇧⌘Z, ⌘A and ⌘M with the note's own shortcuts (canvas undo, select
+///   every object, insert math), so those items offer the key to the page first and fall
+///   back to the native action ([`mac_menu_fallback`]). See `src/macMenu.ts`.
+/// - Cut, Copy and Paste stay native: WebKit turns them into the DOM clipboard events the
+///   note already handles.
+#[cfg(target_os = "macos")]
+fn install_mac_menu(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu};
+    use tauri::Emitter;
+    let page_first = |action: &str, label: &str, accel: &str| {
+        MenuItem::with_id(app, format!("{PAGE_FIRST_PREFIX}{action}"), label, true, Some(accel))
+    };
+    let info = app.package_info();
+    let about = AboutMetadata {
+        name: Some(info.name.clone()),
+        version: Some(info.version.to_string()),
+        ..Default::default()
+    };
+    let quit = MenuItem::with_id(app, APP_QUIT_ID, format!("Quit {}", info.name), true, Some("CmdOrCtrl+Q"))?;
+    let app_menu = Submenu::with_items(
+        app,
+        info.name.clone(),
+        true,
+        &[
+            &PredefinedMenuItem::about(app, None, Some(about))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::services(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, None)?,
+            &PredefinedMenuItem::hide_others(app, None)?,
+            &PredefinedMenuItem::show_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &quit,
+        ],
+    )?;
+    let edit = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &page_first("undo", "Undo", "CmdOrCtrl+Z")?,
+            &page_first("redo", "Redo", "CmdOrCtrl+Shift+Z")?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &page_first("selectAll", "Select All", "CmdOrCtrl+A")?,
+        ],
+    )?;
+    let view = Submenu::with_items(app, "View", true, &[&PredefinedMenuItem::fullscreen(app, None)?])?;
+    let window = Submenu::with_items(
+        app,
+        "Window",
+        true,
+        &[
+            &page_first("minimize", "Minimize", "CmdOrCtrl+M")?,
+            &PredefinedMenuItem::maximize(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, None)?,
+        ],
+    )?;
+    app.set_menu(Menu::with_items(app, &[&app_menu, &edit, &view, &window])?)?;
+    app.on_menu_event(|app, event| {
+        if let Some(action) = event.id().as_ref().strip_prefix(PAGE_FIRST_PREFIX) {
+            let _ = app.emit_to("main", "mac-menu", action);
+        }
+    });
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+const PAGE_FIRST_PREFIX: &str = "page-first:";
+
+/// The native action behind a page-first menu item, when the page didn't use the key
+/// (typing in a field, nothing on the canvas to act on, or another pane has focus).
+#[tauri::command]
+fn mac_menu_fallback(app: tauri::AppHandle, action: String) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        if action == "minimize" {
+            let window = app.get_window("main").ok_or("The window isn't open.")?;
+            return window.minimize().map_err(|e| e.to_string());
+        }
+        let selector = match action.as_str() {
+            "undo" => objc2::sel!(undo:),
+            "redo" => objc2::sel!(redo:),
+            "selectAll" => objc2::sel!(selectAll:),
+            _ => return Err(format!("unknown menu action {action}")),
+        };
+        // Sent to the first responder, as the standard Edit item would.
+        app.run_on_main_thread(move || {
+            if let Some(mtm) = objc2::MainThreadMarker::new() {
+                let nsapp = objc2_app_kit::NSApplication::sharedApplication(mtm);
+                unsafe { nsapp.sendAction_to_from(selector, None, None) };
+            }
+        })
+        .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, action);
+        Ok(())
+    }
+}
+
+/// Menu id of Paperlike → Quit on macOS. Handled with the tray menu, which sees every menu event.
+#[cfg(target_os = "macos")]
+const APP_QUIT_ID: &str = "app-quit";
 
 /// Press-and-hold turns a pen stroke into a right-click after a short mark.
 /// Disabling that feedback lets the ink keep following the pen.
@@ -437,14 +596,9 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
             let id = event.id().as_ref();
             if id == "show" {
                 shell_open::present_main(app);
-            } else if id == "quit" {
-                FORCE_QUIT.store(true, Ordering::SeqCst);
+            } else if id == "quit" || (cfg!(target_os = "macos") && id == "app-quit") {
                 // Close, rather than destroy, so the window can install a downloaded update first.
-                if let Some(w) = app.get_window("main") {
-                    let _ = w.close();
-                } else {
-                    app.exit(0);
-                }
+                request_quit(app);
             }
         })
         .build(app)?;
@@ -454,10 +608,17 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
         let win = window.clone();
         // Always prevent OS destroy and hide: the frontend finishes sync/update in the
         // tray, then either stays (Keep running in the tray) or calls exit_app.
+        let handle = app.handle().clone();
         window.on_window_event(move |event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = win.hide();
+                quit_watch::close_requested(&handle, is_force_quit());
+            }
+            // Entering or leaving full screen resizes the window.
+            #[cfg(target_os = "macos")]
+            if let tauri::WindowEvent::Resized(_) = event {
+                mac_fullscreen::nudge();
             }
         });
     }

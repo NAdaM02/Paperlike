@@ -93,3 +93,47 @@ jobs:
           Set-Content -Path "SHA256SUMS.txt" -Value "$hash  Paperlike-setup.exe" -Encoding ascii
           $version = (Get-Content -Raw "src-tauri/tauri.conf.json" | ConvertFrom-Json).version
           gh release upload "v$version" "Paperlike-setup.exe" "SHA256SUMS.txt" --clobber
+
+  macos:
+    # Runs after the Windows job, so the GitHub release already exists when this uploads to it.
+    needs: windows
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin # Apple Silicon
+          - target: x86_64-apple-darwin # Intel
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: ${{ matrix.target }}
+
+      - name: Install frontend
+        run: npm ci
+
+      # Ad-hoc signed (tauri.macos.conf.json). For Developer ID signing and notarization,
+      # add APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY,
+      # APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID as secrets and pass them in env here.
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: Paperlike v__VERSION__
+          releaseBody: Windows installer and macOS disk images.
+          releaseDraft: false
+          prerelease: false
+          args: --target ${{ matrix.target }}
