@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { api, DetectedItem, HomeTile, RecentNote, SearchHit, Settings } from "./api";
+import { api, DetectedItem, HomeTile, RecentNote, SearchHit } from "./api";
 import { HomeOrbit, type OrbitControl } from "./HomeOrbit";
 import type { Zone } from "./homeLayout";
 import * as edit from "./homeEdit";
@@ -29,6 +29,7 @@ import {
   IcFolder,
   IcGrid,
   IcImage,
+  IcLink,
   IcPlus,
   IcRadar,
   IcRename,
@@ -41,49 +42,8 @@ import {
   IcUngroup,
 } from "./icons";
 
-const HOME_TILE_MIN = 112;
+/** Largest a Home tile gets; Home shrinks them from there until everything fits (HomeOrbit). */
 const HOME_TILE_MAX = 240;
-const HOME_TILE_DEFAULT = 168;
-
-function clampHomeTileSize(n: number): number {
-  return Math.min(HOME_TILE_MAX, Math.max(HOME_TILE_MIN, Math.round(n)));
-}
-
-/** FLIP animate tiles after a layout change (size / column reflow). */
-function flipHomeTiles(root: HTMLElement | null, apply: () => void) {
-  if (!root) {
-    apply();
-    return;
-  }
-  const tiles = Array.from(root.querySelectorAll<HTMLElement>(".tile[data-path]"));
-  const first = new Map(tiles.map((el) => [el.dataset.path!, el.getBoundingClientRect()]));
-  apply();
-  requestAnimationFrame(() => {
-    for (const el of tiles) {
-      const path = el.dataset.path;
-      if (!path) continue;
-      const a = first.get(path);
-      if (!a) continue;
-      const b = el.getBoundingClientRect();
-      const dx = a.left - b.left;
-      const dy = a.top - b.top;
-      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
-      el.style.transition = "none";
-      el.style.transform = `translate(${dx}px, ${dy}px)`;
-      el.classList.add("flip-animating");
-      requestAnimationFrame(() => {
-        el.style.transition = "";
-        el.style.transform = "";
-        const clear = () => {
-          el.classList.remove("flip-animating");
-          el.removeEventListener("transitionend", clear);
-        };
-        el.addEventListener("transitionend", clear);
-        window.setTimeout(clear, 220);
-      });
-    }
-  });
-}
 
 type Props = {
   onOpenNotebook: (path: string) => void;
@@ -97,8 +57,6 @@ type Props = {
   onCalc?: () => void;
   onAnalyze?: () => void;
   onOpenSettings: () => void;
-  settings: Settings;
-  onSettingsChange: (s: Settings) => void;
   /** Customer trial is over: open and look, do not create or rename. */
   expired?: boolean;
   /** Days left in the trial, shown beside the name. */
@@ -127,8 +85,6 @@ export function HomeView({
   onCalc,
   onAnalyze,
   onOpenSettings,
-  settings,
-  onSettingsChange,
   expired = false,
   trialDays = null,
   onOpenLicense,
@@ -144,45 +100,8 @@ export function HomeView({
   const [prompt, setPrompt] = useState<PromptState>(null);
   const [recent, setRecent] = useState<Record<string, RecentNote[]>>({});
   const [addMenu, setAddMenu] = useState<{ x: number; y: number } | null>(null);
-  const [tileSize, setTileSize] = useState(() =>
-    clampHomeTileSize(settings.home_tile_size ?? HOME_TILE_DEFAULT),
-  );
   const shellRef = useRef<HTMLDivElement>(null);
   const orbitRef = useRef<OrbitControl | null>(null);
-  const tileSizeSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    setTileSize(clampHomeTileSize(settings.home_tile_size ?? HOME_TILE_DEFAULT));
-  }, [settings.home_tile_size]);
-
-  useEffect(
-    () => () => {
-      if (tileSizeSaveTimer.current) clearTimeout(tileSizeSaveTimer.current);
-    },
-    [],
-  );
-
-  const applyTileSize = useCallback(
-    (raw: number) => {
-      const next = clampHomeTileSize(raw);
-      if (next === tileSize) return;
-      const root = shellRef.current;
-      // Set the CSS var synchronously so FLIP measures the reflowed layout.
-      flipHomeTiles(root, () => {
-        root?.style.setProperty("--home-tile-min", `${next}px`);
-        setTileSize(next);
-      });
-
-      const saved = { ...settings, home_tile_size: next };
-      onSettingsChange(saved);
-      if (tileSizeSaveTimer.current) clearTimeout(tileSizeSaveTimer.current);
-      tileSizeSaveTimer.current = setTimeout(() => {
-        void api.saveSettings(saved).catch((e) => onToast(String(e)));
-      }, 280);
-    },
-    [tileSize, settings, onSettingsChange, onToast],
-  );
-
 
   const refresh = useCallback(async () => {
     try {
@@ -433,6 +352,16 @@ export function HomeView({
     setCtx({ x, y, items });
   };
 
+  /** Opens the Study pane on a linked Gemini notebook (the pane may need a moment to appear). */
+  const openGemini = async (url: string) => {
+    window.dispatchEvent(new Event("pl:notebook-open"));
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => setTimeout(r, 300));
+      if (await api.gnbGo(url).then(() => true, () => false)) return;
+    }
+    onToast("Couldn't open the Study pane.");
+  };
+
   /* ── tile actions ── */
   const tileMenu = (tile: HomeTile): MenuItem[] => {
     if (expired) return [];
@@ -458,6 +387,14 @@ export function HomeView({
           rewrite(items2);
           await saveItems(items2);
         },
+      });
+    }
+    if (tile.kind === "notebook" && !tile.missing && tile.gemini_url) {
+      const url = tile.gemini_url;
+      items.push({
+        label: "Open Gemini Notebook",
+        icon: <IcLink size={14} />,
+        onClick: () => void openGemini(url),
       });
     }
     if (tile.kind === "notebook" && !tile.missing) {
@@ -571,10 +508,9 @@ export function HomeView({
   };
 
 
-  const tileMinStyle = { ["--home-tile-min" as string]: `${tileSize}px` };
 
   return (
-    <div className="app-shell" ref={shellRef} style={tileMinStyle}>
+    <div className="app-shell" ref={shellRef}>
       {expired && <div className="expiry-banner">{messages.expiredBanner}</div>}
       <div className="topbar home-topbar">
         <div className="topbar-start">
@@ -607,18 +543,6 @@ export function HomeView({
           </button>
         </div>
         <div className="topbar-end">
-          <label className="home-tile-size" title="Notebook size">
-            <IcGrid size={14} />
-            <input
-              type="range"
-              min={HOME_TILE_MIN}
-              max={HOME_TILE_MAX}
-              step={8}
-              value={tileSize}
-              aria-label="Notebook size"
-              onChange={(e) => applyTileSize(Number(e.target.value))}
-            />
-          </label>
           <button className="btn icon" title="Search everywhere (Ctrl+Shift+F)" aria-label="Search everywhere" onClick={onOpenSearch}>
             <IcSearch size={16} />
           </button>
@@ -647,7 +571,7 @@ export function HomeView({
         {!!tiles.length && (
           <HomeOrbit
             tiles={tiles}
-            tileSize={tileSize}
+            tileSize={HOME_TILE_MAX}
             recent={recent}
             locked={expired}
             onOpen={openTile}

@@ -3710,6 +3710,9 @@ export function NotebookView({
           </button>
         </div>
         <div className="spacer" />
+        {/* The tools on the right stay together: when the column is too narrow they move to a
+            second row as one block, never past the column's edge. */}
+        <div className="nb-head-end">
         <QuickAskField onAsk={onQuickAsk} onCalc={onCalc} onAnalyze={onAnalyze} disabled={expired} />
 <button
           className="btn outline"
@@ -3743,6 +3746,7 @@ export function NotebookView({
         <button className="btn icon" title="Settings" aria-label="Settings" onClick={onOpenSettings}>
           <IcSettings size={16} />
         </button>
+        </div>
       </div>
 
       {expired && <div className="expiry-banner">{messages.expiredBanner}</div>}

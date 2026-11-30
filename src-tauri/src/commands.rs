@@ -70,6 +70,9 @@ pub struct HomeTile {
     pub pair: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gaps: Option<Vec<u32>>,
+    /// Notebooks: the Gemini notebook linked to it, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_url: Option<String>,
 }
 
 #[tauri::command]
@@ -84,12 +87,12 @@ fn item_to_tile(it: &HomeItem) -> HomeTile {
         HomeItem::Notebook { path } => {
             let p = Path::new(path);
             let missing = !notebook::is_notebook(p);
-            let (description, cover) = if !missing {
+            let (description, cover, gemini_url) = if !missing {
                 notebook::load_notebook_data(p)
-                    .map(|d| (d.description, d.cover.map(|c| c.png_base64)))
-                    .unwrap_or((None, None))
+                    .map(|d| (d.description, d.cover.map(|c| c.png_base64), d.gemini_notebook_url))
+                    .unwrap_or((None, None, None))
             } else {
-                (None, None)
+                (None, None, None)
             };
             HomeTile {
                 kind: "notebook".into(),
@@ -108,6 +111,7 @@ fn item_to_tile(it: &HomeItem) -> HomeTile {
                 collapsed: false,
                 pair: None,
                 gaps: None,
+                gemini_url,
             }
         }
         HomeItem::Note { path } => {
@@ -129,6 +133,7 @@ fn item_to_tile(it: &HomeItem) -> HomeTile {
                 collapsed: false,
                 pair: None,
                 gaps: None,
+                gemini_url: None,
             }
         }
         HomeItem::Group { name, items, id, zone, collapsed, pair, gaps } => HomeTile {
@@ -145,6 +150,7 @@ fn item_to_tile(it: &HomeItem) -> HomeTile {
             collapsed: *collapsed,
             pair: pair.clone(),
             gaps: gaps.clone(),
+            gemini_url: None,
         },
     }
 }

@@ -19,7 +19,7 @@ screen on every launch.
 ### 1.1 Top bar
 
 One row at every width: as it narrows, the button labels give way to their icons (below
-about 1120 px), then the Ctrl+K hint (960 px), then the size slider (860 px). The notebook
+about 1120 px), then the Ctrl+K hint (960 px). The notebook
 header (§2.1) does the same: the title shortens first, then Study and PDF Preview lose their
 labels (1240 px), then the tabs tighten (1060 px) and the idle Quick question field narrows.
 
@@ -78,8 +78,8 @@ Code: `src/HomeOrbit.tsx` (layout, gestures, animation), `src/homeLayout.ts` (pu
 tested), data changes in `HomeView.tsx`.
 
 - **Tiles**: cover image (or a notebook glyph on a colour from the name hash), name
-  beneath; standalone notes use a note glyph. The size slider in the top bar sets the
-  tile width (112–240 px, default 168).
+  beneath; standalone notes use a note glyph. Their size is not set by hand: Home uses
+  the largest that fits (up to 240 px).
 - **Groups are clusters**, always open in place: the tiles sit on a ring (more rings
   past ten) around the group's name and count in the middle, clockwise from the top.
   Nothing outlines a group; while something is dragged, groups get a faint background
@@ -93,8 +93,7 @@ tested), data changes in `HomeView.tsx`.
   order are stored, never positions, so Home fits any width. Loose notebooks and notes
   sit in the middle.
 - **Fitting**: Home never scrolls. The layout comes from the Home area (a docked Ask or
-  Study pane narrows it); when it does not fit, the tiles shrink below the size the
-  slider sets until it does. On a landscape area the side groups always stay beside
+  Study pane narrows it); the tiles start at 240 px and shrink until it fits. On a landscape area the side groups always stay beside
   each other with Continue between them; on a portrait one they may stack.
 - **Pairs**: right-click a group's name → **Pair with ‹group›** (and **Unpair**). A pair
   always sits left and right with the same number of places on the same ring; where
@@ -128,8 +127,9 @@ tested), data changes in `HomeView.tsx`.
 - **Touch**: holding a tile shows its recent notes and a "⋯" chip for the menu; holding a
   group's name opens its menu, whose **Move to the left / middle / right** also serves
   the keyboard.
-- **Right click** (notebooks): Rename (renames the folder), Change cover, Open Moodle
-  for this course, Export…, Change description, ──, Remove from Home (only
+- **Right click** (notebooks): **Open Gemini Notebook** (only when one is linked: opens the
+  Study pane on it, as the account used last), Rename (renames the folder), Change cover,
+  Open Moodle for this course, Export…, Change description, ──, Remove from Home (only
   `home.json`, never the disk). Standalone notes: Rename / ── / Remove from Home.
 - **Right click** (group name or planet): Rename group, Fold away / Open, Pair with…,
   Move to…, **Rotate left / Rotate right** (every place moves one step anticlockwise /
@@ -366,8 +366,11 @@ opens the PDF named by the last citation, in the open note. **Cards** asks for
 eight cards and opens them in the quiz desk. **Link** stores the open Gemini
 notebook on this Paperlike notebook and reopens it next time.
 
-The row shows **Add notes, Explain, Method, Listen, To note** and a **More** menu
-(Add course, Practice, Show source, Cards, Save method, Link, the answer language).
+Beside "Gemini Notebook" in the pane's header sits the **course chip**: the linked course notebooks ("EM 1 + EM 1 –
+Exercise"); a click goes back to their Gemini notebook. Unlinked, it is a dashed "Link to
+*course*" that links the open Gemini notebook. The row below has, each with an icon: **Add notes, Add
+source** | **Explain, Method, Listen, To note** and a **More** menu (Add course, Practice,
+Show source, Cards, Save method, Link, the answer language).
 Link also offers "also *<the other notebook of the course>*" (Lectures and Exercises
 share a course name) so both use one Gemini notebook, and **Add course** then sends
 the notes of both. The pane keeps its own width, apart from Ask and Calendar.

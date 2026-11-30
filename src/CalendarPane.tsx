@@ -280,6 +280,8 @@ export function CalendarPane({
           <button type="button" className="on" onClick={() => void api.assistantNav(HOST, "new")} title={`Back to ${TITLE[HOST]}`}>
             {TITLE[HOST]}
           </button>
+          {/* The Study bar puts the linked course notebooks here. */}
+          {HOST === "notebook" && <span id="nb-link-slot" className="nb-link-slot" />}
         </div>
         <div className="ask-tools">
           <button className="btn icon" type="button" title="Back" onClick={() => void api.assistantNav(HOST, "back")}>

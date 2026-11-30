@@ -856,6 +856,13 @@ export default function App() {
 
   useEffect(() => () => setStudyActions(null), []);
 
+  // The docked pane's width on the page root too, so toasts and other floating things (which sit
+  // outside .app-frame) can keep clear of its native page.
+  const docked = !!ask || (calOpen && !calFloating) || (nbOpen && !nbFloating);
+  useEffect(() => {
+    document.documentElement.style.setProperty("--ask-w", docked ? `${askWidth}px` : "0px");
+  }, [docked, askWidth]);
+
   if (!settings) {
     return <div className="empty-state">Loading Paperlike…</div>;
   }
@@ -1072,8 +1079,6 @@ export default function App() {
             setSettingsTab("general");
             setSettingsOpen(true);
           }}
-          settings={settings}
-          onSettingsChange={setSettings}
           expired={CUSTOMER && (!!license?.read_only || license?.kind === "ended")}
           trialDays={CUSTOMER && license?.kind === "trial" ? license.days_left : null}
           onOpenLicense={() => {

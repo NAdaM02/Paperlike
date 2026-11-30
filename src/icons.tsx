@@ -134,6 +134,8 @@ export const IcRename = (p: P) => (
 export const IcUndo = (p: P) => <I {...p} d="M4 10h11a5 5 0 0 1 0 10h-3M4 10l4-4m-4 4 4 4" />;
 export const IcRedo = (p: P) => <I {...p} d="M20 10H9a5 5 0 0 0 0 10h3m8-10-4-4m4 4-4 4" />;
 export const IcRotateCw = (p: P) => <I {...p} d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" />;
+export const IcLink = (p: P) => <I {...p} d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1" />;
+export const IcHeadphones = (p: P) => <I {...p} d="M4 15v-3a8 8 0 0 1 16 0v3M4 15a2 2 0 0 1 2-2h1v7H6a2 2 0 0 1-2-2v-3Zm16 0a2 2 0 0 0-2-2h-1v7h1a2 2 0 0 0 2-2v-3Z" />;
 export const IcRotateCcw = (p: P) => <I {...p} d="M4 12a8 8 0 1 0 2.34-5.66M4 4v5h5" />;
 /** Reapply colour/width onto the stroke just drawn. */
 export const IcLast = (p: P) => (

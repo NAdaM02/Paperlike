@@ -99,6 +99,14 @@
       }
       return { ok: false, why: "source not listed" };
     },
+    /** True when the notebook has no sources at all: "0 sources", or the Sources panel is up (its
+     * Add sources button shows) with no source checkboxes in it. Null when that cannot be told. */
+    sourcesEmpty() {
+      const n = this.sourceCount();
+      if (n !== null) return n === 0;
+      if (!this.addSources().ok) return null;
+      return !all("input[type=checkbox], mat-checkbox, [role=checkbox]").some(vis);
+    },
     /** For each name: is a source of that name in the list? (One pass, for deletions made in Google's own page.) */
     sourcesListed(names) {
       const texts = new Set();

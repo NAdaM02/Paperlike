@@ -263,8 +263,8 @@ textarea.field-textarea:focus, .feedback-box:focus, .brief-prompt-text:focus {
 }
 .spacer { flex: 1; }
 /* Home's top bar stays one row: as it narrows, the button labels go (their icons stay), then the
-   Ctrl+K hint, then the size slider (Home fits itself anyway). */
-.home-topbar { flex-wrap: nowrap; container: topbar / inline-size; }
+   Ctrl+K hint. */
+.home-topbar { flex-wrap: nowrap; container: topbar / inline-size; overflow-x: clip; }
 .home-topbar .topbar-start,
 .home-topbar .topbar-end { flex-wrap: nowrap; }
 .home-topbar .topbar-start { flex: 0 0 auto; }
@@ -274,9 +274,6 @@ textarea.field-textarea:focus, .feedback-box:focus, .brief-prompt-text:focus {
 }
 @container topbar (max-width: 960px) {
   .home-topbar .qa-field kbd { display: none; }
-}
-@container topbar (max-width: 860px) {
-  .home-topbar .home-tile-size { display: none; }
 }
 
 /* ─── Home grid ──────────────────────────────────────────────────────── */
@@ -289,23 +286,6 @@ textarea.field-textarea:focus, .feedback-box:focus, .brief-prompt-text:focus {
   padding: 26px 30px 60px;
   max-width: 1240px;
   margin: 0 auto;
-}
-.home-tile-size {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 8px 0 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  background: var(--surface);
-  color: var(--ink-3);
-}
-.home-tile-size input[type="range"] {
-  width: 88px;
-  margin: 0;
-  accent-color: var(--accent);
-  cursor: pointer;
 }
 .tile.flip-animating {
   transition: transform 180ms ease;
@@ -947,7 +927,7 @@ textarea.field-textarea:focus, .feedback-box:focus, .brief-prompt-text:focus {
 .toast-stack {
   position: fixed;
   bottom: 18px;
-  left: 50%;
+  left: calc((100vw - var(--ask-w, 0px)) / 2); /* centred left of a docked pane */
   transform: translateX(-50%);
   display: flex;
   flex-direction: column;
@@ -991,9 +971,10 @@ textarea.field-textarea:focus, .feedback-box:focus, .brief-prompt-text:focus {
 }
 /* The notebook's header stays one row: as it narrows, the title shortens, then labels give way to
    their icons, then the tabs tighten. */
-.nb-header { flex-wrap: nowrap; container: nbhead / inline-size; }
+.nb-header { flex-wrap: wrap; container: nbhead / inline-size; overflow-x: clip; }
 .nb-header > * { flex-shrink: 0; }
 .nb-header > .spacer { flex: 1 1 0; min-width: 0; }
+.nb-head-end { display: flex; align-items: center; gap: 6px; margin-left: auto; }
 .nb-header > div:has(> .nb-title-btn) { flex-shrink: 1; min-width: 90px; }
 .nb-header .btn { white-space: nowrap; }
 @container nbhead (max-width: 1240px) {
@@ -1008,6 +989,9 @@ textarea.field-textarea:focus, .feedback-box:focus, .brief-prompt-text:focus {
 }
 @container nbhead (max-width: 900px) {
   .nb-header .qa-field input { width: 64px; }
+}
+@container nbhead (max-width: 620px) {
+  .nb-header .nb-head-end .qa-tool { display: none; }
 }
 .nb-title-btn {
   font-weight: 650;
@@ -4471,7 +4455,7 @@ svg.hl .hl-ink {
 .update-card {
   position: absolute;
   z-index: 40;
-  right: 16px;
+  right: calc(var(--ask-w, 0px) + 16px);
   bottom: 16px;
   width: 280px;
   max-width: calc(100% - 32px);
@@ -5391,7 +5375,7 @@ svg.hl .hl-ink {
   --lg-shift: #e0b43a;
   --lg-alpha: #f0567a;
   position: fixed;
-  right: 14px;
+  right: calc(var(--ask-w, 0px) + 14px); /* clear of a docked pane */
   top: 16px;
   z-index: 90;
   width: 280px;
@@ -6733,7 +6717,35 @@ body.analyzing .analyze-mark { visibility: hidden !important; }
   padding: 6px 10px;
   border-bottom: 1px solid var(--border, rgba(128, 128, 128, 0.25));
 }
-.nb-bar .btn { padding: 3px 10px; font-size: 12.5px; }
+.nb-bar .btn { padding: 3px 10px; font-size: 12.5px; gap: 5px; }
+.nb-bar .btn svg { flex: none; opacity: 0.85; }
+.nb-bar-sep { width: 1px; height: 18px; background: var(--border); margin: 0 2px; }
+/* Which course notebooks this Gemini notebook is linked to; a dashed pill while it is not. */
+.nb-link-slot { display: inline-flex; min-width: 0; margin-left: 6px; }
+.nb-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 240px;
+  min-width: 0;
+  padding: 2px 10px;
+  border: 1px dashed var(--border-2);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.nb-link.is-linked {
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-soft-2);
+  color: var(--ink);
+  font-weight: 600;
+}
+.nb-link.is-linked svg { color: var(--accent); }
+.nb-link:hover:not(:disabled) { border-color: var(--accent); }
+.nb-link-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nb-sheet {
   flex: 1 1 100%;
   display: flex;

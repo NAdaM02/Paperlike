@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { moodleDownloads, type MoodleFile } from "./moodleLog";
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { api, newId, TextObject } from "./api";
 import { markdownBlocks } from "./mdBlocks";
 import { askInBackground, defaultHost } from "./chat";
@@ -15,6 +16,7 @@ import { currentLanguage, languages, setCurrentLanguage, studyPrompt, StudyInten
 import { courseCardsPrompt, parseCards, parseReview, QuizCard, QuizReport } from "./quiz";
 import { QuizDesk } from "./QuizDesk";
 import { Modal } from "./ui";
+import { IcChevron, IcExplain, IcFolder, IcHeadphones, IcLink, IcPin, IcPlus, IcSolve } from "./icons";
 
 /** What Study asks about: the selected text, or the selected handwriting read out by the AI. */
 async function lookingAt(): Promise<string> {
@@ -212,20 +214,25 @@ export function NotebookBar({ onNote }: { onNote: (text: string) => void }) {
   /** The other notebook of this course (Lectures and Exercises), offered when Link is pressed. */
   const [sibling, setSibling] = useState<{ name: string; path: string; linked: boolean } | null>(null);
   const [alsoSibling, setAlsoSibling] = useState(true);
+  /** Whether this course notebook has its Gemini notebook saved. */
+  const [linked, setLinked] = useState(false);
+  const [linkTick, setLinkTick] = useState(0);
   useEffect(() => {
     let off = false;
     if (!note?.path) return;
     void api.gnbSibling(note.path).then((s) => !off && setSibling(s)).catch(() => {});
+    void api.gnbLinked(note.path).then((l) => !off && setLinked(!!l.url)).catch(() => {});
     return () => {
       off = true;
     };
-  }, [note?.path]);
+  }, [note?.path, linkTick]);
 
   const remember = async () => {
     if (!note) return onNote("Open a saved note first.");
     try {
       const r = await api.gnbRemember(note.path, !!sibling && alsoSibling);
       if (sibling && alsoSibling) setSibling({ ...sibling, linked: true });
+      setLinkTick((n) => n + 1);
       onNote(r.title ? `Linked “${r.title}”${sibling && alsoSibling ? ` and ${sibling.name}` : ""}.` : "Linked.");
     } catch (e) {
       failWith(e);
@@ -419,6 +426,7 @@ export function NotebookBar({ onNote }: { onNote: (text: string) => void }) {
         if (!sibling.linked) {
           await api.gnbRemember(note.path, true);
           setSibling({ ...sibling, linked: true });
+          setLinkTick((n) => n + 1);
         }
         mine.push(...(await api.openNotebook(sibling.path)).notes);
       }
@@ -527,29 +535,57 @@ export function NotebookBar({ onNote }: { onNote: (text: string) => void }) {
     setLang(next);
   };
 
+  // The course notebooks this Gemini notebook belongs to: this one, and its Lectures/Exercises twin.
+  const course = courseOf(note?.path);
+  const courses = [course, sibling?.linked ? sibling.name : null].filter(Boolean).join(" + ");
+
+  // The chip sits in the pane's header, beside "Gemini Notebook".
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  useEffect(() => setSlot(document.getElementById("nb-link-slot")), []);
+  const chip =
+    note && course ? (
+        <button
+          className={`nb-link${linked ? " is-linked" : ""}`}
+          type="button"
+          onPointerDown={(e) => e.stopPropagation()}
+          disabled={busy}
+          title={
+            linked
+              ? `Linked: ${courses}. Click to go back to its Gemini notebook.`
+              : "Not linked yet. Open the right Gemini notebook, then click to link it to this course."
+          }
+          onClick={() => (linked ? void api.gnbOpenLinked(note.path).catch(failWith) : void remember())}
+        >
+          <IcLink size={14} />
+          <span className="nb-link-name">{linked ? courses : `Link to ${course}`}</span>
+        </button>
+    ) : null;
+
   return (
     <div className="nb-bar">
+      {chip && slot && createPortal(chip, slot)}
       <button className="btn" type="button" disabled={busy || !note} title="Send this note as a PDF to your Google notebook (the lecture pages on it are in it)" onClick={() => void addNotes()}>
-        Add notes
+        <IcPlus size={14} /> Add notes
       </button>
       <button className="btn" type="button" disabled={busy} title="Send a PDF you downloaded from Moodle" onClick={() => void openSources()}>
-        Add source
+        <IcFolder size={14} /> Add source
       </button>
+      <span className="nb-bar-sep" aria-hidden />
       <button className={`btn ${mode === "explain" ? "active" : ""}`} type="button" aria-pressed={mode === "explain"} disabled={busy} title="Explain the selection from the course" onClick={() => setMode(mode === "explain" ? null : "explain")}>
-        Explain
+        <IcExplain size={14} /> Explain
       </button>
       <button className={`btn ${mode === "method" ? "active" : ""}`} type="button" aria-pressed={mode === "method"} disabled={busy} title="Learn the method behind the selection" onClick={() => setMode(mode === "method" ? null : "method")}>
-        Method
+        <IcSolve size={14} /> Method
       </button>
       <button className={`btn ${sheet ? "active" : ""}`} type="button" disabled={busy} title="Start an Audio Overview" onClick={() => void openListen()}>
-        Listen
+        <IcHeadphones size={14} /> Listen
       </button>
       <button className="btn" type="button" title="Put the last answer on the page" onClick={() => void toNote()}>
-        To note
+        <IcPin size={14} /> To note
       </button>
       <span className="nb-more-wrap">
         <button ref={moreBtn} className={`btn ${more ? "active" : ""}`} type="button" aria-haspopup="menu" aria-expanded={more} title="More" onClick={() => setMore(!more)}>
-          More
+          More <IcChevron size={12} />
         </button>
       </span>
         {more && (

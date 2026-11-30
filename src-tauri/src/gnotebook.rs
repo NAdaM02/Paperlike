@@ -323,17 +323,30 @@ async fn listed(view: &tauri::Webview, names: &[String]) -> Result<Vec<bool>, St
 }
 
 /// Forgets what the notebook no longer has: a source deleted in Google's own page is not "sent"
-/// any more, so it goes up again next time. If none of the names can be found (the page shows
-/// titles another way) nothing is forgotten: guessing wrong would send everything twice.
+/// any more, so it goes up again next time. If none of the names can be found, everything is
+/// forgotten only when the notebook is empty; otherwise (the page shows titles another way)
+/// nothing is: guessing wrong would send everything twice.
 async fn prune_manifest(view: &tauri::Webview, notebook: &str, manifest: &mut Manifest) -> Result<(), String> {
-    if manifest.files.is_empty() {
+    if manifest.files.is_empty() && manifest.legacy.is_empty() {
         return Ok(());
     }
     show_tab(view, "sources").await?;
     pause(400).await;
     let names: Vec<String> = manifest.files.keys().cloned().collect();
     let here = listed(view, &names).await?;
-    if here.len() != names.len() || !here.iter().any(|b| *b) {
+    if here.len() != names.len() {
+        return Ok(());
+    }
+    if !here.iter().any(|b| *b) {
+        // None found: either every source was deleted, or the page shows titles another way.
+        // Only an empty notebook clears the record; otherwise nothing is forgotten.
+        if call(view, "sourcesEmpty()").await? != json!(true) {
+            return Ok(());
+        }
+        manifest.files.clear();
+        manifest.legacy.clear();
+        manifest.files_added.clear();
+        write_manifest(notebook, manifest);
         return Ok(());
     }
     let mut changed = false;
@@ -1037,6 +1050,8 @@ pub async fn gnb_show_source(app: tauri::AppHandle) -> Result<String, String> {
 pub async fn gnb_go(app: tauri::AppHandle, url: String) -> Result<(), String> {
     let clean = clean_notebook_url(&url).ok_or_else(|| "That is not a Gemini notebook page.".to_string())?;
     let view = pane(&app)?;
+    // As the account used last, so the notebook opens on the account it belongs to.
+    let clean = with_account(&clean, remembered().map(|(a, _)| a).as_deref());
     let parsed: url::Url = clean.parse().map_err(|e: url::ParseError| e.to_string())?;
     view.navigate(parsed).map_err(|e| e.to_string())
 }

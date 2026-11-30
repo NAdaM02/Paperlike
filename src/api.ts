@@ -17,6 +17,8 @@ export type HomeTile = {
   pair?: string | null;
   /** Paired groups: indices of empty places. */
   gaps?: number[] | null;
+  /** Notebooks: the Gemini notebook linked to it. */
+  gemini_url?: string | null;
 };
 
 /** A note changed recently, by file time (ms since 1970). */

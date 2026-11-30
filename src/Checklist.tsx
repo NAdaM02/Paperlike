@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import "@fontsource-variable/newsreader/opsz.css";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, Settings } from "./api";
@@ -71,8 +71,10 @@ function clampPanelPos(left: number, top: number, el: HTMLElement): PanelPos {
   const margin = 8;
   const w = el.offsetWidth || 320;
   const h = el.offsetHeight || 200;
+  // A docked pane is a native page that would hide the panel: stay left of it.
+  const askW = parseFloat(getComputedStyle(el).getPropertyValue("--ask-w")) || 0;
   return {
-    left: Math.max(margin, Math.min(left, window.innerWidth - w - margin)),
+    left: Math.max(margin, Math.min(left, window.innerWidth - askW - w - margin)),
     top: Math.max(margin, Math.min(top, window.innerHeight - h - margin)),
   };
 }
@@ -273,6 +275,16 @@ export function ChecklistPanel({ onClose }: { onClose: () => void }) {
   const tasks = items?.filter((i) => !i.note) ?? [];
   const doneCount = tasks.filter((i) => i.done).length;
   const left = tasks.length - doneCount;
+
+  // Opened under its button: take that spot as a fixed place at once, so the top bar (which clips
+  // at its edges) never cuts it off, moved left of a docked pane if it would reach into it.
+  useLayoutEffect(() => {
+    const el = panelRef.current;
+    if (!el || panelPos) return;
+    const r = el.getBoundingClientRect();
+    setPanelPos(clampPanelPos(r.left, r.top, el));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Keep a remembered spot on screen when the window is resized.
   useEffect(() => {
