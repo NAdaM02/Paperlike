@@ -1,10 +1,12 @@
 /**
  * Analyze pictures taken from the page as it is painted: folds, paper, type and ink
- * match the screen. Resolution is the only intended difference — about 175 dpi when
+ * match the screen. Resolution is the only intended difference — about 300 dpi when
  * the area fits, so handwriting stays readable, and never fewer pixels than the screen.
+ * On a canvas the view zooms in for the shot (piece by piece when the area is larger
+ * than the view) and then goes back exactly where it was.
  */
 import { api } from "./api";
-import { liveScreenOf, revealNoteArea, type NoteArea } from "./canvasAnchor";
+import { canFrameNote, frameNoteArea, liveScreenOf, type NoteArea } from "./canvasAnchor";
 
 type AreaShot = {
   path: string;
@@ -29,6 +31,10 @@ export type PaintedArea = {
 
 const MAX_SIDE = 2048;
 const MAX_TILES = 12;
+/** A small area is shot with at least this many pixels along its long side. */
+const MIN_LONG = 1600;
+/** No more than this many pixels per note unit (about 1150 dpi). */
+const MAX_PX_PER_UNIT = 12;
 
 type Shot = AreaShot & { png: string };
 
@@ -200,17 +206,39 @@ export async function capturePaintedArea(
   if (!(zoom > 0)) return null;
 
   const dpr = window.devicePixelRatio || 1;
-  const target = Math.max(dpr, dpi / 96);
-  let k = Math.min(8, target / zoom);
-  k = Math.max(dpr, k);
-  let tiles = planTiles(area, zoom, placed.clip.width, placed.clip.height, k);
-  while (tiles.length > MAX_TILES && k > dpr + 0.05) {
-    k = Math.max(dpr, k * 0.85);
-    tiles = planTiles(area, zoom, placed.clip.width, placed.clip.height, k);
+  // Device pixels per note unit the picture should have: `dpi`, and more for a small
+  // area (small or half-size writing) so its long side gets at least MIN_LONG pixels.
+  const target = Math.min(MAX_PX_PER_UNIT, Math.max(dpr, dpi / 96, MIN_LONG / Math.max(area.w, area.h)));
+  const viewW = placed.clip.width;
+  const viewH = placed.clip.height;
+  // A canvas view can move: zoom in until the screen itself is sharp enough (never out
+  // of a closer view), shoot piece by piece, then put the view back where it was.
+  const movable = canFrameNote(area.key);
+  let z = zoom;
+  let k: number;
+  let tiles: ReturnType<typeof planTiles>;
+  if (movable) {
+    const floor = Math.min(zoom, target / dpr);
+    z = Math.min(30, Math.max(zoom, target / dpr));
+    k = Math.max(dpr, Math.min(8, target / z));
+    tiles = planTiles(area, z, viewW, viewH, k);
+    while (tiles.length > MAX_TILES && z > floor * 1.01) {
+      z = Math.max(floor, z * 0.85);
+      k = Math.max(dpr, Math.min(8, target / z));
+      tiles = planTiles(area, z, viewW, viewH, k);
+    }
+  } else {
+    // A page view keeps its zoom; the capture repaints at a higher scale instead.
+    k = Math.max(dpr, Math.min(8, target / zoom));
+    tiles = planTiles(area, zoom, viewW, viewH, k);
+    while (tiles.length > MAX_TILES && k > dpr + 0.05) {
+      k = Math.max(dpr, k * 0.85);
+      tiles = planTiles(area, zoom, viewW, viewH, k);
+    }
   }
   const shots: Shot[] = [];
   const shootTiles = async () => {
-    let restore = () => {};
+    let restore: (() => void) | null = null;
     try {
       for (const tile of tiles) {
         const tileArea = { key: area.key, ...tile };
@@ -221,9 +249,11 @@ export async function capturePaintedArea(
           !!seen &&
           seen.w >= at.rect.w - 2 &&
           seen.h >= at.rect.h - 2;
-        if (!fully) {
-          restore();
-          restore = revealNoteArea(tileArea) ?? (() => {});
+        const zoomed = !!at && Math.abs(at.rect.w / tile.w - z) <= z * 0.005;
+        if (movable && !(fully && zoomed)) {
+          // Only the first move is undone: that is the view the user had.
+          const undo = frameNoteArea(tileArea, z);
+          restore ??= undo;
           await frames(3);
           at = liveScreenOf(tileArea);
         }
@@ -258,7 +288,10 @@ export async function capturePaintedArea(
         });
       }
     } finally {
-      restore();
+      if (restore) {
+        restore();
+        await frames(1);
+      }
     }
   };
   await withCaptureMode(shootTiles, hide.filter(Boolean));
@@ -273,7 +306,7 @@ export async function capturePaintedArea(
 
   const ordered: Shot[] = [];
   if (!covers) {
-    const overview = await stitch(area, shots, k * zoom);
+    const overview = await stitch(area, shots, k * z);
     const dim = await pngSize(overview);
     ordered.push({
       png: overview,

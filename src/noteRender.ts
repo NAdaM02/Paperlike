@@ -1,6 +1,6 @@
 /**
  * Analyze images of a note area. The page is captured as it is painted (folds included),
- * at about 175 dpi so it stays readable. When that note isn't open, the same area is drawn
+ * at about 300 dpi so it stays readable. When that note isn't open, the same area is drawn
  * offscreen by the PDF export instead. Each image keeps an exact pixel <-> note mapping
  * (`AreaMap`), so answers can point back at places in the note later.
  */
@@ -46,7 +46,7 @@ export function noteToPixel(map: AreaMap, i: number, x: number, y: number): { px
 /** Render `area` from its note; null when that note isn't open and the page can't be captured. */
 export async function renderNoteArea(
   area: NoteArea,
-  dpi = 175,
+  dpi = 300,
   hide: HTMLElement[] = [],
 ): Promise<RenderedArea | null> {
   // The page renderer draws the area from the note's objects, the way the PDF export does: no

@@ -1,7 +1,19 @@
 import { withProfile } from "./prompts";
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { api } from "./api";
-import { NoteArea, noteAreaAt, screenOf, subscribeCanvas } from "./canvasAnchor";
+import {
+  liveScreenOf,
+  NoteArea,
+  noteAreaAt,
+  NoteView,
+  noteViewAt,
+  noteViewOf,
+  screenOf,
+  scrollViewAt,
+  selectedNoteArea,
+  subscribeCanvas,
+} from "./canvasAnchor";
 import { capturePaintedArea, withCaptureMode } from "./pageCapture";
 import { AreaMap } from "./noteRender";
 import { CHAT_NAME, ChatHost, defaultHost, setDefaultHost } from "./chat";
@@ -15,6 +27,8 @@ export type AnalyzeResult = AnalyzeShot & {
   action: AnalyzeAction | "custom";
   /** The captured area, in CSS pixels of the window. */
   rect: AnalyzeRect;
+  /** The same area in note coordinates, when it was over a canvas. */
+  area?: NoteArea | null;
 };
 
 export type AnalyzeRect = { x: number; y: number; w: number; h: number };
@@ -149,7 +163,7 @@ export async function captureArea(
     try {
       const r = await capturePaintedArea(
         target,
-        175,
+        300,
         hide.filter((el): el is HTMLElement => !!el),
       );
       if (r) {
@@ -182,6 +196,81 @@ async function captureScreen(rect: AnalyzeRect, hide: (HTMLElement | null | unde
   return { pngB64, filePath, previewUrl: `data:image/png;base64,${pngB64}` };
 }
 
+type Drag = "new" | "move" | "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se";
+
+/** Dragging this close to a note's edge scrolls it, up to EDGE_MAX px a frame. */
+const EDGE = 36;
+const EDGE_MAX = 24;
+
+/** Positive size (a drag can go either way), at least MIN. */
+function normRect(r: Rect): Rect {
+  let { x, y, w, h } = r;
+  if (w < 0) {
+    x += w;
+    w = -w;
+  }
+  if (h < 0) {
+    y += h;
+    h = -h;
+  }
+  return { x, y, w: Math.max(MIN, w), h: Math.max(MIN, h) };
+}
+
+/** Kept inside the window (a frame that is not on a note). */
+function clampToWindow(r: Rect): Rect {
+  const W = window.innerWidth;
+  const H = window.innerHeight;
+  const x = Math.max(0, Math.min(r.x, W - MIN));
+  const y = Math.max(0, Math.min(r.y, H - MIN));
+  return { x, y, w: Math.max(MIN, Math.min(r.w, W - x)), h: Math.max(MIN, Math.min(r.h, H - y)) };
+}
+
+/** A note-unit rect on screen now. */
+function screenRect(view: NoteView, r: Rect): Rect {
+  const a = view.toScreen(r.x, r.y);
+  const b = view.toScreen(r.x + r.w, r.y + r.h);
+  return { x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y };
+}
+
+/** `r` cut to `clip` and the window, or null when none of it shows. */
+function cutTo(r: Rect, clip: DOMRect): Rect | null {
+  const x1 = Math.max(r.x, clip.left, 0);
+  const y1 = Math.max(r.y, clip.top, 0);
+  const x2 = Math.min(r.x + r.w, clip.right, window.innerWidth);
+  const y2 = Math.min(r.y + r.h, clip.bottom, window.innerHeight);
+  return x2 - x1 >= 2 && y2 - y1 >= 2 ? { x: x1, y: y1, w: x2 - x1, h: y2 - y1 } : null;
+}
+
+/** Send a wheel to `target` as if it came from the user; when nothing handles it (a page
+ *  view, a list), scroll the nearest scrolling box, as the wheel would. */
+function wheelInto(target: Element, e: WheelEventInit & { clientX?: number; clientY?: number }) {
+  const fwd = new WheelEvent("wheel", { bubbles: true, cancelable: true, composed: true, deltaMode: 0, ...e });
+  if (!target.dispatchEvent(fwd) || fwd.ctrlKey) return;
+  const dx = fwd.deltaX;
+  const dy = fwd.deltaY;
+  for (let s: Element | null = target; s && s !== document.body; s = s.parentElement) {
+    const st = getComputedStyle(s);
+    const scrolls = (o: string) => o === "auto" || o === "scroll";
+    if ((scrolls(st.overflowY) && s.scrollHeight > s.clientHeight + 1) || (scrolls(st.overflowX) && s.scrollWidth > s.clientWidth + 1)) {
+      const k = fwd.deltaMode === 1 ? 33 : fwd.deltaMode === 2 ? s.clientHeight : 1;
+      s.scrollBy({ top: (fwd.shiftKey ? 0 : dy) * k, left: (fwd.shiftKey ? dy : dx) * k });
+      return;
+    }
+  }
+}
+
+/** The dim layer with the selection cut out. One window-sized layer, whatever the frame's size,
+ *  so a frame zoomed far past the window never makes a huge painted shadow. */
+function dimHole(r: Rect): string {
+  const W = window.innerWidth;
+  const H = window.innerHeight;
+  const x1 = Math.max(0, Math.min(W, r.x));
+  const y1 = Math.max(0, Math.min(H, r.y));
+  const x2 = Math.max(0, Math.min(W, r.x + r.w));
+  const y2 = Math.max(0, Math.min(H, r.y + r.h));
+  return `polygon(evenodd, 0 0, ${W}px 0, ${W}px ${H}px, 0 ${H}px, 0 0, ${x1}px ${y1}px, ${x2}px ${y1}px, ${x2}px ${y2}px, ${x1}px ${y2}px, ${x1}px ${y1}px)`;
+}
+
 /**
  * Firefox-style area capture: drag a rectangle, adjust grips, then Explain / Solve / Verify.
  * Captures the physical screen under the selection (what's visually on the display).
@@ -195,20 +284,104 @@ export function AnalyzeOverlay({
   onCancel: () => void;
   onCapture?: (result: AnalyzeResult) => void;
   mode?: "capture" | "selectArea";
-  onSelectArea?: (rect: AnalyzeRect) => void;
+  onSelectArea?: (rect: AnalyzeRect, area: NoteArea | null) => void;
 }) {
   const [rect, setRect] = useState<Rect | null>(null);
   const rectRef = useRef(rect);
   rectRef.current = rect;
-  /** Selection in note units; kept so zoom/pan move the frame with the ink. */
+  /**
+   * What the frame is pinned to, and the frame in its units: a canvas (note units, so pan
+   * and zoom move the frame with the ink) or a scrolling box such as a page view (content
+   * pixels). Null off both: the frame stays on the screen. It is drawn inside the view.
+   */
+  const viewRef = useRef<NoteView | null>(null);
   const areaRef = useRef<NoteArea | null>(null);
-  const [drag, setDrag] = useState<"new" | "move" | "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se" | null>(null);
+  const [drag, setDrag] = useState<Drag | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [err, setErr] = useState("");
-  const origin = useRef<{ x: number; y: number; rect: Rect } | null>(null);
+  /**
+   * The drag in progress. Over a note its start and the frame it adjusts are kept in note
+   * units, so scrolling or zooming during the drag extends the frame instead of carrying it.
+   */
+  const dragAt = useRef<{
+    kind: Drag;
+    view: NoteView | null;
+    /** Pointer start: note units with a view, else screen. */
+    start: { x: number; y: number };
+    /** The frame when the drag began, in the same units. */
+    base: Rect;
+    pointer: { x: number; y: number; type: string };
+    /** A new frame not yet dragged far enough: a click or pen tap keeps the old frame. */
+    armed: boolean;
+  } | null>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
-  const dragRef = useRef(drag);
-  dragRef.current = drag;
+  const actionsRef = useRef<HTMLDivElement>(null);
+  const actSideRef = useRef<"below" | "above" | "inside">("below");
+  const smallRef = useRef(false);
+
+  /** The view a frame starting at a screen point pins to (see viewRef). */
+  const viewAt = (x: number, y: number): NoteView | null => {
+    const v = noteViewAt(x, y);
+    if (v?.movable) return v;
+    return scrollViewAt(under(x, y)) ?? v;
+  };
+
+  /** The frame as an area of the note, for the capture and the card; null off a note. */
+  const noteArea = (): NoteArea | null => {
+    const a = areaRef.current;
+    if (a?.key) return a;
+    const r = rectRef.current;
+    const vis = r && visiblePart(r, viewRef.current?.clip() ?? null);
+    return vis ? noteAreaAt(vis) : null;
+  };
+
+  /** Show the frame `r` (screen) and remember it in the units of `view`. */
+  const place = (r: Rect, view: NoteView | null) => {
+    const next = view ? normRect(r) : clampToWindow(normRect(r));
+    setRect(next);
+    viewRef.current = view;
+    if (view) {
+      const p = view.toNote(next.x, next.y);
+      const q = view.toNote(next.x + next.w, next.y + next.h);
+      areaRef.current = { key: view.key, x: p.x, y: p.y, w: q.x - p.x, h: q.y - p.y };
+    } else areaRef.current = null;
+  };
+
+  const updateDrag = () => {
+    const d = dragAt.current;
+    if (!d) return;
+    const { view, kind, pointer: p } = d;
+    const s = view ? view.toScreen(d.start.x, d.start.y) : d.start;
+    const base = view ? screenRect(view, d.base) : d.base;
+    if (kind === "new") {
+      if (d.armed) {
+        if (Math.hypot(p.x - s.x, p.y - s.y) < (p.type === "mouse" ? 4 : 8)) return;
+        d.armed = false;
+      }
+      place({ x: s.x, y: s.y, w: p.x - s.x, h: p.y - s.y }, view);
+      return;
+    }
+    const dx = p.x - s.x;
+    const dy = p.y - s.y;
+    let { x, y, w, h } = base;
+    if (kind === "move") {
+      x += dx;
+      y += dy;
+    } else {
+      if (kind.includes("e")) w += dx;
+      if (kind.includes("s")) h += dy;
+      if (kind.includes("w")) {
+        x += dx;
+        w -= dx;
+      }
+      if (kind.includes("n")) {
+        y += dy;
+        h -= dy;
+      }
+    }
+    place({ x, y, w, h }, view);
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -218,13 +391,23 @@ export function AnalyzeOverlay({
       } else if (e.key === "Enter" && mode === "selectArea" && onSelectArea && rectRef.current) {
         if (rectRef.current.w >= MIN && rectRef.current.h >= MIN) {
           e.preventDefault();
-          onSelectArea(rectRef.current);
+          onSelectArea(rectRef.current, noteArea());
         }
+      } else if (e.key.startsWith("Arrow") && rectRef.current && !dragAt.current && !busyRef.current) {
+        // Arrows move the frame; with Alt they grow or shrink it from the right/bottom edge. Shift: 10 px.
+        e.preventDefault();
+        const d = e.shiftKey ? 10 : 1;
+        const dx = e.key === "ArrowLeft" ? -d : e.key === "ArrowRight" ? d : 0;
+        const dy = e.key === "ArrowUp" ? -d : e.key === "ArrowDown" ? d : 0;
+        const r = rectRef.current;
+        placeRef.current(e.altKey ? { ...r, w: r.w + dx, h: r.h + dy } : { ...r, x: r.x + dx, y: r.y + dy }, viewRef.current);
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [onCancel, mode, onSelectArea]);
+  const placeRef = useRef(place);
+  placeRef.current = place;
 
   /** What is under the overlay at a point: the note the wheel and pan drags go to. */
   const under = (x: number, y: number): Element | null => {
@@ -236,12 +419,12 @@ export function AnalyzeOverlay({
     return hit;
   };
 
-  // The wheel moves and zooms the note underneath, so the area can be framed before or after selecting.
   useEffect(() => {
     document.body.classList.add("analyzing");
     return () => document.body.classList.remove("analyzing");
   }, []);
 
+  // The wheel moves and zooms the note underneath, so the area can be framed before, during or after selecting.
   useEffect(() => {
     const el = overlayRef.current;
     if (!el) return;
@@ -250,10 +433,7 @@ export function AnalyzeOverlay({
       e.preventDefault();
       const t = under(e.clientX, e.clientY);
       if (!t) return;
-      const fwd = new WheelEvent("wheel", {
-        bubbles: true,
-        cancelable: true,
-        composed: true,
+      wheelInto(t, {
         clientX: e.clientX,
         clientY: e.clientY,
         screenX: e.screenX,
@@ -268,20 +448,31 @@ export function AnalyzeOverlay({
         metaKey: e.metaKey,
         buttons: e.buttons,
       });
-      if (!t.dispatchEvent(fwd) || e.ctrlKey) return;
-      // Nothing took it (a page view, a list): scroll what is under the pointer, as the wheel would.
-      for (let s: Element | null = t; s && s !== document.body; s = s.parentElement) {
-        const o = getComputedStyle(s).overflowY;
-        if ((o === "auto" || o === "scroll") && s.scrollHeight > s.clientHeight + 1) {
-          const k = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? s.clientHeight : 1;
-          s.scrollBy({ top: (e.shiftKey ? 0 : e.deltaY) * k, left: (e.shiftKey ? e.deltaY : e.deltaX) * k });
-          return;
-        }
-      }
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
   }, []);
+
+  // Dragging near the edge of the note scrolls it, faster the further out the pointer is.
+  useEffect(() => {
+    if (!drag) return;
+    let raf = 0;
+    const tick = () => {
+      raf = requestAnimationFrame(tick);
+      const d = dragAt.current;
+      if (!d?.view || d.armed) return;
+      const c = d.view.clip();
+      const { x, y } = d.pointer;
+      const v = (dist: number) => Math.min(EDGE_MAX, (EDGE_MAX / 2) * ((EDGE - dist) / EDGE));
+      const vx = x < c.left + EDGE ? -v(x - c.left) : x > c.right - EDGE ? v(c.right - x) : 0;
+      const vy = y < c.top + EDGE ? -v(y - c.top) : y > c.bottom - EDGE ? v(c.bottom - y) : 0;
+      if (vx || vy) {
+        wheelInto(d.view.el, { clientX: (c.left + c.right) / 2, clientY: (c.top + c.bottom) / 2, deltaX: vx, deltaY: vy });
+      }
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [drag]);
 
   /** Right or middle drag pans the note under the overlay. It goes to the note as a middle-button
    *  press, which pans whatever tool is on; the note then holds the pointer until release. */
@@ -306,45 +497,62 @@ export function AnalyzeOverlay({
     );
   };
 
-  const clampRect = (r: Rect): Rect => {
-    const maxW = window.innerWidth;
-    const maxH = window.innerHeight;
-    let { x, y, w, h } = r;
-    if (w < 0) {
-      x += w;
-      w = -w;
-    }
-    if (h < 0) {
-      y += h;
-      h = -h;
-    }
-    x = Math.max(0, Math.min(x, maxW - MIN));
-    y = Math.max(0, Math.min(y, maxH - MIN));
-    w = Math.max(MIN, Math.min(w, maxW - x));
-    h = Math.max(MIN, Math.min(h, maxH - y));
-    return { x, y, w, h };
-  };
-
-  /** Screen rect plus a note-space anchor when the selection sits on a canvas. */
-  const putRect = (r: Rect, clamp = true) => {
-    const next = clamp ? clampRect(r) : r;
-    setRect(next);
-    areaRef.current = next.w >= MIN && next.h >= MIN ? noteAreaAt(next) : null;
-  };
-
-  // While idle, keep the frame glued to the note (same idea as pinned QuickAsk cards).
+  // Objects selected on the note when Analyze opens: start with a frame around them.
   useLayoutEffect(() => {
-    const sync = () => {
-      if (dragRef.current) return;
-      const a = areaRef.current;
-      if (!a) return;
-      const at = screenOf(a);
-      if (!at) return;
+    if (mode !== "capture") return;
+    const a = selectedNoteArea();
+    const at = a && screenOf(a);
+    const vis = a && at && visiblePart(at.rect, at.clip);
+    if (!a || !at || !vis) return;
+    const v = noteViewOf(a);
+    if (v?.movable) {
+      viewRef.current = v;
+      areaRef.current = a;
       setRect(at.rect);
-    };
-    sync();
-    return subscribeCanvas(sync);
+    } else place(at.rect, viewAt(vis.x + vis.w / 2, vis.y + vis.h / 2));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, on open
   }, []);
+
+  // The frame stays on the note while it pans, zooms or scrolls; a drag keeps extending from
+  // where it started. A capture zooms the view in and back; the frame waits for it.
+  const sync = () => {
+    if (busyRef.current) return;
+    if (dragAt.current) {
+      updateDrag();
+      return;
+    }
+    const a = areaRef.current;
+    const v = viewRef.current;
+    if (!a || !v) return;
+    if (v.el.isConnected) setRect(screenRect(v, a));
+    else {
+      // The view went away (the note re-rendered): find the note again.
+      const at = a.key ? screenOf(a) : null;
+      if (at) setRect(at.rect);
+      viewRef.current = a.key ? noteViewOf(a) : null;
+      if (!viewRef.current) areaRef.current = null;
+    }
+  };
+  const syncRef = useRef(sync);
+  syncRef.current = sync;
+  // Rendered in the same frame the note moved in, so the frame never trails the ink while zooming.
+  useLayoutEffect(() => subscribeCanvas(() => flushSync(() => syncRef.current())), []);
+
+  const beginDrag = (e: React.PointerEvent, kind: Drag) => {
+    if (e.button !== 0 || busyRef.current) return;
+    if (kind !== "new" && !rectRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+    overlayRef.current?.setPointerCapture(e.pointerId);
+    const area = areaRef.current;
+    const view = kind === "new" ? viewAt(e.clientX, e.clientY) : area ? viewRef.current : null;
+    const start = view ? view.toNote(e.clientX, e.clientY) : { x: e.clientX, y: e.clientY };
+    const base: Rect =
+      kind === "new" ? { x: 0, y: 0, w: 0, h: 0 } : view && area ? { x: area.x, y: area.y, w: area.w, h: area.h } : { ...rectRef.current! };
+    dragAt.current = { kind, view, start, base, pointer: { x: e.clientX, y: e.clientY, type: e.pointerType }, armed: kind === "new" };
+    setDrag(kind);
+    setErr("");
+  };
 
   const onPointerDown = (e: React.PointerEvent) => {
     if ((e.button === 1 || e.button === 2) && !busy && !drag) {
@@ -352,60 +560,20 @@ export function AnalyzeOverlay({
       panUnder(e.nativeEvent);
       return;
     }
-    if (e.button !== 0 || busy) return;
-    const t = e.target as HTMLElement;
-    if (t.closest(".analyze-actions, .analyze-grip, .analyze-hint")) return;
-    e.preventDefault();
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    const start = { x: e.clientX, y: e.clientY };
-    origin.current = { x: start.x, y: start.y, rect: { x: start.x, y: start.y, w: 0, h: 0 } };
-    setDrag("new");
-    areaRef.current = null;
-    setRect({ x: start.x, y: start.y, w: 0, h: 0 });
-    setErr("");
+    if ((e.target as HTMLElement).closest(".analyze-actions, .analyze-hint")) return;
+    beginDrag(e, "new");
   };
 
   const onPointerMove = (e: React.PointerEvent) => {
-    if (!drag || !origin.current) return;
-    const o = origin.current;
-    if (drag === "new") {
-      putRect({ x: o.x, y: o.y, w: e.clientX - o.x, h: e.clientY - o.y });
-      return;
-    }
-    if (drag === "move") {
-      const dx = e.clientX - o.x;
-      const dy = e.clientY - o.y;
-      putRect({ ...o.rect, x: o.rect.x + dx, y: o.rect.y + dy });
-      return;
-    }
-    let { x, y, w, h } = o.rect;
-    const dx = e.clientX - o.x;
-    const dy = e.clientY - o.y;
-    if (drag.includes("e")) w = o.rect.w + dx;
-    if (drag.includes("s")) h = o.rect.h + dy;
-    if (drag.includes("w")) {
-      x = o.rect.x + dx;
-      w = o.rect.w - dx;
-    }
-    if (drag.includes("n")) {
-      y = o.rect.y + dy;
-      h = o.rect.h - dy;
-    }
-    putRect({ x, y, w, h });
+    const d = dragAt.current;
+    if (!d) return;
+    d.pointer = { x: e.clientX, y: e.clientY, type: e.pointerType };
+    updateDrag();
   };
 
   const onPointerUp = () => {
+    dragAt.current = null;
     setDrag(null);
-    origin.current = null;
-  };
-
-  const beginAdjust = (e: React.PointerEvent, mode: NonNullable<typeof drag>) => {
-    if (!rect || e.button !== 0 || busy) return;
-    e.preventDefault();
-    e.stopPropagation();
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    origin.current = { x: e.clientX, y: e.clientY, rect: { ...rect } };
-    setDrag(mode);
   };
 
   // The model that answers; click or scroll the logo to switch. It is the app-wide default.
@@ -420,24 +588,75 @@ export function AnalyzeOverlay({
 
   const run = async (action: AnalyzeAction | "custom") => {
     if (!rect || rect.w < MIN || rect.h < MIN || busy || !onCapture) return;
+    // Over a note the area is rendered from the note (zoomed in, then the view goes back);
+    // elsewhere the part of the frame inside the window is captured from the screen.
+    const area = noteArea();
+    const shotRect = visiblePart(rect, viewRef.current?.clip() ?? null) ?? rect;
+    busyRef.current = true;
     setBusy(true);
     setErr("");
     try {
-      // Hide the overlay chrome so it isn't in the shot, then capture the desktop under the selection.
-      const shot = await captureArea(rect, [overlayRef.current]);
-      onCapture({ action, ...shot, rect: { ...rect } });
+      const shot = await captureArea(shotRect, [overlayRef.current], area);
+      const at = area ? liveScreenOf(area) : null;
+      onCapture({ action, ...shot, rect: at ? at.rect : { ...shotRect }, area });
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
+      busyRef.current = false;
       setBusy(false);
+      syncRef.current();
     }
   };
 
   const ready = !!rect && rect.w >= MIN && rect.h >= MIN && !drag;
+  // Drawn inside its note view (never over the bars around it) and the window. Sides cut
+  // off there show no border or grips; the area itself still reaches past them.
+  const clip = viewRef.current?.clip() ?? new DOMRect(0, 0, window.innerWidth, window.innerHeight);
+  const shown = rect && cutTo(rect, clip);
+  const cut = shown
+    ? {
+        n: shown.y > rect.y + 0.5,
+        s: shown.y + shown.h < rect.y + rect.h - 0.5,
+        w: shown.x > rect.x + 0.5,
+        e: shown.x + shown.w < rect.x + rect.w - 0.5,
+      }
+    : null;
+  // Side grips hide on a small frame. The two thresholds keep them from flickering while zooming.
+  const side = shown ? Math.min(shown.w, shown.h) : 0;
+  const small = !!shown && side < (smallRef.current ? 104 : 90);
+  smallRef.current = small;
+
+  // The buttons sit under the frame, above it, or inside it, and always within the window.
+  // They keep their side while it still fits, so zooming doesn't make them jump around.
+  const [actW, setActW] = useState(0);
+  useLayoutEffect(() => {
+    const w = actionsRef.current?.offsetWidth ?? 0;
+    if (w && w !== actW) setActW(w);
+  });
+  let actions: { left: number; top: number } | null = null;
+  if (shown && ready) {
+    const H = 38;
+    const gap = 10;
+    const tops = {
+      below: shown.y + shown.h + gap,
+      above: shown.y - gap - H,
+      inside: Math.max(shown.y + 8, shown.y + shown.h - H - 12),
+    };
+    const fits = {
+      below: tops.below + H <= Math.min(window.innerHeight, clip.bottom) - 4,
+      above: tops.above >= Math.max(0, clip.top) + 4,
+      inside: true,
+    };
+    const prev = actSideRef.current;
+    const at = prev !== "inside" && fits[prev] ? prev : fits.below ? "below" : fits.above ? "above" : "inside";
+    actSideRef.current = at;
+    const left = Math.min(Math.max(8, shown.x + shown.w / 2 - actW / 2), window.innerWidth - actW - 8);
+    actions = { left, top: tops[at] };
+  }
 
   return (
     <div
       ref={overlayRef}
-      className="analyze-overlay"
+      className={`analyze-overlay${drag ? " dragging" : ""}`}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
@@ -447,7 +666,7 @@ export function AnalyzeOverlay({
       }}
       onContextMenu={(e) => e.preventDefault()}
     >
-      {!rect && <div className="analyze-dim" />}
+      <div className="analyze-dim" style={shown ? { clipPath: dimHole(shown) } : undefined} />
       <div className="analyze-hint">
         {messages.analyzeHint}
         <button
@@ -460,92 +679,99 @@ export function AnalyzeOverlay({
           <IcClose size={14} />
         </button>
       </div>
-      {rect && (
+      {rect && shown && cut && (
         <div
-          className="analyze-sel"
-          style={{ left: rect.x, top: rect.y, width: rect.w, height: rect.h }}
-          onPointerDown={(e) => beginAdjust(e, "move")}
+          className={`analyze-sel${small ? " small" : ""}${(Object.keys(cut) as (keyof typeof cut)[]).filter((k) => cut[k]).map((k) => ` cut-${k}`).join("")}`}
+          style={{ left: shown.x, top: shown.y, width: shown.w, height: shown.h }}
+          onPointerDown={(e) => beginDrag(e, "move")}
         >
-          {(["n", "s", "e", "w", "nw", "ne", "sw", "se"] as const).map((g) => (
-            <div key={g} className={`analyze-grip ${g}`} onPointerDown={(e) => beginAdjust(e, g)} />
-          ))}
-          {ready && (
-            <div
-              className={`analyze-actions${rect.y + rect.h + 54 > window.innerHeight ? (rect.y < 54 ? " inside" : " above") : ""}`}
-              onPointerDown={(e) => e.stopPropagation()}
-            >
-              {mode === "selectArea" ? (
-                <>
-                  <button
-                    type="button"
-                    className="btn analyze-act"
-                    onClick={() => {
-                      if (rect && onSelectArea) onSelectArea(rect);
-                    }}
-                  >
-                    <IcScan size={14} />
-                    Change area
-                  </button>
-                  <span className="analyze-sep" aria-hidden="true" />
-                  <button
-                    type="button"
-                    className="btn analyze-close"
-                    onClick={onCancel}
-                    title="Cancel (Esc)"
-                    aria-label="Cancel"
-                  >
-                    <IcClose size={14} />
-                    Cancel
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    className="btn analyze-host"
-                    disabled={busy}
-                    title={`${CHAT_NAME[host]} answers. Click or scroll to switch.`}
-                    aria-label={`Model: ${CHAT_NAME[host]}`}
-                    onClick={() => stepHost(1)}
-                    onWheel={(e) => {
-                      const now = performance.now();
-                      if (now - wheelAt.current < 140 || !e.deltaY) return;
-                      wheelAt.current = now;
-                      stepHost(e.deltaY > 0 ? 1 : -1);
-                    }}
-                  >
-                    <HostLogo host={host} size={15} />
-                  </button>
-                  {(["explain", "solve", "factcheck"] as const).map((a) => (
-                    <button key={a} type="button" className="btn analyze-act" disabled={busy} onClick={() => void run(a)}>
-                      <AnalyzeIcon action={a} />
-                      {analyzeLabel(a)}
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    className="btn analyze-act"
-                    disabled={busy}
-                    title="Attach this area and write your own question"
-                    onClick={() => void run("custom")}
-                  >
-                    <IcAsk size={14} />
-                    Custom
-                  </button>
-                  <span className="analyze-sep" aria-hidden="true" />
-                  <button
-                    type="button"
-                    className="btn analyze-close"
-                    onClick={onCancel}
-                    title="Close (Esc)"
-                    aria-label="Close"
-                  >
-                    <IcClose size={14} />
-                    Close
-                  </button>
-                </>
-              )}
-            </div>
+          {(["n", "s", "e", "w"] as const).map((g) =>
+            cut[g] ? null : <div key={`edge-${g}`} className={`analyze-edge ${g}`} onPointerDown={(e) => beginDrag(e, g)} />,
+          )}
+          {(["nw", "ne", "sw", "se", "n", "s", "e", "w"] as const).map((g) =>
+            [...g].some((k) => cut[k as keyof typeof cut]) || (small && g.length === 1) ? null : (
+              <div key={g} className={`analyze-grip ${g}`} onPointerDown={(e) => beginDrag(e, g)} />
+            ),
+          )}
+        </div>
+      )}
+      {actions && (
+        <div
+          ref={actionsRef}
+          className="analyze-actions"
+          style={{ left: actions.left, top: actions.top, visibility: actW ? undefined : "hidden" }}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          {mode === "selectArea" ? (
+            <>
+              <button
+                type="button"
+                className="btn analyze-act"
+                onClick={() => {
+                  if (rect && onSelectArea) onSelectArea(rect, noteArea());
+                }}
+              >
+                <IcScan size={14} />
+                Change area
+              </button>
+              <span className="analyze-sep" aria-hidden="true" />
+              <button
+                type="button"
+                className="btn analyze-close"
+                onClick={onCancel}
+                title="Cancel (Esc)"
+                aria-label="Cancel"
+              >
+                <IcClose size={14} />
+                Cancel
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="btn analyze-host"
+                disabled={busy}
+                title={`${CHAT_NAME[host]} answers. Click or scroll to switch.`}
+                aria-label={`Model: ${CHAT_NAME[host]}`}
+                onClick={() => stepHost(1)}
+                onWheel={(e) => {
+                  const now = performance.now();
+                  if (now - wheelAt.current < 140 || !e.deltaY) return;
+                  wheelAt.current = now;
+                  stepHost(e.deltaY > 0 ? 1 : -1);
+                }}
+              >
+                <HostLogo host={host} size={15} />
+              </button>
+              {(["explain", "solve", "factcheck"] as const).map((a) => (
+                <button key={a} type="button" className="btn analyze-act" disabled={busy} onClick={() => void run(a)}>
+                  <AnalyzeIcon action={a} />
+                  {analyzeLabel(a)}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="btn analyze-act"
+                disabled={busy}
+                title="Attach this area and write your own question"
+                onClick={() => void run("custom")}
+              >
+                <IcAsk size={14} />
+                Custom
+              </button>
+              <span className="analyze-sep" aria-hidden="true" />
+              <button
+                type="button"
+                className="btn analyze-close"
+                onClick={onCancel}
+                title="Close (Esc)"
+                aria-label="Close"
+              >
+                <IcClose size={14} />
+                Close
+              </button>
+            </>
           )}
         </div>
       )}

@@ -60,6 +60,26 @@ const plPageError = () => {
   const txt = (a.innerText || '').split('\n').map((l) => l.trim()).filter((l) => l && !/^(retry|try again|újra|újrapróbálkozás)$/i.test(l)).join(' ');
   return txt ? txt.slice(0, 200) : null;
 };
+// A notice that the account is out of messages ("You hit your 5-hour message limit. It resets at
+// 10:30 PM…"): a banner or alert outside the replies and the user's own messages. Its text, or null.
+const plLimitRe = /(you(?:'|’)?(?:ve|re| have| are)? ?(?:hit|reached|exceeded|out of|run out of)|(?:hit|reached|exceeded) your|elérted)[^.\n]{0,35}(limit|cap|quota|korlát|messages)|(?:message|usage|rate|daily|hourly|5-hour|weekly) limit (?:reached|exceeded|hit)|limit (?:resets|will reset|reset)|(?:resets|come back|try again)(?: again)? (?:at|after|in|tomorrow)\b[^.\n]{0,40}\d|out of (?:free )?(?:messages|prompts|uses)/i;
+const plLimitNotice = () => {
+  const skip = [...document.querySelectorAll(plReplySel.join(','))];
+  const users = [...document.querySelectorAll(plUserSel)];
+  const cands = document.querySelectorAll('[role="alert"], [role="status"], [role="dialog"], [class*="banner" i], [class*="toast" i], [class*="limit" i], [data-testid*="limit" i], [data-testid*="banner" i], form *');
+  let best = null;
+  for (const el of cands) {
+    if (el.children.length > 6) continue;
+    const raw = el.textContent || '';
+    if (raw.length < 20 || raw.length > 600 || !plLimitRe.test(raw)) continue;
+    if (!owShown(el)) continue;
+    const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    if (t.length < 20 || t.length > 320 || !plLimitRe.test(t)) continue;
+    if (skip.some((r) => r.contains(el) || el.contains(r)) || users.some((u) => u.contains(el) || el.contains(u))) continue;
+    if (!best || t.length < best.length) best = t;
+  }
+  return best;
+};
 const owShown = (b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
 const owButton = (cls, re) => [...document.querySelectorAll(`button.${cls}, button[aria-label]`)].find((b) =>
   owShown(b) && (b.classList.contains(cls) || re.test((b.getAttribute('aria-label') || '').trim())));

@@ -2435,7 +2435,7 @@ fn quick_read_js() -> String {
   const signin = owLoginWall();
   plOpenThinking();
   const thinking = plThinking();
-  if (k < 0) return {{ found: false, writing, signin, error: plPageError(), url: location.href, thinking }};
+  if (k < 0) return {{ found: false, writing, signin, error: plPageError(), limit: plLimitNotice(), url: location.href, thinking }};
   const all = document.querySelectorAll(plReplySel[k]);
   const el = plReplyEl(all[all.length - 1]);
   return {{ found: true, writing, signin, text: el ? owMd(el) : '', url: location.href, thinking }};
@@ -2493,7 +2493,7 @@ fn quick_stop_js() -> String {
 
 /// The background view for quick questions: same profile as the Ask pane, placed outside the
 /// window so it never covers the app while the page still runs at full speed.
-async fn quick_view(app: &tauri::AppHandle, state: &State<'_, AppState>, host: &str) -> Result<(tauri::Webview, bool), String> {
+pub(crate) async fn quick_view(app: &tauri::AppHandle, state: &State<'_, AppState>, host: &str) -> Result<(tauri::Webview, bool), String> {
     use tauri::{LogicalPosition, LogicalSize, Manager};
     let label = quick_label(host);
     // Serialize create so Strict Mode / double Analyze cannot both race past get_webview
@@ -2504,7 +2504,9 @@ async fn quick_view(app: &tauri::AppHandle, state: &State<'_, AppState>, host: &
             return Ok((view, false));
         }
         let window = app.get_window("main").ok_or("main window is missing")?;
-        let builder = chat_builder(state, host, &label, new_chat_url(host))?;
+        // Nothing the page opens may become a window of its own: this view is never shown.
+        let builder = chat_builder(state, host, &label, new_chat_url(host))?
+            .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny);
         match window.add_child(
             builder,
             LogicalPosition::new(-6000.0, -6000.0),
@@ -2567,14 +2569,16 @@ pub async fn capture_view_region(
     let view = app.get_webview("main").ok_or("The window isn't open.")?;
     let clip = serde_json::json!({ "x": x, "y": y, "width": width, "height": height, "scale": scale });
     // Paint again at `scale` so type and ink stay sharp. If that isn't available,
-    // copy the same rectangle from the window surface.
+    // copy the same rectangle from the window surface. The rectangle is always on
+    // screen: capturing beyond the viewport would resize the page for a moment,
+    // which makes the layout jump and can leave stale paint behind.
     let painted = cdp(
         &view,
         "Page.captureScreenshot",
         serde_json::json!({
             "format": "png",
             "fromSurface": false,
-            "captureBeyondViewport": true,
+            "captureBeyondViewport": false,
             "clip": clip,
         }),
     )
@@ -2718,6 +2722,7 @@ pub async fn quick_ask(
     note_paths: Option<Vec<String>>,
     file_paths: Option<Vec<String>>,
     resume: Option<String>,
+    prefs: Option<String>,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -2780,6 +2785,20 @@ pub async fn quick_ask(
             found = page_eval(&view, find_box_js(&serde_json::json!([]))).await?;
         }
         quick_log(&log, &view, &format!("private chat: {toggled}")).await;
+    }
+    // What the user chose on this site (its model, a Think switch): a new chat may start from the
+    // site's default. Best effort: a failed step is only logged, and the question goes out as is.
+    if fresh && found["found"] == serde_json::Value::Bool(true) {
+        if let Some(prefs) = prefs.as_deref().and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok()) {
+            let changed = crate::chat_model::apply(&view, &prefs).await;
+            quick_note(&log, &format!("model choices {prefs}: changed={changed}"));
+            if changed {
+                tokio_sleep(Duration::from_millis(700)).await;
+                if let Ok(v) = page_eval(&view, find_box_js(&serde_json::json!([]))).await {
+                    found = v;
+                }
+            }
+        }
     }
     if found["found"] != serde_json::Value::Bool(true) {
         let url = found["url"].as_str().map(str::to_string);
@@ -2932,6 +2951,15 @@ pub async fn quick_ask(
         // mid-answer (thinking, tool use), and ending early hides the waiting row.
         if found && !writing && !last.is_empty() && steady >= 7 {
             break;
+        }
+        // Out of messages: the site says so in a banner and answers nothing. Waiting longer
+        // would only end in "didn't answer", so say what the site said.
+        if !found && !writing && started.elapsed() > Duration::from_secs(2) {
+            if let Some(limit) = read["limit"].as_str().filter(|l| !l.trim().is_empty()) {
+                quick_log(&log, &view, &format!("limit notice: {limit}")).await;
+                fail(&format!("limit:{}", limit.trim()), url);
+                return Ok(());
+            }
         }
         // The site answered with an error banner instead of a reply: say so now
         // rather than sitting on "responding" until the timeout.

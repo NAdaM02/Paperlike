@@ -631,6 +631,8 @@ export const api = {
     notePaths?: string[],
     filePaths?: string[],
     resume?: string | null,
+    /** JSON of what the user chose on the site (see `SitePrefs`); applied to a new chat. */
+    prefs?: string | null,
   ) =>
     invoke("quick_ask", {
       id,
@@ -641,7 +643,16 @@ export const api = {
       notePaths: notePaths ?? [],
       filePaths: filePaths ?? [],
       resume: resume ?? null,
+      prefs: prefs ?? null,
     }),
+  /** How a chat site answers: "read" what is chosen now, "list" everything choosable, or "set" one choice. */
+  chatModel: (host: string, action: "read" | "list" | "set", group?: string, label?: string) =>
+    invoke<{
+      ok: boolean;
+      current?: string;
+      why?: string;
+      groups?: { title: string; toggle: boolean; options: { label: string; desc: string; selected: boolean }[] }[];
+    }>("chat_model", { host, action, group: group ?? null, label: label ?? null }),
   quickStop: () => invoke("quick_stop"),
   quickRelease: () => invoke("quick_release"),
   /** "in" | "out" | "unknown": whether the chat site shows its message box or a login wall. */

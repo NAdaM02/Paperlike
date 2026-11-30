@@ -1,5 +1,6 @@
 mod atomic;
 mod commands;
+mod chat_model;
 mod export;
 mod render_export;
 mod md_import;
@@ -280,6 +281,7 @@ pub fn run() {
             commands::quick_stop,
             commands::quick_release,
             commands::chat_status,
+            chat_model::chat_model,
             commands::stage_analyze_png,
             commands::capture_screen_region,
             commands::capture_view_region,

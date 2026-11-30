@@ -297,16 +297,25 @@ The pane docks on the right, about 46% of the notebook. Sign in inside the pane,
 ## 7. Analyze (screen area)
 
 Ctrl+Shift+A (Settings → Controls) starts it from Home or a note, and presses it
-again to leave. Drag a rectangle over the note; a toolbar sits under it (or above/inside when there
-is no room). From left: the model logo (click or wheel cycles Claude → ChatGPT →
+again to leave. Drag a rectangle over the note; objects already selected start
+framed. Sides and corners resize it, arrows move it (Alt+arrows resize, Shift for
+10 px), and a click or pen tap without a drag keeps the frame. The frame lives in
+note coordinates: scrolling or zooming while dragging extends it from where the
+drag began, and dragging near the note's edge scrolls the note. It is drawn only
+inside the note view (never over the bars); a side that runs past the view shows
+no line. A toolbar sits under it (or above/inside when there is no room), always
+inside the window. From left: the model logo (click or wheel cycles Claude → ChatGPT →
 Gemini and sets the app-wide default model), **Explain**, **Solve**, **Verify**,
 **Custom**, close. The preset actions capture the area and open the quick-question
 card beside it with the preset prompt already sent. **Custom** opens the card with
 the capture and an empty field ("Ask {model} about this area…"); the image goes with
 the first question typed. **Recapture** in the card footer captures the same area
 again and re-asks the preset prompt, or for Custom the first question. The picture
-is the open page as it is painted — folds, type and ink included — at about 175 dpi
-and never coarser than the screen. App chrome that can float over the note (minimap,
+is the open page as it is painted — folds, type and ink included — at about 300 dpi
+and never coarser than the screen. On a canvas the view zooms in on the area for the
+shot (piece by piece when it is larger than the view) and then returns to exactly
+where it was when the button was pressed; a page view keeps its zoom and the
+picture is repainted at the higher resolution instead. App chrome that can float over the note (minimap,
 zoom chip, cards and their outlines, menus, toasts, selection handles, the caret) is
 hidden while the picture is taken (`body.capturing`). If that capture fails, the same rectangle of
 the screen is used.
@@ -340,6 +349,18 @@ note, pans and zooms with it, hides while that note isn't shown, and is cut at t
 note's view; a small pin in its header says so. Dragging or resizing frees it, and it then stays
 where it is on screen. Each card draws its own area outline. Closed cards go to the session
 history with their area, image and place, so reopening puts them back and Recapture works.
+
+**Site and model in a card.** The header's logo tabs (click, or scroll over them) choose the site.
+Switching sends nothing: the card keeps what it shows and adds "Not sent to {site} yet · Ask {site}
+this"; the next question, or that button, starts a fresh chat there with the capture and what was
+said so far. Beside the tabs a quiet **model name ▾** shows how the site answers (read from the
+site's own controls after each answer, last known name before) and opens what that account can
+choose there: models (those it can't use are left out), a thinking level, a Think switch. Each is
+read and set through real clicks on the site's own picker. The model and switches are remembered
+per site, so new chats start the same way. It is unavailable while any card waits for an answer,
+since the chat view is shared. When a site says the account is out of messages ("You hit your
+5-hour message limit. It resets at 10:30 PM…"), the card shows that text with "Ask {other site}
+instead" buttons.
 
 **Moving the note while selecting.** With the Analyze overlay up, the wheel scrolls and
 Ctrl+wheel zooms the note underneath, and a right or middle drag pans it, so the area can be

@@ -9,6 +9,7 @@ import { renderNoteArea, type AreaMap } from "./noteRender";
 import { selectedNoteArea } from "./canvasAnchor";
 import { askInBackground, CHAT_HOSTS, CHAT_NAME, ChatError, ChatHost, defaultHost, privateChats, setDefaultHost, setPrivateChats, subscribeDefaultHost } from "./chat";
 import { ChecklistPanel } from "./Checklist";
+import { ModelPicker } from "./ModelPicker";
 import { toggleCalendar, useCalendarAvailable } from "./CalendarPane";
 import { messages } from "./copy/messages";
 import { bindings, CONTROLS_EVENT, formatChord } from "./controls";
@@ -1025,7 +1026,7 @@ export const QuickAskCard = memo(function QuickAskCard({
   const [selected, setSelected] = useState(false);
   const markerRef = useRef<HTMLDivElement>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<{ text: string; signin: boolean } | null>(null);
+  const [error, setError] = useState<{ text: string; signin: boolean; limit?: boolean } | null>(null);
   // The note toggle gave way to Recapture; a stored "on" must not keep sending the note unseen.
   const useNote = false;
   const [pos, setPos] = useState<{ x: number; y: number } | null>(() =>
@@ -1142,6 +1143,10 @@ export const QuickAskCard = memo(function QuickAskCard({
   const urlRef = useRef(url);
   urlRef.current = url;
   const name = CHAT_NAME[host];
+  /** The card was switched to a site that has not been sent anything yet. */
+  const [unsent, setUnsent] = useState(false);
+  const unsentRef = useRef(false);
+  unsentRef.current = unsent;
 
   useEffect(
     () => () => {
@@ -1578,6 +1583,7 @@ export const QuickAskCard = memo(function QuickAskCard({
     busyRef.current = true;
     setError(null);
     setBusy(true);
+    setUnsent(false);
     if (throttleTimerRef.current !== null) {
       clearTimeout(throttleTimerRef.current);
       throttleTimerRef.current = null;
@@ -1681,7 +1687,11 @@ export const QuickAskCard = memo(function QuickAskCard({
     } catch (e) {
       if (!current()) return;
       if (e instanceof ChatError && e.url) setUrl(e.url);
-      setError({ text: e instanceof Error ? e.message : String(e), signin: e instanceof ChatError && e.code === "signin" });
+      setError({
+        text: e instanceof Error ? e.message : String(e),
+        signin: e instanceof ChatError && e.code === "signin",
+        limit: e instanceof ChatError && e.limit,
+      });
       convo.current = null;
     } finally {
       asking--;
@@ -1720,8 +1730,11 @@ export const QuickAskCard = memo(function QuickAskCard({
 
   const handleSend = useCallback(
     (question: string, images: PendingImage[]) => {
-      const first = !!seed.custom && !turnsRef.current.some((t) => t.role === "user");
+      // After switching sites the new chat has seen nothing: it gets the capture and what was said.
+      const carry = unsentRef.current && turnsRef.current.length > 0;
+      const first = (!!seed.custom && !turnsRef.current.some((t) => t.role === "user")) || carry;
       const firstFiles = seed.imagePaths?.length ? seed.imagePaths : imageRef.current ? [imageRef.current] : [];
+      const earlier = carry ? `Our earlier conversation, with another assistant:\n"""\n${transcript(turnsRef.current)}\n"""` : "";
       const filePaths = [
         ...(first ? firstFiles : []),
         ...images.flatMap((a) => (a.filePaths?.length ? a.filePaths : [a.filePath])),
@@ -1732,7 +1745,7 @@ export const QuickAskCard = memo(function QuickAskCard({
         const mapped = images.filter((a) => a.map).pop();
         if (mapped) areaMapRef.current = mapped.map;
       }
-      void ask(question, "", hostRef.current, filePaths.length ? filePaths : undefined, previewUrls.length ? previewUrls : undefined);
+      void ask(question, earlier, hostRef.current, filePaths.length ? filePaths : undefined, previewUrls.length ? previewUrls : undefined);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [seed.custom],
@@ -1742,18 +1755,31 @@ export const QuickAskCard = memo(function QuickAskCard({
     abortRef.current?.abort();
   }, []);
 
+  /** Switching sites sends nothing: the new one starts a fresh chat with the next question
+   *  (or with "Ask {name} this"), and gets the capture and what was said so far. */
   const switchHost = (next: ChatHost) => {
     if (next === host || busyRef.current) return;
     setHost(next);
     onHost(next);
     setUrl(null);
+    setError(null);
     convo.current = null;
-    // The other model starts a fresh chat, so it gets what this card is about: the latest capture
-    // of the area with its prompt, or the last question with its context.
+    setUnsent(true);
+  };
+
+  /** Ask the site this card was switched to what the card was about: the latest capture of
+   *  the area with its prompt, or the last question with its context. */
+  const askSwitched = (via: ChatHost = host) => {
     const image = imageRef.current;
     const last = [...turns].reverse().find((t) => t.role === "user")?.text ?? seed.question;
     const q = seed.analyze && image ? analyzePrompt(seed.analyze) : last;
-    void ask(q, seed.selection, next, image ? [image] : undefined);
+    void ask(q, seed.selection, via, image ? [image] : undefined);
+  };
+
+  /** Out of messages on this site: try the same question on another one (asked for, not automatic). */
+  const askElsewhere = (next: ChatHost) => {
+    switchHost(next);
+    askSwitched(next);
   };
 
   /** Scrolling over the model tabs walks through them; the request goes out once the wheel settles. */
@@ -2005,6 +2031,12 @@ export const QuickAskCard = memo(function QuickAskCard({
             </button>
           ))}
         </div>
+        <ModelPicker
+          host={host}
+          busy={busy}
+          canOpen={() => asking === 0}
+          refresh={turns.filter((t) => t.role === "model").length}
+        />
         <div className="spacer" />
         {!!seed.area?.w && (
           <button
@@ -2106,6 +2138,14 @@ export const QuickAskCard = memo(function QuickAskCard({
         {turns.map((t, i) => (
           <TurnItem key={i} turn={t} />
         ))}
+        {unsent && !busy && turns.length > 0 && (
+          <div className="qa-unsent">
+            <span>Not sent to {name} yet.</span>
+            <button type="button" className="btn" onClick={() => askSwitched()}>
+              Ask {name} this
+            </button>
+          </div>
+        )}
         {busy && (
           <div className="qa-turn-a" role="status" aria-live="polite">
             {live.trim() ? (
@@ -2126,9 +2166,19 @@ export const QuickAskCard = memo(function QuickAskCard({
         {error && (
           <div className="qa-error">
             <p>{error.text}</p>
-            <button className="btn" type="button" onClick={() => onOpenPanel(host, firstQuestion, error.signin ? null : url)}>
-              {error.signin ? `Sign in to ${name}` : "Open the Ask panel"}
-            </button>
+            {error.limit ? (
+              <div className="qa-error-acts">
+                {CHAT_HOSTS.filter((h) => h !== host).map((h) => (
+                  <button key={h} className="btn" type="button" onClick={() => askElsewhere(h)}>
+                    Ask {CHAT_NAME[h]} instead
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <button className="btn" type="button" onClick={() => onOpenPanel(host, firstQuestion, error.signin ? null : url)}>
+                {error.signin ? `Sign in to ${name}` : "Open the Ask panel"}
+              </button>
+            )}
           </div>
         )}
       </div>

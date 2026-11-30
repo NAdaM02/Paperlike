@@ -378,7 +378,7 @@ export default function App() {
       analyze: result.action === "custom" ? undefined : result.action,
       custom: result.action === "custom",
       anchor: result.rect,
-      area: noteAreaAt(result.rect),
+      area: result.area ?? noteAreaAt(result.rect),
     });
   };
 
@@ -1202,8 +1202,8 @@ export default function App() {
         <AnalyzeOverlay
           mode="selectArea"
           onCancel={() => setChangingAreaCardId(null)}
-          onSelectArea={(rect) => {
-            const nextArea = noteAreaAt(rect);
+          onSelectArea={(rect, area) => {
+            const nextArea = area ?? noteAreaAt(rect);
             setQuicks((cur) =>
               cur.map((q) => (q.id === changingAreaCardId ? { ...q, anchor: rect, area: nextArea } : q))
             );

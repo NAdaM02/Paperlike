@@ -651,16 +651,27 @@ export function CanvasEditor({
   }, []);
   const [cam, setCam] = useState<Camera>(lockedView ?? initialCam ?? { x: 60, y: 40, z: 1 });
   const [wrapBox, setWrapBox] = useState({ w: 0, h: 0 });
+  /** The view's size now; `wrapBox` (state) trails it while the box animates. */
   const wrapBoxRef = useRef(wrapBox);
-  wrapBoxRef.current = wrapBox;
   const paperRef = useRef(paper);
   paperRef.current = paper;
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
-    const measure = () => setWrapBox({ w: el.clientWidth, h: el.clientHeight });
+    const measure = () => {
+      wrapBoxRef.current = { w: el.clientWidth, h: el.clientHeight };
+      setWrapBox(wrapBoxRef.current);
+    };
     measure();
-    const ro = new ResizeObserver(measure);
+    // While the box animates (the name bar or note list sliding, a window drag) it changes
+    // every frame; re-rendering the whole note for each of those made it stutter. The size
+    // is read live for the maths that needs it, and React gets the final size once it settles.
+    let settle = 0;
+    const ro = new ResizeObserver(() => {
+      wrapBoxRef.current = { w: el.clientWidth, h: el.clientHeight };
+      window.clearTimeout(settle);
+      settle = window.setTimeout(measure, 90);
+    });
     ro.observe(el);
     // The camera is the only offset. If the browser scrolls the view anyway (focus,
     // caret, find, drag-select), the world slides away from the pointer math.
@@ -669,6 +680,7 @@ export function CanvasEditor({
     };
     el.addEventListener("scroll", unscroll);
     return () => {
+      window.clearTimeout(settle);
       ro.disconnect();
       el.removeEventListener("scroll", unscroll);
     };
@@ -679,6 +691,9 @@ export function CanvasEditor({
   lockedRef.current = lockedView;
   const camRef = useRef(cam);
   const camCullKey = useRef("");
+  /** Note-unit box whose strokes are mounted (see nearView). */
+  const mountedRegion = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const camSettle = useRef(0);
   const wheelCamFlush = useRef(0);
   const textSelWheelAcc = useRef(0);
   const textSelWheelTimer = useRef(0);
@@ -719,17 +734,39 @@ export function CanvasEditor({
     liveCamRef.current = { ...c, w: el?.clientWidth ?? 0, h: el?.clientHeight ?? 0 };
     onLiveCamRef.current?.();
   };
-  /** Live pan/zoom: DOM only, React only when the stroke cull cell changes. */
+  /**
+   * Live pan/zoom: DOM only. React renders mid-gesture only when the view leaves the
+   * strokes that are mounted; everything else waits until the gesture settles. While it
+   * moves, the world is its own GPU layer, so a frame only moves pixels instead of
+   * repainting the note; it is drawn sharp again at the new zoom once it stops.
+   */
   const nudgeCam = (next: Camera | ((c: Camera) => Camera)) => {
     const c = typeof next === "function" ? next(camRef.current) : next;
     paintCam(c);
     publishLiveCam(c);
     canvasMoved();
+    const world = worldRef.current;
+    if (world && !world.classList.contains("moving")) world.classList.add("moving");
+    window.clearTimeout(camSettle.current);
+    camSettle.current = window.setTimeout(() => {
+      worldRef.current?.classList.remove("moving");
+      if (cullKeyOf(camRef.current) !== camCullKey.current) flushCamRef.current();
+    }, 140);
     const key = cullKeyOf(c);
-    if (key !== camCullKey.current) {
+    if (key !== camCullKey.current && !viewMounted(c)) {
       camCullKey.current = key;
       setCam(c);
     }
+  };
+  /** Whether the view at `c` lies inside the region whose strokes are mounted now. */
+  const viewMounted = (c: Camera) => {
+    const m = mountedRegion.current;
+    const wb = wrapBoxRef.current;
+    const z = c.z || 1;
+    if (!m || !(wb.w > 0)) return false;
+    const x = -c.x / z;
+    const y = -c.y / z;
+    return x >= m.x1 && y >= m.y1 && x + wb.w / z <= m.x2 && y + wb.h / z <= m.y2;
   };
   /** Commit camera to React (fit, reset, pan end, cull). */
   const flushCam = (next?: Camera | ((c: Camera) => Camera)) => {
@@ -753,6 +790,7 @@ export function CanvasEditor({
   }, [paper, cam]);
   useEffect(() => () => {
     window.clearTimeout(wheelCamFlush.current);
+    window.clearTimeout(camSettle.current);
     window.clearTimeout(textSelWheelTimer.current);
   }, []);
   const notePathForAnchor = note.path;
@@ -793,36 +831,21 @@ export function CanvasEditor({
         const pad = 12;
         return { x: x1 - pad, y: y1 - pad, w: x2 - x1 + 2 * pad, h: y2 - y1 + 2 * pad };
       },
-      // Same zoom: a capture of an area that has scrolled away still shows the page as it looks.
-      ensureVisible: lockedRef.current
-        ? undefined
-        : (area) => {
-            const wrap = wrapRef.current;
-            const prev = { ...camRef.current };
-            if (!wrap) return () => {};
-            const c = camRef.current;
-            const z = c.z || 1;
-            const left = c.x + area.x * z;
-            const top = c.y + area.y * z;
-            const right = left + area.w * z;
-            const bottom = top + area.h * z;
-            const pad = 12;
-            const vw = wrap.clientWidth;
-            const vh = wrap.clientHeight;
-            let x = c.x;
-            let y = c.y;
-            if (area.w * z <= vw - pad * 2) {
-              if (left < pad) x += pad - left;
-              else if (right > vw - pad) x -= right - (vw - pad);
-            } else x = pad - area.x * z;
-            if (area.h * z <= vh - pad * 2) {
-              if (top < pad) y += pad - top;
-              else if (bottom > vh - pad) y -= bottom - (vh - pad);
-            } else y = pad - area.y * z;
-            if (Math.abs(x - c.x) < 0.5 && Math.abs(y - c.y) < 0.5) return () => {};
-            flushCamRef.current({ x, y, z });
-            return () => flushCamRef.current(prev);
-          },
+      movable: () => !lockedRef.current && !!wrapRef.current,
+      // Analyze zooms in on an area for a sharp capture, then puts the view back.
+      frame: (area, zIn) => {
+        const wrap = wrapRef.current;
+        if (!wrap || lockedRef.current) return null;
+        const prev = { ...camRef.current };
+        const z = Math.min(30, Math.max(0.15, zIn > 0 ? zIn : prev.z || 1));
+        const pad = 12;
+        const along = (pos: number, size: number, view: number) =>
+          size * z <= view - pad * 2 ? (view - size * z) / 2 - pos * z : pad - pos * z;
+        const next = { x: along(area.x, area.w, wrap.clientWidth), y: along(area.y, area.h, wrap.clientHeight), z };
+        if (Math.abs(next.x - prev.x) < 0.5 && Math.abs(next.y - prev.y) < 0.5 && Math.abs(z - prev.z) < 1e-4) return () => {};
+        flushCamRef.current(next);
+        return () => flushCamRef.current(prev);
+      },
     });
   }, [notePathForAnchor]);
   const [selected, setSelected] = useState<string[]>([]);
@@ -974,6 +997,12 @@ export function CanvasEditor({
   const cullCell = Math.max(wrapBox.w, wrapBox.h, 400) / zq;
   const cullX = Math.floor(-cam.x / (cam.z || 1) / cullCell);
   const cullY = Math.floor(-cam.y / (cam.z || 1) / cullCell);
+  mountedRegion.current = {
+    x1: (cullX - 1) * cullCell,
+    y1: (cullY - 1) * cullCell,
+    x2: (cullX + 3) * cullCell,
+    y2: (cullY + 3) * cullCell,
+  };
   const nearView = useMemo(() => {
     const x1 = (cullX - 1) * cullCell, y1 = (cullY - 1) * cullCell;
     const x2 = (cullX + 3) * cullCell, y2 = (cullY + 3) * cullCell;

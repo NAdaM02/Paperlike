@@ -14,7 +14,7 @@ export const messages = {
   fileOpen: "Open",
   joinImages: "Join images",
   separateImages: "Separate images",
-  analyzeHint: "Drag to select an area · Scroll or right-drag to move the note · Esc to cancel",
+  analyzeHint: "Drag to select an area · Scroll, right-drag or drag to an edge to move the note · Esc to cancel",
   quickWaiting: "Waiting for the other answer to finish",
   quickPinned: "Pinned to the note beside its area. Moving or resizing the card frees it.",
   fileSaveAs: "Save as…",
