@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, macos]
   pull_request:
 
 permissions:
@@ -57,3 +57,55 @@ jobs:
           Write-Host "clippy warnings: $n (allowed $allowed)"
           if ($out -match 'error(\[|:)') { Write-Host $out; throw "clippy reported errors" }
           if ($n -gt $allowed) { Write-Host $out; throw "$n clippy warnings, $allowed allowed" }
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install front-end packages
+        run: npm ci
+
+      - name: Type-check
+        run: npx tsc --noEmit
+
+      - name: Front-end tests
+        run: npm run test
+
+      # Builds ../dist, which the print bundle and the Tauri build read.
+      - name: Build the front end
+        run: npx vite build
+
+      - name: Rust tests
+        working-directory: src-tauri
+        run: cargo test --lib
+
+      # The warnings that were there when CI started are allowed (src-tauri/clippy-baseline-macos.txt);
+      # one more fails the build. Lower the number when some are fixed.
+      - name: Clippy (no new warnings)
+        working-directory: src-tauri
+        run: |
+          out=$(cargo clippy --lib 2>&1) || true
+          n=$(printf '%s\n' "$out" | sed -nE 's/.*generated ([0-9]+) warnings?.*/\1/p' | tail -n 1); n=${n:-0}
+          allowed=$(cat clippy-baseline-macos.txt)
+          echo "clippy warnings: $n (allowed $allowed)"
+          if printf '%s\n' "$out" | grep -qE 'error(\[|:)'; then printf '%s\n' "$out"; exit 1; fi
+          if [ "$n" -gt "$allowed" ]; then printf '%s\n' "$out"; exit 1; fi
+
+      - name: Build the app bundle
+        run: npm run tauri build -- --bundles app
+        env:
+          CI: true
