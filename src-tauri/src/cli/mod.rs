@@ -11,6 +11,24 @@ use crate::state::{AppPaths, HomeItem, Settings};
 
 // ── Argument types ────────────────────────────────────────────────────────────
 
+#[cfg(windows)]
+const AFTER_HELP: &str = "\
+Examples:
+  paperlike                              Open the Paperlike window at Home
+  paperlike open \"Advanced Math\"         Open the first notebook or note whose name starts with this
+  paperlike list                         Show everything on Home, with groups indented
+  paperlike list \"Advanced Math\"         Show the notes inside a notebook
+  paperlike export todo                  Export the note \"todo\" to PDF, next to the note
+  paperlike export \"Mechanics 1/Week 3\"  Export a note inside a notebook
+  paperlike export todo --format md      Export to Markdown instead
+  paperlike export a b c                 Export several notes in one go
+
+Names are matched against Home: first by how they start, then anywhere in the name,
+ignoring case. A full path to a .note file or a notebook folder works everywhere too.
+
+Tab completion in PowerShell: run  paperlike completion --help";
+
+#[cfg(not(windows))]
 const AFTER_HELP: &str = "\
 Examples:
   paperlike                              Open the Paperlike window at Home
@@ -62,6 +80,7 @@ impl Format {
 enum Shell {
     Powershell,
     /// The default shell on macOS
+    #[cfg(not(windows))]
     Zsh,
 }
 
@@ -69,6 +88,11 @@ enum Shell {
 const DEFAULT_SHELL: Shell = Shell::Powershell;
 #[cfg(not(windows))]
 const DEFAULT_SHELL: Shell = Shell::Zsh;
+
+#[cfg(windows)]
+const COMPLETION_HELP: &str = "Add this line to your PowerShell profile (notepad $PROFILE):\n\n  paperlike completion powershell | Out-String | Invoke-Expression\n\nThen  paperlike open Adv<Tab>  completes to names on Home.";
+#[cfg(not(windows))]
+const COMPLETION_HELP: &str = "PowerShell: add this line to your profile (notepad $PROFILE):\n\n  paperlike completion powershell | Out-String | Invoke-Expression\n\nzsh (macOS): add this line to ~/.zshrc, after compinit:\n\n  source <(paperlike completion zsh)\n\nThen  paperlike open Adv<Tab>  completes to names on Home.";
 
 #[derive(Subcommand)]
 enum Cmd {
@@ -100,7 +124,7 @@ enum Cmd {
         format: Format,
     },
     /// Print the script that adds Tab completion to your shell
-    #[command(after_help = "PowerShell: add this line to your profile (notepad $PROFILE):\n\n  paperlike completion powershell | Out-String | Invoke-Expression\n\nzsh (macOS): add this line to ~/.zshrc, after compinit:\n\n  source <(paperlike completion zsh)\n\nThen  paperlike open Adv<Tab>  completes to names on Home.")]
+    #[command(after_help = COMPLETION_HELP)]
     Completion {
         #[arg(value_enum, default_value_t = DEFAULT_SHELL)]
         shell: Shell,
@@ -138,6 +162,7 @@ pub fn run() -> Result<()> {
             print!("{POWERSHELL_COMPLETION}");
             Ok(())
         }
+        #[cfg(not(windows))]
         Some(Cmd::Completion { shell: Shell::Zsh }) => {
             print!("{ZSH_COMPLETION}");
             Ok(())
@@ -174,6 +199,7 @@ fn cmd_merge_note(base: &str, ours: &str, theirs: &str, path: Option<&str>) -> R
 
 /// Same behaviour as the PowerShell completer: commands first, then names on Home.
 /// `paperlike complete` quotes names with spaces; zsh quotes them itself, so strip those.
+#[cfg(not(windows))]
 const ZSH_COMPLETION: &str = r#"_paperlike() {
   local -a items
   if (( CURRENT == 2 )); then
@@ -443,6 +469,19 @@ fn cmd_complete(command: &str, prefix: Option<&str>) -> Result<()> {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// Path to a sibling executable in the same directory as the running binary.
+#[cfg(windows)]
+fn sibling_exe(name: &str) -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("cannot determine current exe path")?;
+    let dir = exe.parent().context("exe has no parent directory")?;
+    let path = dir.join(format!("{name}.exe"));
+    if !path.exists() {
+        bail!("{name}.exe not found next to {}", exe.display());
+    }
+    Ok(path)
+}
+
+/// Path to a sibling executable in the same directory as the running binary.
+#[cfg(not(windows))]
 fn sibling_exe(name: &str) -> Result<PathBuf> {
     let exe = std::env::current_exe().context("cannot determine current exe path")?;
     let dir = exe.parent().context("exe has no parent directory")?;
