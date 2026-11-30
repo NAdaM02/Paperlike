@@ -1262,6 +1262,11 @@ pub fn discard_recovery(state: State<AppState>, key: String) -> Result<(), Strin
 }
 
 fn notes_folder() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        return PathBuf::from(home).join("Documents").join("Paperlike");
+    }
+    #[cfg(not(windows))]
     if let Some(home) = crate::state::home_dir() {
         return home.join("Documents").join("Paperlike");
     }
@@ -3476,7 +3481,15 @@ pub fn uninstall_app(app: tauri::AppHandle, state: State<AppState>, wipe: bool) 
             }
             walk(&home.items);
         }
-        let _ = std::fs::remove_dir_all(notes_folder());
+        #[cfg(windows)]
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let docs = std::path::PathBuf::from(profile).join("Documents").join("Paperlike");
+            let _ = std::fs::remove_dir_all(docs);
+        }
+        #[cfg(not(windows))]
+        if let Some(home) = crate::state::home_dir() {
+            let _ = std::fs::remove_dir_all(home.join("Documents").join("Paperlike"));
+        }
         let _ = std::fs::remove_dir_all(&state.paths.root);
         #[cfg(target_os = "macos")]
         if let Some(home) = crate::state::home_dir() {
