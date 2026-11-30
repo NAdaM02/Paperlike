@@ -486,6 +486,15 @@ fn note_to_md(note: &NoteFile, title: &str, opts: &ExportOptions) -> Result<Stri
                     pdf.id
                 ));
                 out.push_str(&format!("PDF, pages {pages}.\n\n"));
+                // The slides' own text, so the file reads without the PDF beside it.
+                if let Some(bytes) = note.media.get(&pdf.media) {
+                    let texts = crate::pdftext::page_texts(&pdf.media, bytes);
+                    for n in &pdf.pages {
+                        if let Some(t) = texts.get(n).filter(|t| !t.is_empty()) {
+                            out.push_str(&format!("#### PDF page {n}\n\n{t}\n\n"));
+                        }
+                    }
+                }
                 let (w, h) = pdf.size();
                 prev.push(RelTarget {
                     id,
@@ -2530,7 +2539,7 @@ mod ink {
         taper_ends: bool,
     ) -> Vec<[f64; 2]> {
         let n = points.len();
-        if n < 2 || !(base_width > 0.0) {
+        if n < 2 || base_width.is_nan() || base_width <= 0.0 {
             return Vec::new();
         }
         let mut run = vec![0.0; n];
@@ -2540,7 +2549,7 @@ mod ink {
             run[i] = run[i - 1] + (dx * dx + dy * dy).sqrt();
         }
         let total = run[n - 1];
-        if !(total > 1e-6) {
+        if total.is_nan() || total <= 1e-6 {
             return Vec::new();
         }
         let taper = if taper_ends { base_width.min(total / 2.0) } else { 0.0 };
@@ -2837,7 +2846,7 @@ fn draw_drawing(
             // The centerline the head sits on: the free shaft, or the bezier sampled like
             // frontend `cubicPoints`. Its length (not the chord) sizes a very short arrow's head.
             let line: Vec<[f64; 2]> = if shaft.len() >= 2 {
-                shaft.iter().map(|p| abs(p)).collect()
+                shaft.iter().map(&abs).collect()
             } else {
                 cubic_points(t, a, b, h, 28)
             };
@@ -2845,7 +2854,7 @@ fn draw_drawing(
             let reach = if head_style == "none" { 0.0 } else { arrow_reach(chord, *width) };
             let trim = if head_style == "open" { reach * 0.2 } else { reach * 0.62 };
             if shaft.len() >= 2 {
-                let raw: Vec<[f64; 2]> = shaft.iter().map(|p| abs(p)).collect();
+                let raw: Vec<[f64; 2]> = shaft.iter().map(&abs).collect();
                 let pts = trim_end(&raw, trim);
                 let paint = |layer: &mut Layer, shift: [f64; 2]| {
                     stroke_path(
@@ -2916,7 +2925,7 @@ fn draw_drawing(
 /// Same reach as frontend `arrowReach`: 6px + 2.5px per stroke-px, whatever the length;
 /// only a very short shaft (head over 40% of it) shrinks it.
 fn arrow_reach(len: f64, width: f64) -> f64 {
-    if !(len > 1.0) {
+    if len.is_nan() || len <= 1.0 {
         return (width * 1.6).max(3.0);
     }
     let ideal = (8.0_f64).max(6.0 + width * 2.5);
@@ -3207,6 +3216,7 @@ fn is_main_pdf(widest_page: f64, note_w: f64) -> bool {
 /// - Everything else (notes beside or between the PDFs, small PDFs) runs in the usual top
 ///   to bottom flow, with cuts that do not slice text lines, drawings or small-PDF pages.
 /// - Pages follow the canvas from top to bottom; page 1 keeps room for the title.
+///
 /// Every object is drawn on exactly one kind of page (`PageFilter`).
 fn pdf_pages_layout(note: &NoteFile, sheet: Sheet, with_title: bool) -> Option<Vec<PageSpec>> {
     use std::sync::Arc;
@@ -3531,8 +3541,23 @@ fn empty_pagination_bbox(sheet: Sheet) -> (f64, f64, f64, f64) {
     (0.0, 0.0, sheet.content_w(), (first_span - 1.0).max(1.0))
 }
 
-/// Compute locked page rects for PDF Preview. Must match `export_pdf`.
+/// Sheet size in DIP (96 dpi). Portrait A4, or landscape when the note asks for it.
+pub fn sheet_dip(note: &NoteFile) -> (f64, f64) {
+    let sheet = Sheet::of(note);
+    (sheet.w, sheet.h)
+}
+
+pub const EXPORT_MARGIN_DIP: f64 = MARGIN_DIP;
+pub const EXPORT_TITLE_BLOCK_DIP: f64 = TITLE_BLOCK_DIP;
+
+/// Compute locked page rects for PDF Preview. Must match `export_pdf` with a title.
 pub fn compute_pages(note: &NoteFile) -> Vec<PageRect> {
+    layout_pages(note, true)
+}
+
+/// Page rectangles. `with_title` reserves the title band on the first page, the same
+/// switch `export_pdf` uses when a title header is set.
+pub fn layout_pages(note: &NoteFile, with_title: bool) -> Vec<PageRect> {
     let sheet = Sheet::of(note);
     let mut slot_rects: HashMap<(String, usize), [f64; 4]> = HashMap::new();
     for obj in &note.doc.canvas.objects {
@@ -3542,7 +3567,7 @@ pub fn compute_pages(note: &NoteFile) -> Vec<PageRect> {
             }
         }
     }
-    note_pages(note, sheet, true)
+    note_pages(note, sheet, with_title)
         .into_iter()
         .map(|p| PageRect {
             ids: p.only.as_ref().map(|f| {
@@ -3730,6 +3755,36 @@ mod tests {
             "pages": pages, "aspects": aspects, "layout": "stack", "pageWidth": width, "gap": 14.0
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn markdown_carries_the_text_of_an_embedded_pdf() {
+        let bytes = crate::pdftext::tests::pdf_with_pages(&["Support reactions first", "Cut the beam at x"]);
+        let key = format!("media/{:016x}.pdf", 0xabcd_0000_0000_0000u64 + std::process::id() as u64);
+        let mut note = NoteFile::new_empty();
+        let pdf: crate::note::PdfObject = serde_json::from_value(serde_json::json!({
+            "id": "p1", "x": 0.0, "y": 0.0, "z": 1, "media": key, "pages": [1, 2],
+            "aspects": [1.4, 1.4], "layout": "stack", "pageWidth": 600.0, "gap": 14.0
+        }))
+        .unwrap();
+        note.doc.canvas.objects.push(CanvasObject::Pdf(pdf));
+        note.media.insert(key.clone(), bytes);
+        let opts = ExportOptions { format: "md".into(), page_numbers: false, title_header: None, export_date: false, geometry_block: false };
+        let md = note_to_md(&note, "Lecture", &opts).unwrap();
+        assert!(md.contains("#### PDF page 1"), "{md}");
+        assert!(md.contains("Support reactions first"));
+        assert!(md.contains("#### PDF page 2") && md.contains("Cut the beam at x"));
+        // A page the object does not show is left out.
+        note.doc.canvas.objects.clear();
+        let pdf: crate::note::PdfObject = serde_json::from_value(serde_json::json!({
+            "id": "p2", "x": 0.0, "y": 0.0, "z": 1, "media": key, "pages": [2],
+            "aspects": [1.4], "layout": "stack", "pageWidth": 600.0, "gap": 14.0
+        }))
+        .unwrap();
+        note.doc.canvas.objects.push(CanvasObject::Pdf(pdf));
+        let md = note_to_md(&note, "Lecture", &opts).unwrap();
+        assert!(!md.contains("Support reactions first") && md.contains("Cut the beam at x"));
+        let _ = std::fs::remove_file(crate::state::cache_dir("pdftext").join(format!("{}.json", &key[6..22])));
     }
 
     #[test]

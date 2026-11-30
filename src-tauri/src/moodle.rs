@@ -15,10 +15,11 @@
 //! reached the parser.
 //!
 //! Inline `pluginfile.php` PDFs never raise DownloadStarting (WebView2 shows
-//! them in place). "Save PDF to Material" `fetch()`es that URL with the
-//! session cookie and posts the bytes in base64 chunks on this same channel.
-//! A normal PDF download is caught with `ICoreWebView2_4::DownloadStarting`
-//! and written into the folder from `moodle_set_target`.
+//! them in place). "Add to note" `fetch()`es that URL with the session cookie
+//! and posts the bytes in base64 chunks on this same channel. A normal PDF
+//! download is caught with `ICoreWebView2_4::DownloadStarting`, written to a
+//! temporary file and moved into the media store (media.rs). Nothing is saved
+//! next to the notes: the note embeds the file when it is added.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -54,11 +55,8 @@ fn err(e: impl ToString) -> String {
 
 #[cfg(windows)]
 mod win {
-    use sha2::{Digest, Sha256};
-
     use super::*;
 
-    static TARGET: Mutex<Option<PathBuf>> = Mutex::new(None);
     static HOOKED: AtomicBool = AtomicBool::new(false);
     static WORKER: OnceLock<Sender<String>> = OnceLock::new();
     /// Last IdP form credentials, held until the user accepts or declines Save.
@@ -170,6 +168,8 @@ mod win {
         failed: Option<String>,
         /// Put the file straight into the open note, instead of only offering it.
         insert: bool,
+        /// Send the file to the Gemini notebook instead.
+        source: bool,
         token: u64,
     }
 
@@ -303,54 +303,9 @@ mod win {
         view.eval(script).map_err(err)
     }
 
-    pub fn set_target(folder: String) -> Result<(), String> {
-        let path = PathBuf::from(&folder);
-        if !path.is_absolute() {
-            return Err("The Material folder must be a full path.".into());
-        }
-        std::fs::create_dir_all(&path).map_err(err)?;
-        if !path.is_dir() {
-            return Err("Material is not a folder.".into());
-        }
-        *lock_target() = Some(path);
-        Ok(())
-    }
-
     pub fn suggest(path: String) -> Result<bool, String> {
         let p = PathBuf::from(path);
-        let lectures = p.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("Lectures"));
-        let inside = p.join("Material").is_dir();
-        let sibling = p.parent().is_some_and(|d| d.join("Material").is_dir());
-        Ok(lectures || inside || sibling)
-    }
-
-    pub fn read_pdf(path: String) -> Result<String, String> {
-        let dir = lock_target().clone().ok_or("Material folder is not set.")?;
-        let file = PathBuf::from(&path).canonicalize().map_err(err)?;
-        let root = dir.canonicalize().map_err(err)?;
-        if !file.starts_with(&root) || !file.is_file() {
-            return Err("That file is outside Material.".into());
-        }
-        let ext = file
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp");
-        if ext != "pdf" && !image {
-            return Err("That file can't be added to a note.".into());
-        }
-        let bytes = std::fs::read(&file).map_err(err)?;
-        if bytes.len() > MAX_PDF {
-            return Err("That file is too large.".into());
-        }
-        if ext == "pdf" && !looks_like_pdf(&bytes) {
-            return Err("That file is not a PDF.".into());
-        }
-        if image && sniff_ext(&bytes).is_none() {
-            return Err("That file is not an image.".into());
-        }
-        Ok(B64.encode(bytes))
+        Ok(p.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("Lectures")))
     }
 
     fn place(view: &tauri::Webview, bounds: &Bounds) -> Result<(), String> {
@@ -458,31 +413,26 @@ mod win {
         if !is_pdf {
             return Ok(());
         }
-        let Some(dir) = lock_target().clone() else {
-            let _ = args.SetCancel(true);
-            emit_download(app, "", "PDF", "error", "Material folder is not set.");
-            return Ok(());
-        };
+        let dir = crate::state::cache_dir("downloads");
         if std::fs::create_dir_all(&dir).is_err() {
             let _ = args.SetCancel(true);
-            emit_download(app, "", "PDF", "error", "Could not create Material.");
+            emit_download(app, None, "PDF", "error", "Could not prepare the download.");
             return Ok(());
         }
         let raw_name = if suggested_name.is_empty() { "download.pdf".to_string() } else { suggested_name };
-        let dest = unique_pdf(&dir, &raw_name);
-        let stem = sanitized_pdf_stem(&raw_name);
-        let name = dest.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "download.pdf".into());
+        let name = sanitize_pdf_name(&raw_name);
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dest = dir.join(format!("{}-{}", SEQ.fetch_add(1, Ordering::Relaxed), name));
         let hs = HSTRING::from(plain_path(&dest));
         if args.SetResultFilePath(&hs).is_err() {
             let _ = args.SetCancel(true);
-            emit_download(app, "", &name, "error", "Could not choose a file name.");
+            emit_download(app, None, &name, "error", "Could not choose a file name.");
             return Ok(());
         }
         let _ = args.SetHandled(true);
         let app2 = app.clone();
         let dest2 = dest.clone();
         let name2 = name.clone();
-        let stem2 = stem;
         let mut token = 0i64;
         op.add_StateChanged(
             &StateChangedEventHandler::create(Box::new(move |download, _| {
@@ -494,24 +444,19 @@ mod win {
                 }
                 if state != COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
                     let _ = std::fs::remove_file(&dest2);
-                    emit_download(&app2, "", &name2, "error", "The download did not finish.");
+                    emit_download(&app2, None, &name2, "error", "The download did not finish.");
                     return Ok(());
                 }
-                match pdf_header_ok(&dest2) {
-                    Some(true) => {
-                        let kept = adopt_downloaded_pdf(&dest2, &stem2);
-                        let kept_name = kept
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| name2.clone());
-                        emit_download(&app2, &plain_path(&kept), &kept_name, "completed", "");
-                    }
-                    None => emit_download(&app2, &plain_path(&dest2), &name2, "completed", ""),
-                    Some(false) => {
-                        let _ = std::fs::remove_file(&dest2);
-                        emit_download(&app2, "", &name2, "error", "The download was not a PDF.");
-                    }
+                if pdf_header_ok(&dest2) == Some(false) {
+                    let _ = std::fs::remove_file(&dest2);
+                    emit_download(&app2, None, &name2, "error", "The download was not a PDF.");
+                    return Ok(());
                 }
+                match crate::media::import_path(&dest2, MAX_PDF as u64) {
+                    Ok(stored) => emit_download(&app2, Some(&stored), &name2, "completed", ""),
+                    Err(e) => emit_download(&app2, None, &name2, "error", &e.to_string()),
+                }
+                let _ = std::fs::remove_file(&dest2);
                 Ok(())
             })),
             &mut token,
@@ -649,7 +594,7 @@ mod win {
                 *pdf = None;
                 let message = clip(v.get("message").and_then(|m| m.as_str()).unwrap_or("Could not save the PDF"), 300);
                 let token = v.get("token").and_then(|n| n.as_u64()).unwrap_or(0);
-                emit_download_to(app, "", "", "error", &message, false, token);
+                emit_download_to(app, None, "", "error", &message, false, token);
             }
             "file-drag-begin" => {
                 let url = clip(v.get("url").and_then(|s| s.as_str()).unwrap_or(""), 2000);
@@ -1115,8 +1060,9 @@ mod win {
         fn begin(v: &Value) -> Self {
             let name = clip(v.get("name").and_then(|n| n.as_str()).unwrap_or("download.pdf"), 180);
             let insert = v.get("insert").and_then(|n| n.as_bool()).unwrap_or(false);
+            let source = v.get("source").and_then(|n| n.as_bool()).unwrap_or(false);
             let token = v.get("token").and_then(|n| n.as_u64()).unwrap_or(0);
-            Self { name, next: 0, b64: String::new(), failed: None, insert, token }
+            Self { name, next: 0, b64: String::new(), failed: None, insert, source, token }
         }
 
         fn push(&mut self, v: &Value) {
@@ -1141,49 +1087,32 @@ mod win {
     fn finish_pdf(app: &AppHandle, pdf: &mut Option<PdfBuild>, count: Option<u64>) {
         let Some(build) = pdf.take() else { return };
         if let Some(message) = build.failed {
-            emit_download_to(app, "", &build.name, "error", &message, false, build.token);
+            emit_download_to(app, None, &build.name, "error", &message, false, build.token);
             return;
         }
         if count.is_some_and(|n| n != u64::from(build.next)) {
-            emit_download_to(app, "", &build.name, "error", "The PDF transfer was interrupted.", false, build.token);
+            emit_download_to(app, None, &build.name, "error", "The PDF transfer was interrupted.", false, build.token);
             return;
         }
         let bytes = match B64.decode(build.b64.as_bytes()) {
             Ok(b) => b,
             Err(_) => {
-                emit_download_to(app, "", &build.name, "error", "The file transfer was interrupted.", false, build.token);
+                emit_download_to(app, None, &build.name, "error", "The file transfer was interrupted.", false, build.token);
                 return;
             }
         };
         let Some(ext) = sniff_ext(&bytes) else {
-            emit_download_to(app, "", &build.name, "error", "That file can't be added to a note.", false, build.token);
+            emit_download_to(app, None, &build.name, "error", "That file can't be added to a note.", false, build.token);
             return;
         };
         if bytes.len() > MAX_PDF {
-            emit_download_to(app, "", &build.name, "error", "That file is too large.", false, build.token);
+            emit_download_to(app, None, &build.name, "error", "That file is too large.", false, build.token);
             return;
         }
-        let Some(dir) = lock_target().clone() else {
-            emit_download_to(app, "", &build.name, "error", "Material folder is not set.", false, build.token);
-            return;
-        };
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            emit_download_to(app, "", &build.name, "error", &e.to_string(), false, build.token);
-            return;
+        match crate::media::put_bytes(&bytes, ext) {
+            Ok(stored) => emit_download_full(app, Some(&stored), &build.name, "completed", "", build.insert, build.source, build.token),
+            Err(e) => emit_download_to(app, None, &build.name, "error", &e.to_string(), false, build.token),
         }
-        let dest = match store_downloaded_file(&dir, &build.name, ext, &bytes) {
-            Ok(path) => path,
-            Err(message) => {
-                emit_download_to(app, "", &build.name, "error", &message, false, build.token);
-                return;
-            }
-        };
-        let name = dest.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or(build.name);
-        emit_download_to(app, &plain_path(&dest), &name, "completed", "", build.insert, build.token);
-    }
-
-    fn lock_target() -> std::sync::MutexGuard<'static, Option<PathBuf>> {
-        TARGET.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn emit_page(app: &AppHandle, phase: &str, url: &str) {
@@ -1194,14 +1123,23 @@ mod win {
         let _ = app.emit("moodle-msg", payload);
     }
 
-    fn emit_download(app: &AppHandle, path: &str, name: &str, state: &str, message: &str) {
-        emit_download_to(app, path, name, state, message, false, 0);
+    type Stored = (String, crate::media::MediaInfo);
+
+    fn emit_download(app: &AppHandle, stored: Option<&Stored>, name: &str, state: &str, message: &str) {
+        emit_download_to(app, stored, name, state, message, false, 0);
     }
 
-    fn emit_download_to(app: &AppHandle, path: &str, name: &str, state: &str, message: &str, insert: bool, token: u64) {
+    /// A finished download, by media key (the bytes stay in the store until a note embeds them).
+    fn emit_download_to(app: &AppHandle, stored: Option<&Stored>, name: &str, state: &str, message: &str, insert: bool, token: u64) {
+        emit_download_full(app, stored, name, state, message, insert, false, token);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_download_full(app: &AppHandle, stored: Option<&Stored>, name: &str, state: &str, message: &str, insert: bool, source: bool, token: u64) {
+        let (key, mime, size) = stored.map_or((String::new(), String::new(), 0), |(k, i)| (k.clone(), i.mime.clone(), i.size));
         let _ = app.emit(
             "moodle-download",
-            json!({"path": path, "name": name, "state": state, "message": message, "insert": insert, "token": token}),
+            json!({"key": key, "mime": mime, "size": size, "name": name, "state": state, "message": message, "insert": insert, "source": source, "token": token}),
         );
     }
 
@@ -1505,68 +1443,6 @@ mod win {
         if name == ".pdf" { "download.pdf".into() } else { name }
     }
 
-    fn file_stem(raw: &str) -> String {
-        let base = raw.rsplit(['/', '\\']).next().unwrap_or("file");
-        let base = base.split(['?', '#']).next().unwrap_or(base);
-        let stem = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base);
-        let mut cleaned = String::new();
-        for c in stem.chars() {
-            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '/' | '\\') {
-                cleaned.push('_');
-            } else {
-                cleaned.push(c);
-            }
-        }
-        let trimmed = cleaned.trim().trim_matches('.').trim();
-        let name: String = if trimmed.is_empty() { "file".into() } else { trimmed.to_string() };
-        name.chars().take(80).collect()
-    }
-
-    fn unique_download(dir: &Path, raw_name: &str, ext: &str) -> PathBuf {
-        let stem = file_stem(raw_name);
-        let ext = ext.trim_start_matches('.');
-        let reuse_empty = ext.eq_ignore_ascii_case("pdf");
-        let mut path = dir.join(format!("{stem}.{ext}"));
-        let mut n = 2u32;
-        while slot_occupied(&path, reuse_empty) && n < 500 {
-            path = dir.join(format!("{stem} ({n}).{ext}"));
-            n += 1;
-        }
-        path
-    }
-
-    fn unique_pdf(dir: &Path, raw_name: &str) -> PathBuf {
-        let name = sanitize_pdf_name(raw_name);
-        let stem = name.strip_suffix(".pdf").unwrap_or("download");
-        let mut path = dir.join(&name);
-        let mut n = 2u32;
-        while slot_occupied(&path, true) && n < 500 {
-            path = dir.join(format!("{stem} ({n}).pdf"));
-            n += 1;
-        }
-        path
-    }
-
-    fn sanitized_pdf_stem(raw_name: &str) -> String {
-        let name = sanitize_pdf_name(raw_name);
-        name.strip_suffix(".pdf").unwrap_or("download").to_string()
-    }
-
-    /// A 0-byte PDF does not occupy its name. Unreadable paths stay occupied so a
-    /// failed stat never overwrites a file we could not inspect.
-    fn slot_occupied(path: &Path, reuse_empty_pdf: bool) -> bool {
-        match std::fs::metadata(path) {
-            Ok(meta) => {
-                if reuse_empty_pdf && meta.is_file() && meta.len() == 0 {
-                    return false;
-                }
-                true
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(_) => path.exists(),
-        }
-    }
-
     fn plain_path(path: &Path) -> String {
         let text = path.to_string_lossy();
         text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
@@ -1582,173 +1458,6 @@ mod win {
             Ok(_) => Some(false),
             Err(_) => None,
         }
-    }
-
-    fn sha256_bytes(bytes: &[u8]) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        crate::atomic::hex(&hasher.finalize())
-    }
-
-    fn sha256_file(path: &Path) -> Option<String> {
-        use std::io::Read;
-        let mut file = std::fs::File::open(path).ok()?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            match file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => hasher.update(&buf[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return None,
-            }
-        }
-        Some(crate::atomic::hex(&hasher.finalize()))
-    }
-
-    fn name_key(path: &Path) -> String {
-        path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
-    }
-
-    /// `Some(0)` is `{stem}.pdf`. `Some(n)` is `{stem} (n).pdf`.
-    fn pdf_rank(file_name: &str, stem: &str) -> Option<u32> {
-        let (base, ext) = file_name.rsplit_once('.')?;
-        if !ext.eq_ignore_ascii_case("pdf") || base.is_empty() {
-            return None;
-        }
-        let base_l = base.to_lowercase();
-        let stem_l = stem.to_lowercase();
-        if base_l == stem_l {
-            return Some(0);
-        }
-        let rest = base_l.strip_prefix(&format!("{stem_l} ("))?;
-        let rest = rest.strip_suffix(')')?;
-        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let n = rest.parse::<u32>().ok()?;
-        if n == 0 { None } else { Some(n) }
-    }
-
-    /// Existing non-empty PDF in `dir` whose bytes match `hash`, under any name (Moodle
-    /// serves the same file under different names). Prefers `stem.pdf`, then `stem (n).pdf`
-    /// by lowest n, then other names. `skip_name` is a lowercased file name.
-    fn find_matching_pdf(dir: &Path, stem: &str, hash: &str, size: u64, skip_name: &str) -> Option<PathBuf> {
-        let entries = std::fs::read_dir(dir).ok()?;
-        let mut best: Option<((u32, String), PathBuf)> = None;
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) => continue,
-            };
-            let file_name = entry.file_name();
-            let file_name = file_name.to_string_lossy();
-            if !skip_name.is_empty() && file_name.to_lowercase() == skip_name {
-                continue;
-            }
-            if !file_name.to_ascii_lowercase().ends_with(".pdf") {
-                continue;
-            }
-            // Same stem first; other names rank after every numbered copy.
-            let rank = (pdf_rank(&file_name, stem).unwrap_or(u32::MAX), file_name.to_lowercase());
-            let path = entry.path();
-            let meta = match std::fs::metadata(&path) {
-                Ok(meta) => meta,
-                Err(_) => continue,
-            };
-            if !meta.is_file() || meta.len() == 0 || meta.len() != size {
-                continue;
-            }
-            if pdf_header_ok(&path) != Some(true) {
-                continue;
-            }
-            let Some(file_hash) = sha256_file(&path) else { continue };
-            if file_hash != hash {
-                continue;
-            }
-            let better = best.as_ref().map(|(have, _)| rank < *have).unwrap_or(true);
-            if better {
-                best = Some((rank, path));
-            }
-        }
-        best.map(|(_, path)| path)
-    }
-
-    fn remove_empty_stem_pdfs(dir: &Path, stem: &str, keep: &Path) {
-        let keep_name = name_key(keep);
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) => continue,
-            };
-            let file_name = entry.file_name();
-            let file_name = file_name.to_string_lossy();
-            if file_name.to_lowercase() == keep_name {
-                continue;
-            }
-            if pdf_rank(&file_name, stem).is_none() {
-                continue;
-            }
-            let path = entry.path();
-            match std::fs::metadata(&path) {
-                Ok(meta) if meta.is_file() && meta.len() == 0 => {
-                    let _ = std::fs::remove_file(&path);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Serializes "is it already here? then write" so two saves of the same file at the
-    /// same moment cannot both decide it is new.
-    static MATERIAL_SAVE: Mutex<()> = Mutex::new(());
-
-    /// Write `bytes` into `dir`, or return an existing PDF whose bytes already match.
-    fn store_downloaded_file(dir: &Path, raw_name: &str, ext: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-        let _guard = MATERIAL_SAVE.lock().unwrap_or_else(|p| p.into_inner());
-        let ext = ext.trim_start_matches('.');
-        if ext.eq_ignore_ascii_case("pdf") {
-            let stem = file_stem(raw_name);
-            let hash = sha256_bytes(bytes);
-            if let Some(existing) = find_matching_pdf(dir, &stem, &hash, bytes.len() as u64, "") {
-                remove_empty_stem_pdfs(dir, &stem, &existing);
-                return Ok(existing);
-            }
-            let dest = unique_download(dir, raw_name, "pdf");
-            crate::atomic::atomic_write(&dest, bytes, false).map_err(|e| e.to_string())?;
-            remove_empty_stem_pdfs(dir, &stem, &dest);
-            return Ok(dest);
-        }
-        let dest = unique_download(dir, raw_name, ext);
-        crate::atomic::atomic_write(&dest, bytes, false).map_err(|e| e.to_string())?;
-        Ok(dest)
-    }
-
-    /// WebView2 has already written `dest`. If an older same-stem PDF has the same bytes,
-    /// delete `dest` and return that older path.
-    fn adopt_downloaded_pdf(dest: &Path, stem: &str) -> PathBuf {
-        let Some(dir) = dest.parent() else {
-            return dest.to_path_buf();
-        };
-        let meta = match std::fs::metadata(dest) {
-            Ok(meta) if meta.is_file() && meta.len() > 0 => meta,
-            _ => return dest.to_path_buf(),
-        };
-        let _guard = MATERIAL_SAVE.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(hash) = sha256_file(dest) else {
-            return dest.to_path_buf();
-        };
-        let skip = name_key(dest);
-        if let Some(existing) = find_matching_pdf(dir, stem, &hash, meta.len(), &skip) {
-            if name_key(&existing) != skip {
-                let _ = std::fs::remove_file(dest);
-            }
-            remove_empty_stem_pdfs(dir, stem, &existing);
-            return existing;
-        }
-        remove_empty_stem_pdfs(dir, stem, dest);
-        dest.to_path_buf()
     }
 
     const INIT_JS: &str = r#"
@@ -2017,8 +1726,6 @@ impl Drop for DragChip {
             assert_eq!(sniff_ext(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A]), Some("png"));
             assert_eq!(sniff_ext(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("jpg"));
             assert_eq!(sniff_ext(b"not a file"), None);
-            assert_eq!(file_stem("Lecture 1a.pdf"), "Lecture 1a");
-            assert_eq!(file_stem("photo.jpeg?forcedownload=1"), "photo");
         }
 
         #[test]
@@ -2045,123 +1752,6 @@ impl Drop for DragChip {
             assert!(sanitize_pdf_name(&long).ends_with(".pdf"));
         }
 
-        #[test]
-        fn unique_appends_number() {
-            let dir = std::env::temp_dir().join(format!("paperlike-moodle-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("week.pdf"), b"%PDF").unwrap();
-            let next = unique_pdf(&dir, "week.pdf");
-            assert_eq!(next.file_name().unwrap().to_string_lossy(), "week (2).pdf");
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-
-        fn scratch(label: &str) -> PathBuf {
-            let dir = std::env::temp_dir().join(format!("paperlike-moodle-{label}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            dir
-        }
-
-        #[test]
-        fn repeat_pdf_reuses_existing_and_drops_empty_copies() {
-            let dir = scratch("reuse");
-            let same = b"%PDF-1.4\nsame-lecture";
-            let other = b"%PDF-1.4\nother-lecture";
-            std::fs::write(dir.join("week.pdf"), other).unwrap();
-            std::fs::write(dir.join("week (2).pdf"), same).unwrap();
-            std::fs::write(dir.join("week (4).pdf"), b"").unwrap();
-            std::fs::write(dir.join("other.pdf"), b"").unwrap();
-            std::fs::write(dir.join("week notes.pdf"), b"").unwrap();
-            std::fs::write(dir.join("week.txt"), b"").unwrap();
-
-            let got = store_downloaded_file(&dir, "week.pdf", "pdf", same).unwrap();
-            assert_eq!(got.file_name().unwrap().to_string_lossy(), "week (2).pdf");
-            assert!(!dir.join("week (3).pdf").exists(), "same bytes must not create another copy");
-            assert!(!dir.join("week (4).pdf").exists(), "empty same-stem leftover should be removed");
-            assert_eq!(std::fs::read(dir.join("week.pdf")).unwrap(), other);
-            assert!(dir.join("other.pdf").exists(), "a different stem is left alone");
-            assert!(dir.join("week notes.pdf").exists());
-            assert!(dir.join("week.txt").exists());
-
-            let fresh = b"%PDF-1.4\nbrand-new";
-            let created = store_downloaded_file(&dir, "week.pdf", "pdf", fresh).unwrap();
-            assert_eq!(created.file_name().unwrap().to_string_lossy(), "week (3).pdf");
-            assert_eq!(std::fs::read(&created).unwrap(), fresh);
-
-            let html = b"<html>not a pdf</html>";
-            std::fs::write(dir.join("slides.pdf"), html).unwrap();
-            let slides = store_downloaded_file(&dir, "slides.pdf", "pdf", b"%PDF-1.4\nslides").unwrap();
-            assert_eq!(slides.file_name().unwrap().to_string_lossy(), "slides (2).pdf");
-            assert_eq!(std::fs::read(dir.join("slides.pdf")).unwrap(), html);
-
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-
-        #[test]
-        fn same_bytes_under_another_name_reuse_the_existing_file() {
-            let dir = scratch("renamed");
-            let pdf: &[u8] = b"%PDF-1.4\nslides";
-            let first = store_downloaded_file(&dir, "Lecture_Slides_EE_01.pdf", "pdf", pdf).unwrap();
-            let again = store_downloaded_file(&dir, "DC Circuits Lecture 1.pdf", "pdf", pdf).unwrap();
-            assert_eq!(again, first);
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-
-        #[test]
-        fn simultaneous_saves_keep_one_copy() {
-            let dir = scratch("race");
-            let workers: Vec<_> = (0..8)
-                .map(|_| {
-                    let dir = dir.clone();
-                    std::thread::spawn(move || store_downloaded_file(&dir, "Lecture 1a.pdf", "pdf", b"%PDF-1.4\nrace").unwrap())
-                })
-                .collect();
-            let paths: Vec<PathBuf> = workers.into_iter().map(|w| w.join().unwrap()).collect();
-            assert!(paths.iter().all(|p| p == &paths[0]));
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-
-        #[test]
-        fn empty_pdf_is_not_the_real_file() {
-            let dir = scratch("empty");
-            std::fs::write(dir.join("week.pdf"), b"").unwrap();
-            assert_eq!(unique_pdf(&dir, "week.pdf").file_name().unwrap().to_string_lossy(), "week.pdf");
-            let bytes = b"%PDF-1.4\nreal";
-            let got = store_downloaded_file(&dir, "week.pdf", "pdf", bytes).unwrap();
-            assert_eq!(got.file_name().unwrap().to_string_lossy(), "week.pdf");
-            assert_eq!(std::fs::read(&got).unwrap(), bytes);
-
-            let again = store_downloaded_file(&dir, "week.pdf", "pdf", bytes).unwrap();
-            assert_eq!(again.file_name().unwrap().to_string_lossy(), "week.pdf");
-            assert!(!dir.join("week (2).pdf").exists());
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-
-        #[test]
-        fn webview_duplicate_is_deleted_for_the_existing_path() {
-            let dir = scratch("adopt");
-            let same = b"%PDF-1.4\nwebview";
-            std::fs::write(dir.join("Vorlesung.pdf"), same).unwrap();
-            std::fs::write(dir.join("Vorlesung (3).pdf"), b"").unwrap();
-            let dest = dir.join("Vorlesung (2).pdf");
-            std::fs::write(&dest, same).unwrap();
-            let kept = adopt_downloaded_pdf(&dest, "Vorlesung");
-            assert_eq!(kept.file_name().unwrap().to_string_lossy(), "Vorlesung.pdf");
-            assert!(!dest.exists(), "the new copy is deleted");
-            assert!(!dir.join("Vorlesung (3).pdf").exists());
-
-            let nested = scratch("übung");
-            let pdf = "%PDF-1.7\nVorlesung-übung".as_bytes();
-            std::fs::write(nested.join("Übung.pdf"), pdf).unwrap();
-            let again = store_downloaded_file(&nested, "Übung.pdf", "pdf", pdf).unwrap();
-            assert_eq!(again.file_name().unwrap().to_string_lossy(), "Übung.pdf");
-            assert!(!nested.join("Übung (2).pdf").exists());
-            let _ = std::fs::remove_dir_all(&dir);
-            let _ = std::fs::remove_dir_all(&nested);
-        }
     }
 }
 
@@ -2177,9 +1767,7 @@ mod win {
     pub fn back(_: &AppHandle) -> Result<(), String> { Err(UNSUPPORTED.into()) }
     pub fn reload(_: &AppHandle) -> Result<(), String> { Err(UNSUPPORTED.into()) }
     pub fn eval_js(_: &AppHandle, _: String) -> Result<(), String> { Err(UNSUPPORTED.into()) }
-    pub fn set_target(_: String) -> Result<(), String> { Err(UNSUPPORTED.into()) }
     pub fn suggest(_: String) -> Result<bool, String> { Err(UNSUPPORTED.into()) }
-    pub fn read_pdf(_: String) -> Result<String, String> { Err(UNSUPPORTED.into()) }
     pub fn open_external(_: &str) -> Result<(), String> { Err(UNSUPPORTED.into()) }
     pub fn take_pending_login() -> Option<crate::secret_store::MoodleLogin> { None }
     pub fn clear_pending_login() {}
@@ -2197,7 +1785,7 @@ pub async fn moodle_show(
     bounds: Bounds,
 ) -> Result<bool, String> {
     // Match assistant_show: async so WebView2 create/place is not stuck on a blocking pool thread.
-    win::show(app, &*state, url, bounds)
+    win::show(app, &state, url, bounds)
 }
 
 #[tauri::command]
@@ -2205,7 +1793,7 @@ pub async fn moodle_warm(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    win::warm(app, &*state)
+    win::warm(app, &state)
 }
 
 #[tauri::command]
@@ -2296,18 +1884,8 @@ pub fn moodle_open_external(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn moodle_set_target(folder: String) -> Result<(), String> {
-    win::set_target(folder)
-}
-
-#[tauri::command]
 pub fn moodle_suggest(path: String) -> Result<bool, String> {
     win::suggest(path)
-}
-
-#[tauri::command]
-pub fn moodle_read_pdf(path: String) -> Result<String, String> {
-    win::read_pdf(path)
 }
 
 #[tauri::command]
@@ -2368,7 +1946,7 @@ pub fn moodle_update_password(
 ) -> Result<(), String> {
     #[cfg(windows)]
     {
-        win::update_password(&app, &*state, password)
+        win::update_password(&app, &state, password)
     }
     #[cfg(not(windows))]
     {

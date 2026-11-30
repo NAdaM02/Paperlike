@@ -1,16 +1,21 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCoverNative } from "./nativeCover";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, type SavedQuickCard } from "./api";
-import { AnalyzeAction, AnalyzeIcon, analyzeLabel, AnalyzeMark, analyzePrompt, AnalyzeRect, areaOnScreen, captureArea, promptAction, visiblePart } from "./Analyze";
+import { AnalyzeAction, AnalyzeIcon, analyzeLabel, AnalyzeMark, analyzePrompt, AnalyzeRect, areaOnScreen, captureArea, visiblePart } from "./Analyze";
 import { NoteArea, screenOf, subscribeCanvas } from "./canvasAnchor";
 import { FOLD_MARK_SIZE } from "./group";
-import { noteText, summaryHtml } from "./brief";
+import { noteText } from "./brief";
 import { renderNoteArea, type AreaMap } from "./noteRender";
 import { selectedNoteArea } from "./canvasAnchor";
 import { askInBackground, CHAT_HOSTS, CHAT_NAME, ChatError, ChatHost, defaultHost, privateChats, setDefaultHost, setPrivateChats, subscribeDefaultHost } from "./chat";
 import { ChecklistPanel } from "./Checklist";
+import { ModelPicker } from "./ModelPicker";
 import { toggleCalendar, useCalendarAvailable } from "./CalendarPane";
 import { messages } from "./copy/messages";
 import { bindings, CONTROLS_EVENT, formatChord } from "./controls";
+import { dismiss, fail, finish, track } from "./activity";
+import { ActivityIndicator } from "./ActivityIndicator";
+import { StreamingAnswer, ThoughtsText, thinkingStep, TurnItem } from "./cards/AnswerView";
 import { HostLogo, IcAnalyzeMarker, IcCalc, IcCalendar, IcCheck, IcChevron, IcChevronUp, IcClose, IcCopy, IcHistory, IcImage, IcIncognito, IcPin, IcScan, IcSend, IcSpark, IcStop, IcWide } from "./icons";
 import { IS_MAC, isMod, keyLabel } from "./platform";
 
@@ -20,6 +25,11 @@ const BRIEFLY =
 
 /* Text last selected in the note; the quick field and Ctrl+K take it as context. */
 let noteSelection = "";
+
+/** The text last selected in the note (empty when none). */
+export function currentNoteSelection(): string {
+  return noteSelection;
+}
 
 /** Tracks the note selection. Selections in the quick field, card or chat pane are ignored. */
 export function useNoteSelection() {
@@ -315,6 +325,7 @@ export function QuickAskField({
   // The card and the Ask pane change the model too; show what the next question uses.
   useEffect(() => subscribeDefaultHost(() => setHost(defaultHost())), []);
 
+  useCoverNative(histOpen || modelsOpen, ".qa-hist, .qa-models");
   useEffect(() => {
     if (!histOpen && !modelsOpen) return;
     const onDoc = (e: MouseEvent) => {
@@ -397,6 +408,7 @@ export function QuickAskField({
   return (
     <div className="qa-wrap" ref={wrapRef}>
       <div className="qa-tools" data-tour="quick-tools">
+        <ActivityIndicator />
         {onCalc && (
           <button
             type="button"
@@ -659,20 +671,6 @@ function readTextK(): number {
   return 1;
 }
 
-/** The model's reasoning, folded above its answer like the chat sites do; click to read it. */
-const ThoughtProcess = memo(function ThoughtProcess({ text }: { text: string }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className={`qa-thought ${open ? "open" : ""}`}>
-      <button type="button" className="qa-thought-head" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        Thought process
-        <IcChevron size={10} />
-      </button>
-      {open && <p className="qa-thought-text">{text}</p>}
-    </div>
-  );
-});
-
 type PendingImage = {
   id: string;
   filePath: string;
@@ -725,89 +723,6 @@ async function processImageFile(file: File | Blob): Promise<{ filePath: string; 
   const filePath = await api.stageAnalyzePng(b64);
   return { filePath, previewUrl };
 }
-
-const UserTurnItem = memo(function UserTurnItem({ turn }: { turn: Turn }) {
-  const act = useMemo(() => promptAction(turn.text), [turn.text]);
-  const [open, setOpen] = useState(false);
-
-  if (!act) {
-    return (
-      <div className="qa-q">
-        {turn.images && turn.images.length > 0 && (
-          <div className="qa-turn-images">
-            {turn.images.map((img, idx) => (
-              <img key={idx} src={img} alt="Attached" className="qa-turn-thumb" />
-            ))}
-          </div>
-        )}
-        {turn.text ? <div>{turn.text}</div> : null}
-      </div>
-    );
-  }
-
-  return (
-    <button
-      type="button"
-      className={`qa-q qa-q-act ${open ? "open" : ""}`}
-      aria-expanded={open}
-      title={open ? "Hide the prompt" : "Show the full prompt"}
-      onClick={() => setOpen((v) => !v)}
-    >
-      <span className="qa-q-act-head">
-        <AnalyzeIcon action={act.action} size={12} />
-        <b>{act.rescan ? `${analyzeLabel(act.action)} again` : analyzeLabel(act.action)}</b>
-        <IcChevron size={10} />
-      </span>
-      {open && <span className="qa-q-act-text">{turn.text}</span>}
-    </button>
-  );
-});
-
-const ModelTurnItem = memo(function ModelTurnItem({
-  text,
-  thinking,
-}: {
-  text: string;
-  thinking?: string;
-}) {
-  const html = useMemo(() => summaryHtml(text), [text]);
-  return (
-    <div className="qa-turn-a">
-      {thinking && <ThoughtProcess text={thinking} />}
-      <div className="qa-a md-read" dangerouslySetInnerHTML={{ __html: html }} />
-    </div>
-  );
-});
-
-const TurnItem = memo(function TurnItem({ turn }: { turn: Turn }) {
-  if (turn.role === "user") {
-    return <UserTurnItem turn={turn} />;
-  }
-  return <ModelTurnItem text={turn.text} thinking={turn.thinking} />;
-});
-
-const StreamingAnswer = memo(function StreamingAnswer({
-  live,
-  thinking,
-  name,
-}: {
-  live: string;
-  thinking?: string;
-  name: string;
-}) {
-  const html = useMemo(() => summaryHtml(live, { throttleMath: true }), [live]);
-  return (
-    <>
-      {thinking && <ThoughtProcess text={thinking} />}
-      <div className="qa-a md-read live" dangerouslySetInnerHTML={{ __html: html }} />
-      <span className="qa-typing" aria-label={`${name} is writing`}>
-        <span />
-        <span />
-        <span />
-      </span>
-    </>
-  );
-});
 
 type QuickAskComposerProps = {
   busy: boolean;
@@ -1112,7 +1027,7 @@ export const QuickAskCard = memo(function QuickAskCard({
   const [selected, setSelected] = useState(false);
   const markerRef = useRef<HTMLDivElement>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<{ text: string; signin: boolean } | null>(null);
+  const [error, setError] = useState<{ text: string; signin: boolean; limit?: boolean } | null>(null);
   // The note toggle gave way to Recapture; a stored "on" must not keep sending the note unseen.
   const useNote = false;
   const [pos, setPos] = useState<{ x: number; y: number } | null>(() =>
@@ -1229,6 +1144,10 @@ export const QuickAskCard = memo(function QuickAskCard({
   const urlRef = useRef(url);
   urlRef.current = url;
   const name = CHAT_NAME[host];
+  /** The card was switched to a site that has not been sent anything yet. */
+  const [unsent, setUnsent] = useState(false);
+  const unsentRef = useRef(false);
+  unsentRef.current = unsent;
 
   useEffect(
     () => () => {
@@ -1481,6 +1400,24 @@ export const QuickAskCard = memo(function QuickAskCard({
     (cardRef.current ?? markerRef.current)?.classList.add("front");
   };
 
+  // Report the answer in the header's activity indicator; a closed card leaves it.
+  const activityId = `card-${seed.id}`;
+  useEffect(() => {
+    if (busy) {
+      track(activityId, {
+        kind: "ai",
+        title: `${name} · ${seed.analyze ? analyzeLabel(seed.analyze) : "Question"}`,
+        open: () => {
+          setCollapsed(false);
+          requestAnimationFrame(toFront);
+        },
+      });
+    } else if (error) fail(activityId, error.text);
+    else finish(activityId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [busy, error]);
+  useEffect(() => () => dismiss(activityId), [activityId]);
+
   const prevAnchorRef = useRef(seed.anchor);
   useLayoutEffect(() => {
     if (seed.anchor && seed.area && prevAnchorRef.current !== seed.anchor) {
@@ -1647,6 +1584,7 @@ export const QuickAskCard = memo(function QuickAskCard({
     busyRef.current = true;
     setError(null);
     setBusy(true);
+    setUnsent(false);
     if (throttleTimerRef.current !== null) {
       clearTimeout(throttleTimerRef.current);
       throttleTimerRef.current = null;
@@ -1750,7 +1688,11 @@ export const QuickAskCard = memo(function QuickAskCard({
     } catch (e) {
       if (!current()) return;
       if (e instanceof ChatError && e.url) setUrl(e.url);
-      setError({ text: e instanceof Error ? e.message : String(e), signin: e instanceof ChatError && e.code === "signin" });
+      setError({
+        text: e instanceof Error ? e.message : String(e),
+        signin: e instanceof ChatError && e.code === "signin",
+        limit: e instanceof ChatError && e.limit,
+      });
       convo.current = null;
     } finally {
       asking--;
@@ -1771,22 +1713,29 @@ export const QuickAskCard = memo(function QuickAskCard({
   };
 
   useEffect(() => {
-    // Strict Mode mounts twice in development; a second ask would race the first one.
-    if (seed.prior || startedRef.current) return;
-    startedRef.current = true;
+    if (seed.prior || seed.custom) return;
     // Custom: the capture waits for the question the user types.
-    if (seed.custom) return;
-    const q = seed.analyze ? analyzePrompt(seed.analyze) : seed.question;
-    const files = seed.imagePaths?.length ? seed.imagePaths : seed.imagePath ? [seed.imagePath] : undefined;
-    void ask(q, seed.selection, host, files);
+    // Started from a timer the cleanup cancels: Strict Mode mounts twice in development, and a question
+    // sent on the first mount is aborted by the simulated unmount, with nothing left to send it again.
+    const timer = window.setTimeout(() => {
+      if (startedRef.current) return;
+      startedRef.current = true;
+      const q = seed.analyze ? analyzePrompt(seed.analyze) : seed.question;
+      const files = seed.imagePaths?.length ? seed.imagePaths : seed.imagePath ? [seed.imagePath] : undefined;
+      void ask(q, seed.selection, host, files);
+    }, 0);
+    return () => window.clearTimeout(timer);
     // once per seed; the card is keyed by it
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleSend = useCallback(
     (question: string, images: PendingImage[]) => {
-      const first = !!seed.custom && !turnsRef.current.some((t) => t.role === "user");
+      // After switching sites the new chat has seen nothing: it gets the capture and what was said.
+      const carry = unsentRef.current && turnsRef.current.length > 0;
+      const first = (!!seed.custom && !turnsRef.current.some((t) => t.role === "user")) || carry;
       const firstFiles = seed.imagePaths?.length ? seed.imagePaths : imageRef.current ? [imageRef.current] : [];
+      const earlier = carry ? `Our earlier conversation, with another assistant:\n"""\n${transcript(turnsRef.current)}\n"""` : "";
       const filePaths = [
         ...(first ? firstFiles : []),
         ...images.flatMap((a) => (a.filePaths?.length ? a.filePaths : [a.filePath])),
@@ -1797,7 +1746,7 @@ export const QuickAskCard = memo(function QuickAskCard({
         const mapped = images.filter((a) => a.map).pop();
         if (mapped) areaMapRef.current = mapped.map;
       }
-      void ask(question, "", hostRef.current, filePaths.length ? filePaths : undefined, previewUrls.length ? previewUrls : undefined);
+      void ask(question, earlier, hostRef.current, filePaths.length ? filePaths : undefined, previewUrls.length ? previewUrls : undefined);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [seed.custom],
@@ -1807,18 +1756,31 @@ export const QuickAskCard = memo(function QuickAskCard({
     abortRef.current?.abort();
   }, []);
 
+  /** Switching sites sends nothing: the new one starts a fresh chat with the next question
+   *  (or with "Ask {name} this"), and gets the capture and what was said so far. */
   const switchHost = (next: ChatHost) => {
     if (next === host || busyRef.current) return;
     setHost(next);
     onHost(next);
     setUrl(null);
+    setError(null);
     convo.current = null;
-    // The other model starts a fresh chat, so it gets what this card is about: the latest capture
-    // of the area with its prompt, or the last question with its context.
+    setUnsent(true);
+  };
+
+  /** Ask the site this card was switched to what the card was about: the latest capture of
+   *  the area with its prompt, or the last question with its context. */
+  const askSwitched = (via: ChatHost = host) => {
     const image = imageRef.current;
     const last = [...turns].reverse().find((t) => t.role === "user")?.text ?? seed.question;
     const q = seed.analyze && image ? analyzePrompt(seed.analyze) : last;
-    void ask(q, seed.selection, next, image ? [image] : undefined);
+    void ask(q, seed.selection, via, image ? [image] : undefined);
+  };
+
+  /** Out of messages on this site: try the same question on another one (asked for, not automatic). */
+  const askElsewhere = (next: ChatHost) => {
+    switchHost(next);
+    askSwitched(next);
   };
 
   /** Scrolling over the model tabs walks through them; the request goes out once the wheel settles. */
@@ -2070,6 +2032,12 @@ export const QuickAskCard = memo(function QuickAskCard({
             </button>
           ))}
         </div>
+        <ModelPicker
+          host={host}
+          busy={busy}
+          canOpen={() => asking === 0}
+          refresh={turns.filter((t) => t.role === "model").length}
+        />
         <div className="spacer" />
         {!!seed.area?.w && (
           <button
@@ -2171,6 +2139,14 @@ export const QuickAskCard = memo(function QuickAskCard({
         {turns.map((t, i) => (
           <TurnItem key={i} turn={t} />
         ))}
+        {unsent && !busy && turns.length > 0 && (
+          <div className="qa-unsent">
+            <span>Not sent to {name} yet.</span>
+            <button type="button" className="btn" onClick={() => askSwitched()}>
+              Ask {name} this
+            </button>
+          </div>
+        )}
         {busy && (
           <div className="qa-turn-a" role="status" aria-live="polite">
             {live.trim() ? (
@@ -2180,14 +2156,10 @@ export const QuickAskCard = memo(function QuickAskCard({
                 <span className="qa-pending-head">
                   <IcSpark size={14} />
                   <span className="qa-shimmer">
-                    {waiting ? messages.quickWaiting : thinking ? `${name} is thinking` : `${name} is responding`}
+                    {waiting ? messages.quickWaiting : thinking ? thinkingStep(thinking) || `${name} is thinking` : `${name} is responding`}
                   </span>
                 </span>
-                {thinking && (
-                  <div className="qa-pending-thoughts">
-                    <p>{thinking}</p>
-                  </div>
-                )}
+                {thinking.includes("\n") && <ThoughtsText text={thinking} live className="qa-pending-thoughts" />}
               </div>
             )}
           </div>
@@ -2195,9 +2167,19 @@ export const QuickAskCard = memo(function QuickAskCard({
         {error && (
           <div className="qa-error">
             <p>{error.text}</p>
-            <button className="btn" type="button" onClick={() => onOpenPanel(host, firstQuestion, error.signin ? null : url)}>
-              {error.signin ? `Sign in to ${name}` : "Open the Ask panel"}
-            </button>
+            {error.limit ? (
+              <div className="qa-error-acts">
+                {CHAT_HOSTS.filter((h) => h !== host).map((h) => (
+                  <button key={h} className="btn" type="button" onClick={() => askElsewhere(h)}>
+                    Ask {CHAT_NAME[h]} instead
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <button className="btn" type="button" onClick={() => onOpenPanel(host, firstQuestion, error.signin ? null : url)}>
+                {error.signin ? `Sign in to ${name}` : "Open the Ask panel"}
+              </button>
+            )}
           </div>
         )}
       </div>

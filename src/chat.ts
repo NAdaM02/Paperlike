@@ -29,17 +29,52 @@ export function subscribeDefaultHost(fn: () => void): () => void {
   };
 }
 
+/* What was chosen inside each site (its model, a Think switch), kept so a new chat starts the same way. */
+export type SitePrefs = { model?: string; /** What the site's picker showed right after that pick. */ shown?: string; toggles?: Record<string, boolean> };
+const prefsKey = (host: ChatHost) => `pl.model.${host}`;
+
+export function sitePrefs(host: ChatHost): SitePrefs {
+  try {
+    return JSON.parse(localStorage.getItem(prefsKey(host)) ?? "{}") as SitePrefs;
+  } catch {
+    return {};
+  }
+}
+
+export function setSitePref(host: ChatHost, change: { model: string; shown?: string } | { toggle: string; on: boolean }) {
+  const p = sitePrefs(host);
+  if ("model" in change) {
+    p.model = change.model;
+    p.shown = change.shown;
+  }
+  else p.toggles = { ...p.toggles, [change.toggle]: change.on };
+  localStorage.setItem(prefsKey(host), JSON.stringify(p));
+}
+
 export class ChatError extends Error {
+  /** The account is out of messages for now (the site says when it resets). */
+  readonly limit: boolean;
   constructor(
     readonly code: string,
     readonly url: string | null,
     host: ChatHost,
   ) {
     super(chatErrorText(code, CHAT_NAME[host]));
+    this.limit = code.startsWith("limit:");
   }
 }
 
+/** A site's "you're out of messages" notice, as it words it ("You hit your 5-hour message limit…"). */
+const LIMIT_RE = /(you(?:'|’)?(?:ve| have| are)? ?(?:hit|reached|exceeded|out of)|reached your)[^.\n]{0,35}(limit|messages|quota)|limit (?:resets|reached)/i;
+
+/** Whether a short reply is really the site refusing because the account is out of messages. */
+export function looksLikeLimit(text: string): boolean {
+  const t = text.trim();
+  return t.length > 0 && t.length < 400 && LIMIT_RE.test(t);
+}
+
 function chatErrorText(code: string, name: string): string {
+  if (code.startsWith("limit:")) return `${name} says: “${code.slice(6).trim()}”`;
   if (code === "signin")
     return keyLabel(`Sign in to ${name} once in the Ask pane (Study → Ask in pane, or Ctrl+J then A); quick questions use the same login.`);
   if (code === "noupload")
@@ -125,6 +160,9 @@ export async function askInBackground(opts: {
       if (payload.error) {
         if (payload.error === "signin") setSignIn(opts.host, "out");
         reject(new ChatError(payload.error, payload.url, opts.host));
+      } else if (looksLikeLimit(payload.text)) {
+        // Some sites put the notice where an answer would go.
+        reject(new ChatError(`limit:${cleanReply(payload.text)}`, payload.url, opts.host));
       } else {
         setSignIn(opts.host, "in");
         resolve({ text: cleanReply(payload.text), url: payload.url, thinking });
@@ -132,7 +170,7 @@ export async function askInBackground(opts: {
     }).then((unlisten) => {
       off = unlisten;
       opts.signal?.addEventListener("abort", () => void api.quickStop());
-      api.quickAsk(id, opts.host, opts.text, opts.fresh, privateChats(), notePaths, filePaths, opts.resume).catch((e) => {
+      api.quickAsk(id, opts.host, opts.text, opts.fresh, privateChats(), notePaths, filePaths, opts.resume, JSON.stringify(sitePrefs(opts.host))).catch((e) => {
         unlisten();
         const raw = e instanceof Error ? e.message : String(e);
         // Invoke failures (e.g. webview race) should use the same friendly copy as ChatError.

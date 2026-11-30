@@ -35,6 +35,7 @@ import {
   quizStudyPrompt,
 } from "./quiz";
 import { recordQuiz } from "./quizHistory";
+import { dismiss, fail, finish, track } from "./activity";
 import { ProviderSwitch, useDefaultHost } from "./StudyMenu";
 import { keyLabel } from "./platform";
 
@@ -109,6 +110,15 @@ export function BriefView({ notebookPath, notebookName, initialPaths, onClose, o
   const [cards, setCards] = useState<QuizCard[] | null>(null);
   const [report, setReport] = useState<QuizReport | null>(null);
   const [error, setError] = useState("");
+  // Writing, quiz cards and marking show in the header's activity indicator.
+  useEffect(() => {
+    const what = busy === "grade" ? "Marking the quiz" : task === "quiz" ? "Quiz cards" : "Brief";
+    if (busy) track("brief", { kind: "ai", title: `${CHAT_NAME[lane]} · ${what}` });
+    else if (error) fail("brief", error);
+    else finish("brief");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [busy, error]);
+  useEffect(() => () => dismiss("brief"), []);
   const [promptDraft, setPromptDraft] = useState("");
   const [promptKey, setPromptKey] = useState("");
   const [showPrompt, setShowPrompt] = useState(false);

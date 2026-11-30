@@ -92,7 +92,12 @@ the app:
 3. reads the newest reply every 350 ms, converted back to Markdown (KaTeX
    annotations and `data-math` become `$…$` / `$$…$$`; Claude's thinking
    summary, marked `data-find-omitted`, is left out), and streams it to the
-   app as `quick` events. The reply is done when the site shows no Stop button
+   app as `quick` events. The model's reasoning is read separately: Claude's
+   turn status (`[data-cds="TurnStatus"]`), Gemini's thoughts panel, ChatGPT's
+   thinking block. Folded thoughts are opened in the background view (nobody
+   sees it), step timers are dropped. While waiting, the card's status line is
+   the current step and the latest thoughts fade in beneath it (Markdown and
+   KaTeX); after the answer they fold into **Thought process**. The reply is done when the site shows no Stop button
    and the text has not changed for about a second. No reply within 45 s is
    reported as "no answer".
 
@@ -120,6 +125,8 @@ of the window; Ctrl+J again closes it. The note stays usable beside it. The
 pane opens with the host used last (`ow.ask.host`). Claude and Gemini each keep a
 profile under `%APPDATA%\Paperlike\browser\`, so a login survives restarts.
 
+**Conversations belong to notes.** For a pane opened on one note (not a Brief over several), the address of each saved conversation is kept on this PC (`pl.ask.convos`, the last 8 per note; a private chat has no address). Opening the pane on the note goes back to its last conversation on that chat. **History** in the pane's tools lists the earlier ones for this chat and opens one. **Pin** puts the text selected on the chat's page on the note as a text window. **Alt+1/2/3** switches Claude / ChatGPT / Gemini, **Esc** in the question box gives the keyboard back to the note. The fixed prompts (quick asks, Analyze) end with the student's About me line and answer language (Settings → Study) when they are set.
+
 Pane layout, top to bottom:
 
 - **Host switch** (Claude | Gemini) and icon buttons: Back, Reload, New chat,
@@ -128,7 +135,7 @@ Pane layout, top to bottom:
   `ow.ask.composer`): quick asks (Explain, Summarize, Quiz me, Check my work,
   Formulas), the question field (grows with the text; Enter sends, Shift+Enter
   adds a line), the attachment chip with the note title (click to send the
-  question without the note), and **Send to Claude/Gemini**.
+  question without the note), and **Send**.
 - A thin bar while the chat page loads, then the chat itself.
 
 The left edge of the pane drags to resize (340 px minimum; the note keeps at
@@ -139,7 +146,9 @@ Text selected in the note is offered as context for the next question (a
 "Selection" chip that can be dismissed); it is quoted above the question.
 
 **Sending** saves the open note first, then exports, for each attached note, into
-`Documents\Paperlike\briefs\attachments\` (emptied each time):
+`%LOCALAPPDATA%\Paperlike\cache\chat\` (Analyze shots go there too; files older
+than a week are removed at startup, newer ones stay because a chat may still have
+them open):
 
 - `<title>.pdf`: the pages as they look, with drawings, slides and page numbers
 - `<title>.md`: the same notes as Markdown
@@ -149,11 +158,17 @@ They go to the chat the way a user would add them, through the browser's
 DevTools protocol: first the page's own file input (as if picked in its file
 dialog); if the file names do not show up on the page within about four
 seconds, they are dropped on the message box (as if dragged from Explorer).
-Then the question is typed into the box. The files are also left on the
-clipboard. The pane reports what happened: files attached (check, then press
-Enter in the chat), the chat did not show the files (Ctrl+V in its message
-box), or the message box did not appear (sign in, then send again). The chat's
-own send button is left to the user.
+Then the question is typed into the box and sent (the site's send button once
+any upload finished, or Enter). The files are also left on the clipboard. If the
+chat did not show the files, nothing is sent, so a question never goes out
+without them: the status line says to press Ctrl+V in the message box, then
+Enter. No message box: "Sign in to …, then send again". A sent message shows
+"Sent." for about three seconds.
+
+The note goes with the **first** message of a chat only. Afterwards its chip
+reads "Sent with this chat"; a click attaches it again (for a newer version).
+New chat, another host, or another note opened beside the pane attaches it to
+the next message again.
 
 Claude and Gemini each get their own browser view in the window, created the
 first time that host is picked and kept while the app runs.

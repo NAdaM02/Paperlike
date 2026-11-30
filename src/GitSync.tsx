@@ -1,8 +1,9 @@
-/* Sync github: status store, settings block, status chip and conflict card — specs/ui-flows.md */
+/* Sync github: status store, settings block, activity reporting and conflict card — specs/ui-flows.md */
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { api, GitSyncCheck, GitSyncConflict, GitSyncStatus, Settings } from "./api";
+import { activityExists, dismiss, fail, finish, track, warn } from "./activity";
 import { messages } from "./copy/messages";
 import { Modal } from "./ui";
 
@@ -159,6 +160,11 @@ export function GitSyncSettings({ settings, onSave }: { settings: Settings; onSa
             >
               {problem || statusLine(status)}
             </span>
+            {status.state === "error" && status.code === "too-big" && (
+              <button className="btn outline" type="button" onClick={() => void api.gitSyncUndoBig().catch(() => {})}>
+                Undo the unpushed commit
+              </button>
+            )}
             <button
               className="btn outline"
               type="button"
@@ -169,54 +175,68 @@ export function GitSyncSettings({ settings, onSave }: { settings: Settings; onSa
             </button>
           </div>
           <span className="settings-hint">{messages.gitSyncWhen}</span>
+          <label className="switch">
+            <input type="checkbox" checked={!!settings.pdf_copies} onChange={(e) => void onSave({ ...settings, pdf_copies: e.target.checked })} />
+            <span className="track" />
+            <span>
+              Keep PDFs of my notes in the folder
+              <span className="settings-hint">Writes _PDF/… when a changed note closes, so GitHub or a phone can show it.</span>
+            </span>
+          </label>
+          {settings.pdf_copies && (
+            <label className="switch">
+              <input type="checkbox" checked={!!settings.pdf_copies_slides} onChange={(e) => void onSave({ ...settings, pdf_copies_slides: e.target.checked })} />
+              <span className="track" />
+              <span>
+                Include lecture slides
+                <span className="settings-hint">Off keeps each PDF small: only your writing and drawing.</span>
+              </span>
+            </label>
+          )}
         </div>
       )}
     </>
   );
 }
 
-/* ── status chip + conflict card ── */
+/* ── status (header activity indicator) + conflict card ── */
 
-const SHOW_SYNCING_AFTER = 600;
-const SHOW_DONE_FOR = 2200;
+const SYNC = "sync";
 
 export function GitSyncDock({ onOpenSettings, onOpenNote }: { onOpenSettings: () => void; onOpenNote: (path: string) => void }) {
   const status = useGitSync();
-  const [visible, setVisible] = useState(false);
-  const [label, setLabel] = useState<GitSyncStatus["state"]>("idle");
-  const [dismissed, setDismissed] = useState<string | null>(null);
   const [card, setCard] = useState(false);
-  const shownSyncing = useRef(false);
   const seenConflicts = useRef("");
+  const settingsRef = useRef(onOpenSettings);
+  settingsRef.current = onOpenSettings;
 
   useEffect(() => {
-    const s = status.state;
-    if (s === "syncing") {
-      const t = window.setTimeout(() => {
-        shownSyncing.current = true;
-        setLabel("syncing");
-        setVisible(true);
-      }, SHOW_SYNCING_AFTER);
-      return () => window.clearTimeout(t);
+    const toSettings = () => settingsRef.current();
+    const row = { kind: "sync" as const, title: messages.gitSync, open: toSettings };
+    const ensure = () => {
+      if (!activityExists(SYNC)) track(SYNC, row);
+    };
+    switch (status.state) {
+      case "syncing":
+        track(SYNC, row);
+        break;
+      case "ok":
+        if (status.detail) {
+          ensure();
+          warn(SYNC, status.detail, toSettings);
+        } else finish(SYNC, { detail: messages.gitSyncDone });
+        break;
+      case "error":
+        ensure();
+        fail(SYNC, [syncErrorText(status.code), status.detail].filter(Boolean).join(" — "), toSettings);
+        break;
+      case "conflict":
+        ensure();
+        fail(SYNC, messages.gitSyncConflictLine(status.conflicts.length), () => setCard(true));
+        break;
+      default:
+        dismiss(SYNC);
     }
-    if (s === "ok") {
-      if (!shownSyncing.current) {
-        setVisible(false);
-        return;
-      }
-      shownSyncing.current = false;
-      setLabel("ok");
-      setVisible(true);
-      const t = window.setTimeout(() => setVisible(false), SHOW_DONE_FOR);
-      return () => window.clearTimeout(t);
-    }
-    shownSyncing.current = false;
-    if (s === "error" || s === "conflict") {
-      setLabel(s);
-      setVisible(true);
-      return;
-    }
-    setVisible(false);
   }, [status]);
 
   const conflictKey = status.conflicts.map((c) => c.name).join("\n");
@@ -227,65 +247,22 @@ export function GitSyncDock({ onOpenSettings, onOpenNote }: { onOpenSettings: ()
       return;
     }
     if (conflictKey && conflictKey !== seenConflicts.current) {
-      // Open once for a new set of conflicts; closing it keeps the chip.
+      // Open once for a new set of conflicts; afterwards the activity row reopens it.
       if (!seenConflicts.current) setCard(true);
       seenConflicts.current = conflictKey;
     }
   }, [status.state, conflictKey]);
 
-  const errorKey = status.state === "error" ? `${status.code}|${status.detail}` : null;
-  const hidden = label === "error" && errorKey !== null && dismissed === errorKey;
-  const text =
-    label === "syncing"
-      ? messages.gitSyncChipSyncing
-      : label === "ok"
-        ? messages.gitSyncChipDone
-        : label === "conflict"
-          ? messages.gitSyncChipConflict
-          : messages.gitSyncChipError;
-  const tip = label === "error" ? [syncErrorText(status.code), status.detail].filter(Boolean).join("\n") : undefined;
-
-  return (
-    <>
-      <div className={`sync-chip ${visible && !hidden ? "show" : ""}`} data-state={label} role="status">
-        <button
-          type="button"
-          className="sync-chip-body"
-          title={tip}
-          tabIndex={visible && !hidden ? 0 : -1}
-          onClick={() => {
-            if (label === "conflict") setCard(true);
-            else if (label === "error") onOpenSettings();
-          }}
-        >
-          <span className="sync-chip-dot" />
-          {text}
-        </button>
-        {label === "error" && (
-          <button
-            type="button"
-            className="sync-chip-x"
-            aria-label={messages.gitSyncChipHide}
-            title={messages.gitSyncChipHide}
-            tabIndex={visible && !hidden ? 0 : -1}
-            onClick={() => setDismissed(errorKey)}
-          >
-            ×
-          </button>
-        )}
-      </div>
-      {card && status.state === "conflict" && (
-        <ConflictCard
-          conflicts={status.conflicts}
-          onClose={() => setCard(false)}
-          onOpenNote={(p) => {
-            setCard(false);
-            onOpenNote(p);
-          }}
-        />
-      )}
-    </>
-  );
+  return card && status.state === "conflict" ? (
+    <ConflictCard
+      conflicts={status.conflicts}
+      onClose={() => setCard(false)}
+      onOpenNote={(p) => {
+        setCard(false);
+        onOpenNote(p);
+      }}
+    />
+  ) : null;
 }
 
 function ConflictCard({

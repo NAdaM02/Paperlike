@@ -962,6 +962,7 @@ fn empty_paragraph() -> Block {
 }
 
 #[derive(Clone)]
+#[derive(Default)]
 struct Style {
     bold: bool,
     italic: bool,
@@ -976,23 +977,6 @@ struct Style {
     hl: Option<String>,
 }
 
-impl Default for Style {
-    fn default() -> Self {
-        Self {
-            bold: false,
-            italic: false,
-            underline: false,
-            strike: false,
-            sub: false,
-            sup: false,
-            math: false,
-            font: None,
-            size: None,
-            color: None,
-            hl: None,
-        }
-    }
-}
 
 fn parse_inlines(input: &str, style: &Style, palette: &HashMap<String, String>) -> Vec<Run> {
     parse_inlines_depth(input, style, palette, 0)
@@ -1094,7 +1078,7 @@ enum Flag {
     Sup,
 }
 
-fn take_flag_tag<'a>(s: &'a str) -> Option<(&'a str, &'a str, Flag)> {
+fn take_flag_tag(s: &str) -> Option<(&str, &str, Flag)> {
     if let Some((inner, after)) = take_tag(s, "u") {
         return Some((inner, after, Flag::Underline));
     }
@@ -1115,7 +1099,7 @@ fn take_tag<'a>(s: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
     Some((&inner_src[..end], &inner_src[end + close.len()..]))
 }
 
-fn take_span<'a>(s: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
+fn take_span(s: &str) -> Option<(&str, &str, &str)> {
     let rest = s.strip_prefix("<span")?;
     let rest = rest.trim_start();
     let rest = rest.strip_prefix("ow=")?;

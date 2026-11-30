@@ -6,16 +6,11 @@ export function isGifBase64(b64: string): boolean {
 }
 
 /** WebP bytes in base64 start with RIFF. */
-export function isWebpBase64(b64: string): boolean {
+function isWebpBase64(b64: string): boolean {
   return b64.startsWith("UklG");
 }
 
-/** A GIF or an animated WebP: still on the first frame in previews, moving in the editor. */
-export function isMotionBase64(b64: string): boolean {
-  return isGifBase64(b64) || isWebpBase64(b64);
-}
-
-/** Mime for embedded picture bytes, so a WebP is not served as a GIF. */
+/** Mime for picture bytes in base64, so a WebP is not served as a GIF. */
 export function imageMime(b64: string): string {
   if (isGifBase64(b64)) return "image/gif";
   if (b64.startsWith("iVBOR")) return "image/png";
@@ -30,23 +25,25 @@ export function imageDataUrl(b64: string): string {
 }
 
 /**
- * PDF preview keeps a GIF on its first frame, the way an export does.
- * The note editor keeps using a normal image so the GIF still moves.
+ * A note picture from its media URL. `still` keeps a GIF or WebP on its first frame,
+ * the way PDF Preview and export show it; otherwise it is a normal (moving) image.
  */
 export function StillImage({
-  b64,
+  src,
+  still,
   style,
   className,
 }: {
-  b64: string;
+  src: string;
+  still: boolean;
   style?: React.CSSProperties;
   className?: string;
 }) {
   const ref = useRef<HTMLCanvasElement>(null);
-  const still = isMotionBase64(b64);
   useEffect(() => {
     if (!still) return;
     const img = new Image();
+    img.crossOrigin = "anonymous";
     img.onload = () => {
       const canvas = ref.current;
       if (!canvas) return;
@@ -54,10 +51,10 @@ export function StillImage({
       canvas.height = img.naturalHeight || 1;
       canvas.getContext("2d")?.drawImage(img, 0, 0);
     };
-    img.src = imageDataUrl(b64);
-  }, [b64, still]);
+    img.src = src;
+  }, [src, still]);
   if (!still) {
-    return <img className={className} src={imageDataUrl(b64)} alt="" draggable={false} style={style} />;
+    return <img className={className} src={src} crossOrigin="anonymous" alt="" draggable={false} style={style} />;
   }
   return <canvas ref={ref} className={className} style={style} />;
 }

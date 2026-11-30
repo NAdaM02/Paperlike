@@ -105,6 +105,18 @@ enum Cmd {
         #[arg(value_enum, default_value_t = DEFAULT_SHELL)]
         shell: Shell,
     },
+    /// Merge two versions of a note (the git merge driver for *.note; used by Sync github)
+    #[command(hide = true)]
+    MergeNote {
+        /// The common ancestor (git's %O)
+        base: String,
+        /// Our version; the result is written here (git's %A)
+        ours: String,
+        /// Their version (git's %B)
+        theirs: String,
+        /// The note's path in the repository (git's %P, for messages)
+        path: Option<String>,
+    },
     /// Names for Tab completion (used by the completion script)
     #[command(hide = true)]
     Complete {
@@ -131,7 +143,33 @@ pub fn run() -> Result<()> {
             Ok(())
         }
         Some(Cmd::Complete { command, prefix }) => cmd_complete(&command, prefix.as_deref()),
+        Some(Cmd::MergeNote { base, ours, theirs, path }) => cmd_merge_note(&base, &ours, &theirs, path.as_deref()),
     }
+}
+
+/// git's merge driver: 3-way merge by object id. Exit 0 with the merged note written over `ours`,
+/// or an error (and `ours` untouched) when the same object changed on both sides.
+fn cmd_merge_note(base: &str, ours: &str, theirs: &str, path: Option<&str>) -> Result<()> {
+    use crate::note;
+    let load = |p: &str| note::load_note(Path::new(p));
+    let b = load(base).unwrap_or_else(|_| note::NoteFile::new_empty());
+    let (o, t) = (load(ours)?, load(theirs)?);
+    let merged = crate::note_merge::merge(&b, &o, &t);
+    if !merged.conflicts.is_empty() {
+        bail!(
+            "{}: {} object(s) changed on both sides ({})",
+            path.unwrap_or("note"),
+            merged.conflicts.len(),
+            merged.conflicts.join(", ")
+        );
+    }
+    let mut file = merged.file;
+    note::save_note(Path::new(ours), &mut file)?;
+    // `ours` is git's temporary file: the backup the save made for it would never be used.
+    if let Ok(bak) = crate::atomic::bak_path_for(Path::new(ours)) {
+        let _ = std::fs::remove_file(bak);
+    }
+    Ok(())
 }
 
 /// Same behaviour as the PowerShell completer: commands first, then names on Home.
@@ -270,7 +308,7 @@ fn print_items(items: &[HomeItem], depth: usize) {
             HomeItem::Note { path } => {
                 println!("{indent}[note]     {}", path_stem(path));
             }
-            HomeItem::Group { name, items: children } => {
+            HomeItem::Group { name, items: children, .. } => {
                 println!("{indent}[group]    {name}/");
                 print_items(children, depth + 1);
             }
@@ -286,19 +324,32 @@ fn cmd_export(note_paths: Vec<String>, output: Option<&str>, format: &str) -> Re
 
     let app_paths = AppPaths::resolve();
     let settings = crate::state::load_settings(&app_paths)?;
+    // One browser serves every note of this run; it is closed when the run ends.
+    let _browser = crate::render_export::ShutdownGuard;
 
     let home_items = crate::state::load_home(&app_paths).map(|h| all_notes(&h.items)).unwrap_or_default();
     for np in &note_paths {
         let resolved = resolve_note(np, &home_items)?;
         let note_path = Path::new(&resolved);
-        let note = crate::note::load_note(note_path)
-            .with_context(|| format!("could not load {np}"))?;
         let title = note_path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Untitled".into());
         let dest = export_dest(note_path, output, format)?;
         let opts = make_export_opts(format, &settings);
+        if format == "pdf" {
+            let item = (note_path.to_path_buf(), title.clone(), None);
+            match crate::render_export::try_export(&[item], &dest, &opts) {
+                Ok(()) => {
+                    println!("Exported: {}", dest.display());
+                    continue;
+                }
+                Err(e) if e.to_string().contains("export cancelled") => bail!("export cancelled"),
+                Err(e) => eprintln!("paperlike-render: {e:#}; using the built-in exporter"),
+            }
+        }
+        let note = crate::note::load_note(note_path)
+            .with_context(|| format!("could not load {np}"))?;
         crate::export::export_note(&note, &title, &dest, &opts)
             .with_context(|| format!("export failed for {np}"))?;
         println!("Exported: {}", dest.display());

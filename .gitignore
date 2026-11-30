@@ -45,3 +45,6 @@ src-tauri/updater.key.pub.old*
 # Local publish tool (signs + uploads updater payloads)
 /push_update.ps1
 /dev.md
+
+# print page copied in by build.rs
+src-tauri/resources/print

@@ -7,6 +7,7 @@
 //! - ⌘V: the web view's own `paste:` action, so the page gets a trusted paste event with the
 //!   files on the pasteboard, as when the user presses ⌘V;
 //! - Return: a key event handed to the web view, so the page sees a trusted key press.
+//! - mouse clicks and Escape: NSEvents handed to the web view, as the user's own input.
 
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
@@ -196,10 +197,15 @@ pub async fn paste(view: &tauri::Webview) -> Result<(), String> {
     .await
 }
 
-/// Presses Return in the web view: a key event handed to the view itself, so it reaches the
-/// focused element as a trusted key press even while the view isn't the window's first responder.
-pub async fn press_return(view: &tauri::Webview) -> Result<(), String> {
-    on_webkit(view, Duration::from_secs(10), |wk, _mtm, tx| {
+/// A key press (down and up) handed to the web view, as press_return does. `key` is the DevTools
+/// name of the key: "Enter" or "Escape".
+pub async fn press_key(view: &tauri::Webview, key: &str) -> Result<(), String> {
+    let (chars, code): (&'static str, u16) = match key {
+        "Enter" => ("\r", 36),        // kVK_Return
+        "Escape" => ("\u{1b}", 53),   // kVK_Escape
+        other => return Err(format!("The {other} key isn't available on macOS.")),
+    };
+    on_webkit(view, Duration::from_secs(10), move |wk, _mtm, tx| {
         let win = wk.window().map(|w| w.windowNumber()).unwrap_or(0);
         let make = |kind| {
             NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
@@ -209,10 +215,10 @@ pub async fn press_return(view: &tauri::Webview) -> Result<(), String> {
                 0.0,
                 win,
                 None,
-                &NSString::from_str("\r"),
-                &NSString::from_str("\r"),
+                &NSString::from_str(chars),
+                &NSString::from_str(chars),
                 false,
-                36, // kVK_Return
+                code,
             )
         };
         let (Some(down), Some(up)) = (make(NSEventType::KeyDown), make(NSEventType::KeyUp)) else {
@@ -224,6 +230,70 @@ pub async fn press_return(view: &tauri::Webview) -> Result<(), String> {
         let _ = tx.send(Ok(()));
     })
     .await
+}
+
+/// Presses Return in the web view: a key event handed to the view itself, so it reaches the
+/// focused element as a trusted key press even while the view isn't the window's first responder.
+pub async fn press_return(view: &tauri::Webview) -> Result<(), String> {
+    press_key(view, "Enter").await
+}
+
+/// A left-button mouse event at a point of the page (CSS pixels from its top left, as
+/// Input.dispatchMouseEvent takes them), handed to the web view itself so the page sees the
+/// user's own (trusted) event. The window's keyboard focus is put back afterwards: on Windows a
+/// DevTools click doesn't move it either, and a click in the hidden quick view must not take it.
+pub async fn mouse(view: &tauri::Webview, kind: &str, x: f64, y: f64, clicks: isize) -> Result<(), String> {
+    let kind = match kind {
+        "mouseMoved" => NSEventType::MouseMoved,
+        "mousePressed" => NSEventType::LeftMouseDown,
+        "mouseReleased" => NSEventType::LeftMouseUp,
+        other => return Err(format!("The {other} mouse event isn't available on macOS.")),
+    };
+    on_webkit(view, Duration::from_secs(10), move |wk, _mtm, tx| {
+        let window = wk.window();
+        let win = window.as_ref().map(|w| w.windowNumber()).unwrap_or(0);
+        let before = window.as_ref().and_then(|w| w.firstResponder());
+        let local = if wk.isFlipped() { NSPoint::new(x, y) } else { NSPoint::new(x, wk.bounds().size.height - y) };
+        let at = wk.convertPoint_toView(local, None);
+        let pressure = if kind == NSEventType::LeftMouseDown { 1.0 } else { 0.0 };
+        let Some(ev) = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind, at, NSEventModifierFlags(0), 0.0, win, None, 0, clicks, pressure,
+        ) else {
+            let _ = tx.send(Err("NSEvent refused the mouse event".into()));
+            return;
+        };
+        if kind == NSEventType::LeftMouseDown { wk.mouseDown(&ev) }
+        else if kind == NSEventType::LeftMouseUp { wk.mouseUp(&ev) }
+        else { wk.mouseMoved(&ev) }
+        if let (Some(w), Some(prev)) = (window.as_ref(), before.as_ref()) {
+            let _ = w.makeFirstResponder(Some(prev));
+        }
+        let _ = tx.send(Ok(()));
+    })
+    .await
+}
+
+/// The DevTools Protocol calls the chat code makes (commands::cdp), done the WebKit way.
+pub async fn cdp(view: &tauri::Webview, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+    match method {
+        "Runtime.evaluate" => {
+            let expression = params["expression"].as_str().ok_or("Runtime.evaluate needs an expression")?;
+            Ok(serde_json::json!({ "result": { "value": eval(view, expression).await? } }))
+        }
+        "Input.dispatchKeyEvent" => {
+            // DevTools sends a key down and a key up; WebKit gets the whole press on the key down.
+            if params["type"].as_str() == Some("keyDown") {
+                press_key(view, params["key"].as_str().unwrap_or_default()).await?;
+            }
+            Ok(serde_json::json!({}))
+        }
+        "Input.dispatchMouseEvent" => {
+            let (x, y) = (params["x"].as_f64().unwrap_or(0.0), params["y"].as_f64().unwrap_or(0.0));
+            mouse(view, params["type"].as_str().unwrap_or_default(), x, y, params["clickCount"].as_i64().unwrap_or(0) as isize).await?;
+            Ok(serde_json::json!({}))
+        }
+        other => Err(format!("{other} isn't available on macOS.")),
+    }
 }
 
 #[cfg(test)]

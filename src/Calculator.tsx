@@ -590,7 +590,9 @@ export function Calculator({ onClose }: { onClose: () => void }) {
     const head = e.currentTarget;
     head.setPointerCapture(e.pointerId);
     const move = (ev: PointerEvent) => {
-      const x = Math.max(4, Math.min(ev.clientX - dx, window.innerWidth - r.width - 4));
+      // Never under a docked pane: its page is native and would hide the calculator.
+      const askW = parseFloat(getComputedStyle(card).getPropertyValue("--ask-w")) || 0;
+      const x = Math.max(4, Math.min(ev.clientX - dx, window.innerWidth - askW - r.width - 4));
       const y = Math.max(4, Math.min(ev.clientY - dy, window.innerHeight - 60));
       setPos({ x, y });
     };
@@ -615,7 +617,7 @@ export function Calculator({ onClose }: { onClose: () => void }) {
     <div
       ref={cardRef}
       className={`calc-card${mods}`}
-      style={{ width, ["--lcd-k" as string]: textK, ...(pos ? { left: pos.x, top: pos.y, right: "auto" } : {}) }}
+      style={{ width, ["--lcd-k" as string]: textK, ...(pos ? { left: `min(${pos.x}px, calc(100vw - var(--ask-w, 0px) - ${width}px - 4px))`, top: pos.y, right: "auto" } : {}) }}
       onKeyDown={onKeyDown}
       onPointerUp={stopRepeat}
       onPointerCancel={stopRepeat}

@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install front-end packages
+        run: npm ci
+
+      - name: Type-check
+        run: npx tsc --noEmit
+
+      - name: Front-end tests
+        run: npm run test
+
+      # Builds ../dist, which the print bundle and the Tauri build read.
+      - name: Build the front end
+        run: npx vite build
+
+      - name: Rust tests
+        working-directory: src-tauri
+        run: cargo test --lib
+
+      # The warnings that were there when CI started are allowed (src-tauri/clippy-baseline.txt);
+      # one more fails the build. Lower the number when some are fixed.
+      - name: Clippy (no new warnings)
+        working-directory: src-tauri
+        shell: pwsh
+        run: |
+          $out = cargo clippy --lib 2>&1 | Out-String
+          $m = [regex]::Match($out, 'generated (\d+) warning')
+          $n = if ($m.Success) { [int]$m.Groups[1].Value } else { 0 }
+          $allowed = [int](Get-Content clippy-baseline.txt)
+          Write-Host "clippy warnings: $n (allowed $allowed)"
+          if ($out -match 'error(\[|:)') { Write-Host $out; throw "clippy reported errors" }
+          if ($n -gt $allowed) { Write-Host $out; throw "$n clippy warnings, $allowed allowed" }

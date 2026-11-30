@@ -350,10 +350,7 @@ fn frames(app: &AppHandle) -> Result<String, String> {
             let name = |o: &AnyObject| o.class().name().to_string_lossy().into_owned();
             // The web view: how far its top is below the top of the window's content, in points.
             let content = ns.contentView();
-            let page = content.as_ref().and_then(|c| {
-                // SAFETY: the content view's subviews are alive while it is.
-                unsafe { c.subviews() }.iter().find(|v| name(v).contains("WebView"))
-            });
+            let page = content.as_ref().and_then(|c| c.subviews().iter().find(|v| name(v).contains("WebView")));
             // Where the web view's top is (the page itself may be inset further, see below).
             let page_top = match (&content, &page) {
                 (Some(c), Some(p)) => {

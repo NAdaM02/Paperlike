@@ -1,56 +1,44 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { Tool } from "./CanvasEditor";
-import {
-  IcArrow,
-  IcCursor,
-  IcEllipse,
-  IcEraser,
-  IcHighlighter,
-  IcLasso,
-  IcLine,
-  IcPen,
-  IcRect,
-  IcSpark,
-} from "./icons";
+import { IcArrow, IcCursor, IcLasso, IcLine, IcPen, IcSizeDown, IcSizeUp, IcTrash } from "./icons";
 
-type Entry = { id: Tool; label: string; icon: ReactNode; angle: number };
+/** What the wheel can do besides choosing a tool. */
+export type WheelAction = "delete" | "width.up" | "width.down";
 
-/** Degrees clockwise from the right, screen y growing downward. */
-const TOOLS: Entry[] = [
-  { id: "select", label: "Select", icon: <IcCursor size={16} />, angle: 176 },
-  { id: "lasso", label: "Lasso", icon: <IcLasso size={16} />, angle: 210 },
-  { id: "pen", label: "Pen", icon: <IcPen size={16} />, angle: 244 },
-  { id: "highlighter", label: "Marker", icon: <IcHighlighter size={16} />, angle: 278 },
-  { id: "smart", label: "Smart", icon: <IcSpark size={16} />, angle: 314 },
-  { id: "eraser", label: "Eraser", icon: <IcEraser size={16} />, angle: 350 },
-  { id: "ellipse", label: "Ellipse", icon: <IcEllipse size={16} />, angle: 28 },
-  { id: "rect", label: "Rect", icon: <IcRect size={16} />, angle: 64 },
-  { id: "arrow", label: "Arrow", icon: <IcArrow size={16} />, angle: 100 },
-  { id: "line", label: "Line", icon: <IcLine size={16} />, angle: 136 },
+type Entry = { label: string; icon: ReactNode; tool?: Tool; action?: WheelAction };
+
+/** Eight places, 45 degrees apart, clockwise from the top. */
+const ENTRIES: Entry[] = [
+  { label: "Select", icon: <IcCursor size={16} />, tool: "select" },
+  { label: "Draw", icon: <IcPen size={16} />, tool: "pen" },
+  { label: "Delete", icon: <IcTrash size={16} />, action: "delete" },
+  { label: "Increase size", icon: <IcSizeUp size={16} />, action: "width.up" },
+  { label: "Arrow", icon: <IcArrow size={16} />, tool: "arrow" },
+  { label: "Decrease size", icon: <IcSizeDown size={16} />, action: "width.down" },
+  { label: "Line", icon: <IcLine size={16} />, tool: "line" },
+  { label: "Lasso", icon: <IcLasso size={16} />, tool: "lasso" },
 ];
 
 const RADIUS = 86;
 
-function place(angle: number): { left: number; top: number } {
-  const a = (angle * Math.PI) / 180;
-  return {
-    left: Math.cos(a) * RADIUS,
-    top: Math.sin(a) * RADIUS,
-  };
+/** Offset of entry `i` from the centre: the first is straight up, then clockwise. */
+function place(i: number): { left: number; top: number } {
+  const a = ((i * 45 - 90) * Math.PI) / 180;
+  return { left: Math.cos(a) * RADIUS, top: Math.sin(a) * RADIUS };
 }
 
 /**
- * Radial tool picker. Select and Lasso sit on the left.
- * Pens sweep the top from the left toward the right.
- * Shapes sweep the bottom the same way.
- * The empty middle is a second-click target for the tool's settings.
+ * Radial picker with eight places, clockwise from the top: Select, Draw, Delete, Increase size,
+ * Arrow, Decrease size, Line, Lasso. The empty middle is a second-click target for the tool's
+ * settings.
  */
 export function ToolWheel({
   x,
   y,
   tool,
   onPick,
+  onAction,
   onCenter,
   onDismiss,
 }: {
@@ -58,6 +46,7 @@ export function ToolWheel({
   y: number;
   tool: Tool;
   onPick: (t: Tool) => void;
+  onAction: (a: WheelAction) => void;
   onCenter: () => void;
   /** Click on the empty page: close the wheel and start this tool at that spot. */
   onDismiss: (clientX: number, clientY: number) => void;
@@ -92,12 +81,12 @@ export function ToolWheel({
             onCenter();
           }}
         />
-        {TOOLS.map((t) => {
-          const p = place(t.angle);
-          const on = tool === t.id;
+        {ENTRIES.map((t, i) => {
+          const p = place(i);
+          const on = !!t.tool && tool === t.tool;
           return (
             <button
-              key={t.id}
+              key={t.label}
               type="button"
               role="menuitem"
               className={`tool-wheel-btn ${on ? "on" : ""}`}
@@ -106,7 +95,8 @@ export function ToolWheel({
               aria-label={t.label}
               onClick={(e) => {
                 e.stopPropagation();
-                onPick(t.id);
+                if (t.tool) onPick(t.tool);
+                else if (t.action) onAction(t.action);
               }}
             >
               {t.icon}

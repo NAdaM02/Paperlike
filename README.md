@@ -8,7 +8,7 @@ It is free and open source under the [MIT license](LICENSE).
 
 Go to [https://paperlike.duckdns.org/app](https://paperlike.duckdns.org/app) and download the installer.
 
-That is the way to get Paperlike. The installer is for Windows. Your notes stay in the folders you create. They are not uploaded.
+That is the way to get Paperlike. The installer is for Windows. Your notes stay in the folders you create. They are not uploaded. The only exception is what you send yourself: the Ask, Quick question, Analyze and Study tools pass the notes or areas you choose to your own Claude, ChatGPT or Gemini account, and nothing goes to Paperlike's server.
 
 ## Build it yourself
 
@@ -100,6 +100,8 @@ Wherever a command takes a name, you can type the start of a notebook or note na
 | `paperlike export "Week 1" "Week 2"` | Exports several notes at once. |
 
 Page numbers, the export date and the other options follow the export defaults you set in the app.
+
+PDFs are printed by a small headless browser, so they look like the page on screen, with real text and sharp lecture slides. The first export uses Chrome or Edge if your PC has one, and Paperlike downloads its own copy once in the background (about 130 MB, checked against a fixed hash). Export falls back to a plainer built-in writer if no browser is available.
 
 ### Help
 

@@ -155,6 +155,42 @@ pub fn clear_moodle_totp(paths: &AppPaths) -> Result<(), String> {
     Ok(())
 }
 
+fn gemini_account_path(paths: &AppPaths) -> PathBuf {
+    paths.root.join("gemini_account.dpapi")
+}
+
+/// The Google account last used in the Study pane (its address), encrypted for this Windows user like
+/// the Moodle sign-in. The Google login itself stays in the pane's own browser profile; this only
+/// says which of the signed-in accounts to use, so the pane opens on it.
+/// `slot` is Google's number for the account in this browser (`authuser=2`), kept as a fallback for
+/// pages that do not take the address.
+pub fn save_gemini_account(paths: &AppPaths, account: &str, slot: Option<u32>) -> Result<(), String> {
+    paths.ensure().map_err(|e| e.to_string())?;
+    let text = match slot {
+        Some(n) => format!("{}\n{n}", account.trim()),
+        None => account.trim().to_string(),
+    };
+    let sealed = dpapi_protect(text.as_bytes())?;
+    atomic_write(&gemini_account_path(paths), &sealed)
+}
+
+fn read_gemini_account(paths: &AppPaths) -> Option<(String, Option<u32>)> {
+    let sealed = fs::read(gemini_account_path(paths)).ok()?;
+    let plain = String::from_utf8(dpapi_unprotect(&sealed).ok()?).ok()?;
+    let mut lines = plain.lines();
+    let account = lines.next()?.trim().to_string();
+    let slot = lines.next().and_then(|l| l.trim().parse().ok());
+    (account.contains('@') && !account.contains(char::is_whitespace)).then_some((account, slot))
+}
+
+pub fn load_gemini_account(paths: &AppPaths) -> Option<String> {
+    read_gemini_account(paths).map(|(a, _)| a)
+}
+
+pub fn load_gemini_slot(paths: &AppPaths) -> Option<u32> {
+    read_gemini_account(paths).and_then(|(_, s)| s)
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("dpapi.tmp");
     fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
@@ -168,7 +204,7 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
     use windows::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
 
     unsafe {
-        let mut input = CRYPT_INTEGER_BLOB {
+        let input = CRYPT_INTEGER_BLOB {
             cbData: plain.len() as u32,
             pbData: plain.as_ptr() as *mut u8,
         };
@@ -177,7 +213,7 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
             pbData: ptr::null_mut(),
         };
         CryptProtectData(
-            &mut input,
+            &input,
             PCWSTR::null(),
             None,
             None,
@@ -204,7 +240,7 @@ fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
     use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
 
     unsafe {
-        let mut input = CRYPT_INTEGER_BLOB {
+        let input = CRYPT_INTEGER_BLOB {
             cbData: sealed.len() as u32,
             pbData: sealed.as_ptr() as *mut u8,
         };
@@ -212,7 +248,7 @@ fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
             cbData: 0,
             pbData: ptr::null_mut(),
         };
-        CryptUnprotectData(&mut input, None, None, None, None, 0, &mut output)
+        CryptUnprotectData(&input, None, None, None, None, 0, &mut output)
             .map_err(|e| e.to_string())?;
         if output.pbData.is_null() || output.cbData == 0 {
             return Err("Could not decrypt the sign-in.".into());
@@ -277,5 +313,36 @@ mod tests {
         assert!(!failures_path(&paths).exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod gemini_account_tests {
+    use super::*;
+
+    #[test]
+    fn the_account_is_sealed_on_disk_and_read_back() {
+        let root = std::env::temp_dir().join(format!("pl-acct-{}", std::process::id()));
+        let paths = AppPaths {
+            root: root.clone(),
+            settings: root.join("s.json"),
+            home: root.join("h.json"),
+            ignored: root.join("i.json"),
+            ui_state: root.join("u.json"),
+            icons: root.join("icons"),
+            recovery: root.join("rec"),
+            backups: root.join("bak"),
+            index: root.join("index"),
+        };
+        assert_eq!(load_gemini_account(&paths), None);
+        save_gemini_account(&paths, "  me@mytum.de ", Some(2)).unwrap();
+        assert_eq!(load_gemini_account(&paths).as_deref(), Some("me@mytum.de"));
+        assert_eq!(load_gemini_slot(&paths), Some(2));
+        save_gemini_account(&paths, "me@mytum.de", None).unwrap();
+        assert_eq!(load_gemini_slot(&paths), None);
+        // What is on disk is not the address.
+        let raw = fs::read(gemini_account_path(&paths)).unwrap();
+        assert!(!raw.windows(5).any(|w| w == b"mytum"));
+        let _ = fs::remove_dir_all(root);
     }
 }

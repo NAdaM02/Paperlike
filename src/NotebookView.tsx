@@ -1,3 +1,4 @@
+import { markdownBlocks } from "./mdBlocks";
 import { ReactNode, RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { actionsFor, ActionId, isCapturing, keyChord, mouseChord } from "./controls";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -9,7 +10,7 @@ import { MoodlePane } from "./MoodlePane";
 import {
   finishMoodleDrag,
   moodleDragSnapshot,
-  setMoodlePdfInserter,
+  setMoodleFileInserter,
   subscribeMoodleDrag,
   type MoodleDragGhost,
 } from "./moodleBridge";
@@ -42,27 +43,22 @@ import {
   TextObject,
 } from "./api";
 import { AutoHideSelector } from "./AutoHideSelector";
-import {
-  arrowHeadPolygon,
-  CanvasEditor,
-  CanvasViewApi,
-  FoldMark,
-  HlBounds,
-  objectBBox,
-  polyPoints,
-  StrokeInk,
-  Tool,
-} from "./CanvasEditor";
-import { ArrowInk } from "./ArrowInk";
+import { CanvasEditor, CanvasViewApi, objectBBox, Tool } from "./CanvasEditor";
 import { DrawOptionsPop, ToolWheel } from "./toolWheel";
 import { GifPicker } from "./gifPicker";
 import { collapsedIds, placeNew } from "./group";
 import { messages } from "./copy/messages";
+import { fail, finish, track, update } from "./activity";
 import { relativeDay, useToday } from "./relativeDate";
 import { pdfAspects, pdfPlacement } from "./pdfDoc";
-import { PdfView, type PdfCanvasView } from "./PdfView";
 import { pdfSize } from "./pdfLayout";
-import { imageDataUrl, imageMime, isMotionBase64, StillImage } from "./stillImage";
+import { LazyPdfStatic, type PageOnly } from "./render/pdfStatic";
+import { imageSizeOf, importMedia, Imported, MediaInfo, mediaUrl, pickMedia, putMedia } from "./media";
+
+/** An imported PDF and its page shapes, ready to place. */
+type PlacedPdf = Imported & { aspects: number[] };
+
+const infoOf = (m: Imported): MediaInfo => ({ mime: m.mime, size: m.size });
 import { quizHistoryOf, setOpenQuizNote, withQuiz } from "./quizHistory";
 import { openStudyMenu } from "./StudyMenu";
 import { ERASER_SIZES, EraserMode, EraserSize } from "./eraser";
@@ -79,7 +75,6 @@ import {
   FormatState,
   htmlToBlocks,
   mathHtml,
-  blocksToHtml,
   blocksPlainText,
   readFormatState,
   readFormatStateFromContent,
@@ -106,13 +101,8 @@ import {
   Modal,
   PromptDialog,
   PromptState,
-  b64ToBytes,
-  bytesToB64,
   coverGradient,
   fitImage,
-  imageSize,
-  pickLocalImage,
-  pickLocalPdf,
 } from "./ui";
 import {
   IcArrow,
@@ -165,7 +155,7 @@ import {
   getNotebookSession,
   recordNotebookSession,
 } from "./session";
-import { FILE_CHIP_H, FILE_MAX_BYTES, FileChip, IMAGE_EXTS, fileExt, makeFileObject } from "./fileChip";
+import { FILE_CHIP_H, FILE_MAX_BYTES, IMAGE_EXTS, fileExt, makeFileObject } from "./fileChip";
 import { IS_MAC, isMod, keyLabel } from "./platform";
 import { quitCancel, quitStep } from "./quitSteps";
 
@@ -292,6 +282,15 @@ const LOCAL_DATETIME = new Intl.DateTimeFormat(undefined, {
 const DRAW_PREFS_KEY = "paperlike-draw-prefs";
 const LAST_TOOL_COLORS_KEY = "pl.tool.lastColors";
 const DRAW_WIDTHS = [0.5, 1, 2, 4, 8];
+
+/** A note's name without the folder and the `.note` ending. */
+const noteStem = (p: string) => p.replace(/^.*[\\/]/, "").replace(/\.note$/i, "");
+
+/** Where a note was last looked at, from the saved UI state of its notebook. */
+function savedCam(ui: { cams?: Record<string, [number, number, number]> } | undefined, notePath: string): { x: number; y: number; z: number } | null {
+  const c = ui?.cams?.[noteStem(notePath)];
+  return c && c.every(Number.isFinite) && c[2] > 0 ? { x: c[0], y: c[1], z: c[2] } : null;
+}
 /** Button label for a stroke width (0.5 reads as a half). */
 const widthLabel = (w: number) => (w === 0.5 ? "½" : String(w));
 /** null = theme ink (dark on light paper, light on dark paper). */
@@ -480,6 +479,8 @@ type Props = {
   /** User chose another note in the sidebar — push history. */
   onNoteUserOpen?: (notePath: string) => void;
   initialFind?: string;
+  /** Opened from Home's Export…: show the export dialog for every note as soon as the list is here. */
+  initialExport?: boolean;
   onOpenSettings: () => void;
   /** Customer trial is over: read and navigate, do not edit. */
   expired?: boolean;
@@ -515,6 +516,17 @@ function fmtToday(d: Date, f: string): string {
     .replace(/%a/g, d.toLocaleDateString("en-US", { weekday: "short" }));
 }
 
+/** The file part of a staged citation name: "<note> <n> - <media file>.pdf". */
+function citedPdfName(title: string): string {
+  const file = (title.split(/[/\\]/).pop() ?? title).trim();
+  const part = file.includes(" - ") ? file.slice(file.lastIndexOf(" - ") + 3) : file;
+  return part.toLowerCase();
+}
+
+function mediaFile(media: string): string {
+  return (media.split(/[/\\]/).pop() ?? media).toLowerCase();
+}
+
 export function NotebookView({
   mode,
   path,
@@ -528,6 +540,7 @@ export function NotebookView({
   onNoteOpened,
   onNoteUserOpen,
   initialFind,
+  initialExport = false,
   onOpenSettings,
   expired = false,
   onQuickAsk,
@@ -546,7 +559,8 @@ export function NotebookView({
   const [tourAt, setTourAt] = useState("");
   const [moodlePreserve, setMoodlePreserve] = useState(false);
   const [moodleHint, setMoodleHint] = useState(false);
-  const insertPdfRef = useRef<(paths: string[]) => void>(() => {});
+  /** Adds a file downloaded in the Moodle pane (docked or floating) to the open note. */
+  const insertFileRef = useRef<(file: Imported) => void>(() => {});
   // Files dragged in from Explorer (Tauri delivers paths, not DOM drop events).
   const dropPathsRef = useRef<(paths: string[], at?: { x: number; y: number }) => void>(() => {});
   const [fileDrop, setFileDrop] = useState(false);
@@ -580,7 +594,7 @@ export function NotebookView({
   }, []);
   const [dragGhost, setDragGhost] = useState<MoodleDragGhost | null>(null);
   const dragLand = useRef<{ token: number; x: number; y: number } | null>(null);
-  const dragReady = useRef<{ token: number; b64: string; media: string; aspects: number[]; preview: string } | null>(null);
+  const dragReady = useRef<{ token: number; file: PlacedPdf; preview: string } | null>(null);
   const dragPrep = useRef(0);
   const dragPlaced = useRef(new Set<number>());
   const [note, setNote] = useState<NotePayload | null>(null);
@@ -613,6 +627,8 @@ export function NotebookView({
     sidebar_width: 224,
     sidebar_collapsed: false,
   });
+  const uiRef = useRef(ui);
+  uiRef.current = ui;
   const [listFilter, setListFilter] = useState("");
   const noteListRef = useRef<HTMLUListElement>(null);
   const [switcher, setSwitcher] = useState(false);
@@ -771,9 +787,12 @@ export function NotebookView({
   const titleAwayRef = useRef(false);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const exportDirRef = useRef("");
   const pdfCamZ = useRef<number | null>(null);
   const pdfScrollWant = useRef<{ page: number; frac: number } | null>(null);
   const restoreCamRef = useRef<{ x: number; y: number; z: number } | null>(null);
+  /** When a note was last loaded: the view takes a moment to settle on its position, which is not saved before. */
+  const loadedAtRef = useRef(0);
   const expiredRef = useRef(expired);
   expiredRef.current = expired;
   const savingRef = useRef(false);
@@ -1034,6 +1053,8 @@ export function NotebookView({
   }, []);
 
   const noteChanged = (n: NotePayload) => {
+    noteRef.current = n;
+    dirtyRef.current = true;
     setNote(n);
     setDirty(true);
   };
@@ -1044,19 +1065,17 @@ export function NotebookView({
     setDirty(true);
   }, []);
 
-  /** Media keys known to be in the note file on disk, so a save sends only new files. */
-  const diskMediaRef = useRef<{ path: string; keys: Set<string> }>({ path: "", keys: new Set() });
 
   /* ── loading ── */
   const loadNoteAt = useCallback(
     async (p: string, cameraTarget?: { x: number; y: number; z: number } | null) => {
       const n = await api.loadNote(p);
-      diskMediaRef.current = { path: n.path, keys: new Set(Object.keys(n.media_b64)) };
       past.current = [];
       future.current = [];
       heightsRef.current = {};
       const targetCam = cameraTarget ?? getTopContentCam(n.doc.canvas.objects, heightsRef.current);
       restoreCamRef.current = targetCam;
+      loadedAtRef.current = Date.now();
       setNote(n);
       setTitleDraft(n.display_title);
       setDirty(false);
@@ -1067,7 +1086,9 @@ export function NotebookView({
     [onQuickCardsLoaded],
   );
 
+  const notebookReadyRef = useRef(false);
   useEffect(() => {
+    notebookReadyRef.current = false;
     (async () => {
       try {
         if (mode === "standalone") {
@@ -1084,6 +1105,7 @@ export function NotebookView({
           sort: sortOrder,
           sidebar_width: nui.sidebar_width || 224,
         });
+        exportDirRef.current = nui.last_export_dir || settingsRef.current.last_export_dir || "";
 
         const isFirstOpenInSession = !hasOpenedNotebookInSession(path);
         let target: string | undefined;
@@ -1092,13 +1114,23 @@ export function NotebookView({
         if (activeNotePath) {
           target = activeNotePath;
           const session = getNotebookSession(path);
-          initialCamera = session?.noteCams?.[activeNotePath] ?? session?.lastCam ?? null;
+          // Where this note was left: this session's view of it, else the saved one.
+          initialCamera =
+            session?.noteCams?.[activeNotePath] ??
+            (session?.lastNotePath === activeNotePath ? session.lastCam : undefined) ??
+            savedCam(nui, activeNotePath);
         } else if (isFirstOpenInSession) {
-          // First time this notebook is opened since starting this app instance:
-          // open the top note inside it (ordering setting considered) at the beginning (top of content actual).
-          const sorted = sortNotesList(nb.notes, sortOrder);
-          target = sorted[0]?.path;
-          initialCamera = null; // will be calculated as top-of-content in loadNoteAt
+          // First time this notebook is opened since starting the app: the note that was open last
+          // time, where it was being looked at. A notebook never opened before starts at its top note.
+          const remembered = nui.last_note ? nb.notes.find((x) => noteStem(x.path) === nui.last_note) : undefined;
+          if (remembered) {
+            target = remembered.path;
+            initialCamera = savedCam(nui, remembered.path);
+          } else {
+            const sorted = sortNotesList(nb.notes, sortOrder);
+            target = sorted[0]?.path;
+            initialCamera = null; // will be calculated as top-of-content in loadNoteAt
+          }
         } else {
           // Returning in same session: take user to the last opened note, at the last open position.
           const session = getNotebookSession(path);
@@ -1114,6 +1146,7 @@ export function NotebookView({
 
         if (target) {
           await loadNoteAt(target, initialCamera);
+          notebookReadyRef.current = true;
           onNoteOpened?.(target);
           recordNotebookSession(path, {
             lastNotePath: target,
@@ -1183,33 +1216,12 @@ export function NotebookView({
     setSaveInFlight(true);
     try {
       const objects = n.doc.canvas.objects.filter((o) => !(o.type === "pdf" && o.pending));
-      const doc = { ...n.doc, canvas: { ...n.doc.canvas, objects } };
-      // Only files an object uses; the save drops the rest anyway.
-      const used = new Set<string>();
-      for (const o of objects) if ((o.type === "image" || o.type === "pdf" || o.type === "file") && n.media_b64[o.media]) used.add(o.media);
-      const onDisk = diskMediaRef.current.path === n.path ? diskMediaRef.current.keys : null;
-      // Files already in the note stay on disk: send just their names, not the bytes.
-      const payload = (incremental: boolean): NotePayload => {
-        const media_b64: Record<string, string> = {};
-        const media_keep: string[] = [];
-        for (const k of used) {
-          if (incremental && onDisk?.has(k)) media_keep.push(k);
-          else media_b64[k] = n.media_b64[k];
-        }
-        return { ...n, doc, media_b64, media_keep };
-      };
-      let saved;
-      try {
-        saved = await api.saveNoteInfo(payload(true));
-      } catch (e) {
-        if (!String(e).includes("media-missing")) throw e;
-        saved = await api.saveNoteInfo(payload(false));
-      }
-      diskMediaRef.current = { path: saved.path, keys: used };
+      // Media goes by key: Rust copies the bytes from wherever it has them.
+      const saved = await api.saveNote({ ...n, doc: { ...n.doc, canvas: { ...n.doc.canvas, objects } } });
       const cur = noteRef.current;
       if (!cur || cur.path !== n.path) return true;
       // Keep any edits that landed while the write was in flight.
-      const stillDirty = cur.doc !== n.doc || cur.media_b64 !== n.media_b64;
+      const stillDirty = cur.doc !== n.doc || cur.media !== n.media;
       setNote({ ...cur, ...saved });
       dirtyRef.current = stillDirty;
       setDirty(stillDirty);
@@ -1455,14 +1467,16 @@ export function NotebookView({
     };
   }, [guarded, settings.autosave]);
 
-  /* History back/forward changed the active note. */
+  /* History back/forward changed the active note. While the notebook is still opening, the opening
+     itself loads it (at its saved view); loading it here too would show it from the top. */
   useEffect(() => {
-    if (mode !== "notebook" || !activeNotePath) return;
+    if (mode !== "notebook" || !activeNotePath || !notebookReadyRef.current) return;
     if (noteRef.current?.path === activeNotePath) return;
     guarded(() => {
-      void loadNoteAt(activeNotePath);
+      const cam = getNotebookSession(path)?.noteCams?.[activeNotePath] ?? savedCam(uiRef.current, activeNotePath);
+      void loadNoteAt(activeNotePath, cam);
     });
-  }, [activeNotePath, mode, loadNoteAt, guarded]);
+  }, [activeNotePath, mode, loadNoteAt, guarded, path]);
 
   /* ── keyboard ── */
   useEffect(() => {
@@ -1631,6 +1645,14 @@ export function NotebookView({
     return sortNotesList(info.notes, ui.sort || "name");
   }, [info, ui.sort]);
 
+  const exportAsked = useRef(false);
+  useEffect(() => {
+    if (!initialExport || exportAsked.current || !info?.notes) return;
+    exportAsked.current = true;
+    if (!sortedNotes.length) onToast("This notebook has no notes to export.");
+    else setExportOpts({ multi: sortedNotes.length > 1, paths: sortedNotes.map((n) => n.path) });
+  }, [initialExport, info, sortedNotes]);
+
   const sepKey = (ui.sort || "name") as keyof Separators;
   const seps = info?.separators?.[sepKey] ?? [];
 
@@ -1638,6 +1660,32 @@ export function NotebookView({
     setUi(next);
     if (mode === "notebook") await api.setNotebookUi(path, next);
   };
+
+  /** Saves which note is open and where it is being looked at, so the notebook reopens there. */
+  const lastViewSaved = useRef("");
+  const saveView = useCallback(() => {
+    const n = noteRef.current;
+    const cam = camRef.current;
+    if (mode !== "notebook" || !n?.path || !cam || ![cam.x, cam.y, cam.z].every(Number.isFinite)) return;
+    if (Date.now() - loadedAtRef.current < 1500) return;
+    const rounded: [number, number, number] = [Math.round(cam.x), Math.round(cam.y), Math.round(cam.z * 1000) / 1000];
+    const stem = noteStem(n.path);
+    const key = `${path}|${stem}|${rounded.join(",")}`;
+    if (key === lastViewSaved.current) return;
+    lastViewSaved.current = key;
+    setUi((u) => ({ ...u, last_note: stem, cams: { ...u.cams, [stem]: rounded } }));
+    void api.setNotebookView(path, stem, rounded).catch(() => {});
+  }, [mode, path]);
+  useEffect(() => {
+    if (mode !== "notebook") return;
+    const timer = window.setInterval(saveView, 4000);
+    window.addEventListener("pagehide", saveView);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("pagehide", saveView);
+      saveView();
+    };
+  }, [mode, saveView]);
 
   const openNote = (p: string) =>
     guarded(async () => {
@@ -1651,7 +1699,7 @@ export function NotebookView({
       }
 
       const session = getNotebookSession(path);
-      const targetCam = session?.noteCams?.[p] ?? null;
+      const targetCam = session?.noteCams?.[p] ?? savedCam(uiRef.current, p);
 
       await loadNoteAt(p, targetCam);
       if (mode === "notebook") {
@@ -1696,8 +1744,7 @@ export function NotebookView({
       await refreshInfo();
       if (noteRef.current?.path === notePath) {
         const n = await api.loadNote(newPath);
-        diskMediaRef.current = { path: n.path, keys: new Set(Object.keys(n.media_b64)) };
-        setNote((cur) => (cur ? { ...n, doc: cur.doc, media_b64: cur.media_b64 } : n));
+        setNote((cur) => (cur ? { ...n, doc: cur.doc, media: cur.media } : n));
         setTitleDraft(n.display_title);
       }
     } catch (e) {
@@ -2490,23 +2537,25 @@ export function NotebookView({
   const insertImages = async () => {
     const n = noteRef.current;
     if (!n) return;
-    const imgs = await pickLocalImage(true);
-    if (!imgs.length) return;
+    const { items, failed } = await pickMedia("image", true);
+    for (const name of failed) onToast(`Couldn't read ${name}`);
+    if (!items.length) return;
+    const sizes = await Promise.all(items.map((m) => imageSizeOf(mediaUrl(m.key)).catch(() => ({ width: 320, height: 220 }))));
+    const latest = noteRef.current;
+    if (!latest) return;
     snapshot("insert-image");
     const center = viewRef.current?.center() ?? { x: 360, y: 300 };
-    let z = n.doc.canvas.objects.reduce((m, o) => Math.max(m, o.z), 0);
-    const media = { ...n.media_b64 };
-    let placed = [...n.doc.canvas.objects];
+    let z = latest.doc.canvas.objects.reduce((m, o) => Math.max(m, o.z), 0);
+    const media = { ...latest.media };
+    let placed = [...latest.doc.canvas.objects];
     const box = (o: (typeof placed)[number]) => objectBBox(o, heightsRef.current);
     // Several pictures stack like PDF pages: one width, one under the other.
-    const first = fitImage(imgs[0].width, imgs[0].height);
+    const first = fitImage(sizes[0].width, sizes[0].height);
     let top = center.y - first.height / 2;
-    imgs.forEach((img) => {
-      const ext = img.name.split(".").pop() || "png";
-      const mp = `media/${newId("m").slice(2)}.${ext}`;
-      media[mp] = img.b64;
+    items.forEach((img, i) => {
+      media[img.key] = infoOf(img);
       const width = first.width;
-      const height = Math.max(1, Math.round((width * img.height) / Math.max(1, img.width)));
+      const height = Math.max(1, Math.round((width * sizes[i].height) / Math.max(1, sizes[i].width)));
       const y = Math.round(top);
       top += height + 14;
       const obj: ImageObject = {
@@ -2515,13 +2564,13 @@ export function NotebookView({
         x: Math.round(center.x - width / 2),
         y,
         z: ++z,
-        media: mp,
+        media: img.key,
         width,
         height,
       };
       placed = placeNew(placed, obj, obj.x + width / 2, obj.y + height / 2, box);
     });
-    noteChanged({ ...n, media_b64: media, doc: { ...n.doc, canvas: { ...n.doc.canvas, objects: placed } } });
+    noteChanged({ ...latest, media, doc: { ...latest.doc, canvas: { ...latest.doc.canvas, objects: placed } } });
   };
 
   const insertGif = async (hit: GifHit) => {
@@ -2530,74 +2579,73 @@ export function NotebookView({
     if (!n) return;
     onToast("Adding GIF…");
     try {
-      const { b64 } = await api.gifFetch(hit.url);
-      const natural = hit.w > 0 && hit.h > 0 ? { width: hit.w, height: hit.h } : await imageSize(b64);
+      const gif = await api.gifFetch(hit.url);
+      const natural = hit.w > 0 && hit.h > 0 ? { width: hit.w, height: hit.h } : await imageSizeOf(mediaUrl(gif.key));
       const { width, height } = fitImage(natural.width || 240, natural.height || 180);
       const latest = noteRef.current;
       if (!latest) return;
       snapshot("insert-image");
       const center = viewRef.current?.center() ?? { x: 360, y: 300 };
       const z = latest.doc.canvas.objects.reduce((m, o) => Math.max(m, o.z), 0) + 1;
-      const media = { ...latest.media_b64 };
-      const ext = imageMime(b64) === "image/webp" ? "webp" : "gif";
-      const mp = `media/${newId("m").slice(2)}.${ext}`;
-      media[mp] = b64;
       const obj: ImageObject = {
         type: "image",
         id: newId("i"),
         x: Math.round(center.x - width / 2),
         y: Math.round(center.y - height / 2),
         z,
-        media: mp,
+        media: gif.key,
         width,
         height,
       };
       const box = (o: (typeof latest.doc.canvas.objects)[number]) => objectBBox(o, heightsRef.current);
       const placed = placeNew(latest.doc.canvas.objects, obj, obj.x + width / 2, obj.y + height / 2, box);
-      noteChanged({ ...latest, media_b64: media, doc: { ...latest.doc, canvas: { ...latest.doc.canvas, objects: placed } } });
+      noteChanged({
+        ...latest,
+        media: { ...latest.media, [gif.key]: infoOf(gif) },
+        doc: { ...latest.doc, canvas: { ...latest.doc.canvas, objects: placed } },
+      });
     } catch (e) {
       const text = (e instanceof Error ? e.message : typeof e === "string" ? e : "").trim();
       onToast(text || "Couldn't add that GIF.");
     }
   };
 
-  const insertPdfs = async () => {
-    const n = noteRef.current;
-    if (!n) return;
-    const files = await pickLocalPdf();
-    if (!files.length) return;
-    onToast(files.length > 1 ? "Reading PDFs…" : "Reading PDF…");
-    const center = viewRef.current?.center() ?? { x: 360, y: 200 };
-    const made: { b64: string; aspects: number[] }[] = [];
-    for (const file of files) {
+  /** Page shapes of imported PDFs; ones pdf.js can't read are reported and left out. */
+  const withAspects = async (files: Imported[]): Promise<PlacedPdf[]> => {
+    const out: PlacedPdf[] = [];
+    for (const f of files) {
       try {
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        const aspects = await pdfAspects(bytes.slice());
-        made.push({ b64: bytesToB64(bytes), aspects });
+        out.push({ ...f, aspects: await pdfAspects(f.key, f.size) });
       } catch {
-        onToast(`Couldn't read ${file.name}`);
+        onToast(`Couldn't read ${f.name || "that PDF"}`);
       }
     }
+    return out;
+  };
+
+  const insertPdfs = async () => {
+    if (!noteRef.current) return;
+    const { items, failed } = await pickMedia("pdf", true);
+    for (const name of failed) onToast(`Couldn't read ${name}`);
+    if (!items.length) return;
+    onToast(items.length > 1 ? "Reading PDFs…" : "Reading PDF…");
+    const center = viewRef.current?.center() ?? { x: 360, y: 200 };
+    const made = await withAspects(items);
     const latest = noteRef.current;
     if (!latest || !made.length) return;
     commitPdfs(latest, made, center);
   };
 
-  const commitPdfs = (
-    latest: NotePayload,
-    made: { b64: string; aspects: number[] }[],
-    center: { x: number; y: number },
-  ) => {
+  const commitPdfs = (latest: NotePayload, made: PlacedPdf[], center: { x: number; y: number }) => {
     snapshot("insert-pdf");
     const floor = latest.doc.canvas.objects.reduce((m, o) => Math.min(m, o.z), 0);
     let z = floor - made.length;
     let placed = latest.doc.canvas.objects;
-    const media = { ...latest.media_b64 };
+    const media = { ...latest.media };
     const box = (o: (typeof placed)[number]) => objectBBox(o, heightsRef.current);
     let y = center.y;
     for (const file of made) {
-      const mp = `media/${newId("m").slice(2)}.pdf`;
-      media[mp] = file.b64;
+      media[file.key] = infoOf(file);
       const pageWidth = 620;
       const obj: PdfObject = {
         type: "pdf",
@@ -2605,7 +2653,7 @@ export function NotebookView({
         x: Math.round(center.x - pageWidth / 2),
         y: Math.round(y),
         z: ++z,
-        media: mp,
+        media: file.key,
         pages: file.aspects.map((_, i) => i + 1),
         aspects: file.aspects,
         layout: "stack",
@@ -2616,39 +2664,15 @@ export function NotebookView({
       placed = placeNew(placed, obj, obj.x + pageWidth / 2, obj.y + 8, box);
       y += pdfSize(obj).h + 40;
     }
-    noteChanged({
-      ...latest,
-      media_b64: media,
-      doc: { ...latest.doc, canvas: { ...latest.doc.canvas, objects: placed } },
-    });
-  };
-
-  const insertPdfsFromPaths = async (paths: string[]) => {
-    const n = noteRef.current;
-    if (!n || !paths.length) return;
-    onToast(paths.length > 1 ? "Reading PDFs…" : "Reading PDF…");
-    const made: { b64: string; aspects: number[] }[] = [];
-    for (const filePath of paths) {
-      try {
-        const b64 = await invoke<string>("moodle_read_pdf", { path: filePath });
-        const bytes = b64ToBytes(b64);
-        const aspects = await pdfAspects(bytes.slice());
-        made.push({ b64, aspects });
-      } catch {
-        onToast(`Couldn't read ${filePath.split(/[\\/]/).pop() || "PDF"}`);
-      }
-    }
-    const latest = noteRef.current;
-    if (!latest || !made.length) return;
-    commitPdfs(latest, made, insertAt());
+    noteChanged({ ...latest, media, doc: { ...latest.doc, canvas: { ...latest.doc.canvas, objects: placed } } });
   };
 
   /** Where a Moodle file opened with a click lands. Dragged files go through the drag session instead. */
   const insertAt = () => viewRef.current?.center() ?? { x: 360, y: 240 };
 
-  const placePreparedPdf = (b64: string, media: string, aspects: number[], origin: { x: number; y: number }) => {
+  const placePreparedPdf = (file: PlacedPdf, origin: { x: number; y: number }) => {
     const latest = noteRef.current;
-    if (!latest || !aspects.length) return;
+    if (!latest || !file.aspects.length) return;
     snapshot("insert-pdf");
     const pageWidth = 620;
     const floor = latest.doc.canvas.objects.reduce((m, o) => Math.min(m, o.z), 0);
@@ -2658,9 +2682,9 @@ export function NotebookView({
       x: origin.x,
       y: origin.y,
       z: floor - 1,
-      media,
-      pages: aspects.map((_, i) => i + 1),
-      aspects,
+      media: file.key,
+      pages: file.aspects.map((_, i) => i + 1),
+      aspects: file.aspects,
       layout: "stack",
       pageWidth,
       gap: 14,
@@ -2675,7 +2699,7 @@ export function NotebookView({
     );
     noteChanged({
       ...latest,
-      media_b64: { ...latest.media_b64, [media]: b64 },
+      media: { ...latest.media, [file.key]: infoOf(file) },
       doc: { ...latest.doc, canvas: { ...latest.doc.canvas, objects: placed } },
     });
   };
@@ -2698,7 +2722,7 @@ export function NotebookView({
     if (!origin) {
       setDragGhost(null);
     } else {
-      const aspects = ready?.aspects ?? Array.from({ length: session.pages }, () => session.aspect);
+      const aspects = ready?.file.aspects ?? Array.from({ length: session.pages }, () => session.aspect);
       setDragGhost({
         x: origin.x,
         y: origin.y,
@@ -2713,11 +2737,9 @@ export function NotebookView({
       dragPrep.current = token;
       void (async () => {
         try {
-          const b64 = await invoke<string>("moodle_read_pdf", { path: file });
-          const media = `media/${newId("m").slice(2)}.pdf`;
-          const placed = await pdfPlacement(media, b64, pageWidth);
+          const placed = await pdfPlacement(file.key, file.size, pageWidth);
           if (moodleDragSnapshot()?.token !== token && dragLand.current?.token !== token) return;
-          dragReady.current = { token, b64, media, aspects: placed.aspects, preview: placed.preview };
+          dragReady.current = { token, file: { ...file, aspects: placed.aspects }, preview: placed.preview };
           pumpMoodleDrag();
         } catch {
           if (moodleDragSnapshot()?.token === token) {
@@ -2731,7 +2753,7 @@ export function NotebookView({
       dragPlaced.current.add(session.token);
       const land = { x: origin.x, y: origin.y };
       finishMoodleDrag(session.token);
-      placePreparedPdf(ready.b64, ready.media, ready.aspects, land);
+      placePreparedPdf(ready.file, land);
       setDragGhost(null);
     }
   };
@@ -2755,85 +2777,89 @@ export function NotebookView({
     };
     noteChanged({ ...n, doc: { ...n.doc, canvas: { ...n.doc.canvas, objects: [...n.doc.canvas.objects, g] } } });
   };
-  const insertFileFromPath = async (filePath: string) => {
-    const ext = (filePath.split(/[\\/]/).pop() || "").split(".").pop()?.toLowerCase() || "";
-    if (ext === "pdf") {
-      await insertPdfsFromPaths([filePath]);
-      return;
-    }
-    if (!["png", "jpg", "jpeg", "gif", "webp"].includes(ext)) {
-      await insertLocalPaths([filePath]);
-      return;
-    }
+  insertFileRef.current = (file) => void placeLocalFiles([file]);
+
+  /** A Markdown answer (from the Study pane) as a text window where the user is looking. */
+  const insertMarkdownRef = useRef<(md: string) => void>(() => {});
+  insertMarkdownRef.current = (md) => {
     const n = noteRef.current;
-    if (!n) {
-      onToast("Open a note to add this file.");
-      return;
-    }
-    try {
-      const b64 = await invoke<string>("moodle_read_pdf", { path: filePath });
-      const natural = await imageSize(b64);
-      const fitted = fitImage(natural.width, natural.height);
-      snapshot("insert-image");
-      const latest = noteRef.current;
-      if (!latest) return;
-      const center = insertAt();
-      const z = latest.doc.canvas.objects.reduce((m, o) => Math.max(m, o.z), 0) + 1;
-      const media = { ...latest.media_b64 };
-      const mp = `media/${newId("m").slice(2)}.${ext === "jpeg" ? "jpg" : ext}`;
-      media[mp] = b64;
-      const obj: ImageObject = {
-        type: "image",
-        id: newId("i"),
-        x: Math.round(center.x - fitted.width / 2),
-        y: Math.round(center.y - fitted.height / 2),
-        z,
-        media: mp,
-        width: fitted.width,
-        height: fitted.height,
-      };
-      const placed = placeNew(
-        latest.doc.canvas.objects,
-        obj,
-        obj.x + fitted.width / 2,
-        obj.y + fitted.height / 2,
-        (o) => objectBBox(o, heightsRef.current),
-      );
-      noteChanged({ ...latest, media_b64: media, doc: { ...latest.doc, canvas: { ...latest.doc.canvas, objects: placed } } });
-    } catch {
-      onToast(`Couldn't read ${filePath.split(/[\\/]/).pop() || "file"}`);
-    }
+    if (!n || !md.trim()) return;
+    snapshot("markdown");
+    const z = n.doc.canvas.objects.reduce((m, o) => Math.max(m, o.z), 0) + 1;
+    const width = 420;
+    const c = viewRef.current?.center() ?? { x: 240, y: 160 };
+    const t: TextObject = { type: "text", id: newId("t"), x: Math.round(c.x - width / 2), y: Math.round(c.y - 80), z, width, blocks: markdownBlocks(md) };
+    noteChanged({ ...n, doc: { ...n.doc, canvas: { ...n.doc.canvas, objects: [...n.doc.canvas.objects, t] } } });
   };
-  insertPdfRef.current = (paths) => {
-    for (const filePath of paths) void insertFileFromPath(filePath);
-  };
+  useEffect(() => {
+    const onMedia = (e: Event) => insertFileRef.current((e as CustomEvent<Imported>).detail);
+    window.addEventListener("pl:insert-media", onMedia);
+    return () => window.removeEventListener("pl:insert-media", onMedia);
+  }, []);
+  useEffect(() => {
+    const on = (e: Event) => insertMarkdownRef.current(String((e as CustomEvent<string>).detail ?? ""));
+    window.addEventListener("pl:insert-markdown", on);
+    return () => window.removeEventListener("pl:insert-markdown", on);
+  }, []);
+  useEffect(() => {
+    const on = (e: Event) => {
+      const detail = (e as CustomEvent<{ title: string; done: (ok: boolean) => void }>).detail;
+      const file = citedPdfName(detail?.title ?? "");
+      const pdf = noteRef.current?.doc.canvas.objects.find((o) => o.type === "pdf" && mediaFile(o.media) === file);
+      if (pdf && viewRef.current) viewRef.current.focus(pdf.id);
+      detail?.done(!!pdf && !!viewRef.current);
+    };
+    window.addEventListener("pl:show-cited", on);
+    return () => window.removeEventListener("pl:show-cited", on);
+  }, []);
+  useEffect(() => {
+    // A search hit on a lecture PDF: bring that PDF into view.
+    const on = (e: Event) => {
+      const detail = (e as CustomEvent<{ key: string; done: (ok: boolean) => void }>).detail;
+      const pdf = noteRef.current?.doc.canvas.objects.find((o) => o.type === "pdf" && o.media === detail?.key);
+      if (pdf && viewRef.current) viewRef.current.focus(pdf.id);
+      detail?.done(!!pdf && !!viewRef.current);
+    };
+    window.addEventListener("pl:show-pdf", on);
+    return () => window.removeEventListener("pl:show-pdf", on);
+  }, []);
+  const placeFileRef = useRef<(file: Imported, notePath: string) => Promise<"saved" | "other" | "booting">>(async () => "other");
+  useEffect(() => {
+    const on = (e: Event) => {
+      const detail = (e as CustomEvent<{ file: Imported; notePath: string; done: (answer: "saved" | "other" | "booting") => void }>).detail;
+      if (!detail) return;
+      void placeFileRef.current(detail.file, detail.notePath).then((ok) => detail.done(ok));
+    };
+    window.addEventListener("pl:place-file", on);
+    return () => window.removeEventListener("pl:place-file", on);
+  }, []);
 
   /** Files picked, dropped or pasted: pictures and PDFs as usual, anything else as a file chip. */
-  const placeLocalFiles = async (picked: { name: string; size: number; b64: string }[], at?: { x: number; y: number }) => {
+  const placeLocalFiles = async (picked: Imported[], at?: { x: number; y: number }) => {
     if (!picked.length) return;
     if (!noteRef.current) {
       onToast(messages.fileOpenNoteFirst);
       return;
     }
     const origin = at ?? insertAt();
-    const pdfs: { b64: string; aspects: number[] }[] = [];
-    const made: { obj: ImageObject | FileObject; b64: string; cx: number; cy: number }[] = [];
+    const pdfs: PlacedPdf[] = [];
+    const made: { obj: ImageObject | FileObject; file: Imported; cx: number; cy: number }[] = [];
     let picW = 0;
     let picY = 0;
     let chipY = origin.y - FILE_CHIP_H / 2;
     for (const f of picked) {
       const ext = fileExt(f.name);
-      if (ext === "pdf") {
+      if (f.mime === "application/pdf" || ext === "pdf") {
         try {
-          pdfs.push({ b64: f.b64, aspects: await pdfAspects(b64ToBytes(f.b64)) });
+          pdfs.push({ ...f, aspects: await pdfAspects(f.key, f.size) });
           continue;
         } catch {
           // A PDF the viewer can't read is still kept, as a file.
         }
       }
-      if (IMAGE_EXTS.includes(ext)) {
+      if (IMAGE_EXTS.includes(ext) || /^image\/(png|jpeg|gif|webp|bmp)$/.test(f.mime)) {
         try {
-          const natural = await imageSize(f.b64);
+          const natural = await imageSizeOf(mediaUrl(f.key));
           // Several pictures stack like PDF pages: the first one's width, one under the other.
           const fit = fitImage(natural.width, natural.height);
           if (!picW) {
@@ -2845,25 +2871,16 @@ export function NotebookView({
           const x = Math.round(origin.x - width / 2);
           const y = Math.round(picY);
           picY += height + 14;
-          const obj: ImageObject = {
-            type: "image",
-            id: newId("i"),
-            x,
-            y,
-            z: 0,
-            media: `media/${newId("m").slice(2)}.${ext === "jpeg" ? "jpg" : ext}`,
-            width,
-            height,
-          };
-          made.push({ obj, b64: f.b64, cx: x + width / 2, cy: y + height / 2 });
+          const obj: ImageObject = { type: "image", id: newId("i"), x, y, z: 0, media: f.key, width, height };
+          made.push({ obj, file: f, cx: x + width / 2, cy: y + height / 2 });
           continue;
         } catch {
           // Not a picture the editor can show: keep it as a file.
         }
       }
-      const obj = makeFileObject(f.name, f.size, origin.x, chipY, 0);
+      const obj = makeFileObject(f.key, f.name, f.size, origin.x, chipY, 0);
       chipY += FILE_CHIP_H + 10;
-      made.push({ obj, b64: f.b64, cx: obj.x + obj.width / 2, cy: obj.y + FILE_CHIP_H / 2 });
+      made.push({ obj, file: f, cx: obj.x + obj.width / 2, cy: obj.y + FILE_CHIP_H / 2 });
     }
     const latest = noteRef.current;
     if (!latest) return;
@@ -2871,17 +2888,32 @@ export function NotebookView({
     if (made.length) {
       if (!pdfs.length) snapshot("insert-file");
       let z = latest.doc.canvas.objects.reduce((m, o) => Math.max(m, o.z), 0);
-      const media = { ...latest.media_b64 };
+      const media = { ...latest.media };
       let placed = latest.doc.canvas.objects;
       for (const m of made) {
         const obj: CanvasObject = { ...m.obj, z: ++z };
-        media[m.obj.media] = m.b64;
+        media[m.file.key] = infoOf(m.file);
         placed = placeNew(placed, obj, m.cx, m.cy, (o) => objectBBox(o, heightsRef.current));
       }
-      next = { ...latest, media_b64: media, doc: { ...latest.doc, canvas: { ...latest.doc.canvas, objects: placed } } };
+      next = { ...latest, media, doc: { ...latest.doc, canvas: { ...latest.doc.canvas, objects: placed } } };
     }
     if (pdfs.length) commitPdfs(next, pdfs, { x: origin.x, y: made.length ? chipY + 20 : origin.y });
     else if (made.length) noteChanged(next);
+  };
+  placeFileRef.current = (file, notePath) => {
+    const n = noteRef.current;
+    const same = (a: string, b: string) => a.replace(/\//g, "\\").toLowerCase() === b.replace(/\//g, "\\").toLowerCase();
+    const has = () => !!noteRef.current?.doc.canvas.objects.some((o) => "media" in o && o.media === file.key);
+    if (!n) return Promise.resolve("booting");
+    if (!same(n.path, notePath)) return Promise.resolve("other");
+    if (n.read_only) return Promise.resolve("booting");
+    if (has() && !dirtyRef.current) return Promise.resolve("saved");
+    // Answer before the save, so a slow write is not mistaken for "this note is closed".
+    void (async () => {
+      if (!has()) await placeLocalFiles([file]);
+      await flushSave();
+    })();
+    return Promise.resolve("booting");
   };
   const insertLocalPaths = async (paths: string[], at?: { x: number; y: number }) => {
     if (!paths.length) return;
@@ -2890,10 +2922,10 @@ export function NotebookView({
       return;
     }
     if (expired) return;
-    const read: { name: string; size: number; b64: string }[] = [];
+    const read: Imported[] = [];
     for (const p of paths) {
       try {
-        read.push(await api.readLocalFile(p));
+        read.push(await importMedia(p));
       } catch (err) {
         onToast(messages.fileReadError(p.split(/[\\/]/).pop() || p, String(err)));
       }
@@ -2908,13 +2940,19 @@ export function NotebookView({
   };
   const pasteFiles = async (files: File[]) => {
     if (expired) return;
-    const read: { name: string; size: number; b64: string }[] = [];
+    const read: Imported[] = [];
     for (const f of files) {
       if (f.size > FILE_MAX_BYTES) {
         onToast(messages.fileReadError(f.name, "file-too-large"));
         continue;
       }
-      read.push({ name: f.name || "file", size: f.size, b64: bytesToB64(new Uint8Array(await f.arrayBuffer())) });
+      try {
+        const name = f.name || "file";
+        const stored = await putMedia(new Uint8Array(await f.arrayBuffer()), fileExt(name) || "bin");
+        read.push({ ...stored, name });
+      } catch (err) {
+        onToast(messages.fileReadError(f.name || "file", String(err)));
+      }
     }
     await placeLocalFiles(read);
   };
@@ -2924,7 +2962,7 @@ export function NotebookView({
     if (!cur0) return;
     const p = await api.addTodayTitle(cur0.path, format);
     const n = await api.loadNote(p);
-    setNote((cur) => (cur ? { ...n, doc: cur.doc, media_b64: cur.media_b64 } : n));
+    setNote((cur) => (cur ? { ...n, doc: cur.doc, media: cur.media } : n));
     // A file name can't end in spaces, so the gap lives only in the field, with the cursor after it.
     const draft = n.display_title + TODAY_GAP;
     setTitleDraft(draft);
@@ -3167,62 +3205,187 @@ export function NotebookView({
   };
 
   /* ── export ── */
+  const exportFolder = () => exportDirRef.current || settingsRef.current.last_export_dir || "";
+  const rememberExportDir = (dir: string) => {
+    if (!dir) return;
+    exportDirRef.current = dir;
+    if (mode === "notebook") {
+      setUi((u) => {
+        const next = { ...u, last_export_dir: dir };
+        void api.setNotebookUi(path, next).catch((e) => onToast(String(e)));
+        return next;
+      });
+    }
+    if (settingsRef.current.last_export_dir !== dir) patchSettings({ last_export_dir: dir });
+  };
+
   const runExport = async (
     paths: string[],
     format: string,
-    opts: { pageNumbers: boolean; headers: Record<string, string> | null; exportDate: boolean; geometry: boolean; separate?: boolean },
+    opts: ExportChoices & { dest: string },
   ) => {
     const ext = format === "pdf" ? "pdf" : "md";
+    const stemOf = (p: string) => p.replace(/^.*[\\/]/, "").replace(/\.note$/i, "") || "note";
+    const job = `export-${Date.now()}`;
+    /** The file to write: the dialog's path, or a numbered one when that name is taken and the user keeps both. */
+    const chooseFile = async (want: string): Promise<string | null> => {
+      if (!(await api.pathsExist([want])).length) return want;
+      return new Promise((resolve) => {
+        const base = want.replace(/\.[^.\\/]+$/, "");
+        const keepBoth = async () => {
+          for (let n = 2; n < 200; n++) {
+            const candidate = `${base} (${n}).${ext}`;
+            if (!(await api.pathsExist([candidate])).length) return resolve(candidate);
+          }
+          resolve(null);
+        };
+        setConfirm({
+          title: "A file already exists",
+          message: `${want.replace(/^.*[\\/]/, "")} is already there. Keep both adds a number. Replace overwrites it.`,
+          okLabel: "Keep both",
+          altLabel: "Replace",
+          onOk: () => void keepBoth(),
+          onAlt: () => resolve(want),
+        });
+      });
+    };
+    const cancelled = (e: unknown) => String(e).toLowerCase().includes("export cancelled");
+    const reveal = (dest: string) => () => void api.revealPath(dest).catch(() => {});
+    const done = (dest: string, detail: string, single = true) => {
+      finish(job, {
+        detail,
+        open: reveal(dest),
+        ...(single ? { also: { label: "Open", run: () => void api.openExported(dest).catch(() => {}) } } : {}),
+      });
+      onToast(`Exported ${dest}`);
+    };
+    const noteArgs = (notePath: string, dest: string) => ({
+      notePath,
+      dest,
+      format,
+      pageNumbers: opts.pageNumbers,
+      titleHeader: opts.headers?.[notePath] ?? null,
+      exportDate: opts.exportDate,
+      geometryBlock: opts.geometry,
+    });
+    const stopExport = () => {
+      void api.cancelExport().catch(() => {});
+    };
     try {
-      const open = noteRef.current;
-      if (open && dirtyRef.current && paths.includes(open.path)) await save();
+      const openNote = noteRef.current;
+      if (openNote && dirtyRef.current && paths.includes(openNote.path)) await save();
       if (paths.length === 1) {
-        const stem = paths[0].replace(/^.*[\\/]/, "").replace(/\.note$/i, "");
-        const dest = await saveDialog({
-          defaultPath: `${stem}.${ext}`,
-          filters: [{ name: ext.toUpperCase(), extensions: [ext.split(".").pop()!] }],
-        });
+        const stem = stemOf(paths[0]);
+        const dest = await chooseFile(opts.dest);
         if (!dest) return;
-        await api.exportNote({
-          notePath: paths[0],
-          dest,
-          format,
-          pageNumbers: opts.pageNumbers,
-          titleHeader: opts.headers?.[paths[0]] ?? null,
-          exportDate: opts.exportDate,
-          geometryBlock: opts.geometry,
-        });
-        onToast(`Exported ${dest}`);
+        rememberExportDir(parentDir(dest));
+        track(job, { kind: "export", title: `Export · ${stem}`, cancel: stopExport });
+        await api.exportNote(noteArgs(paths[0], dest));
+        done(dest, "Show in folder");
       } else if (opts.separate) {
-        const { open } = await import("@tauri-apps/plugin-dialog");
-        const dir = await open({ directory: true });
-        if (!dir || Array.isArray(dir)) return;
+        const dir = opts.dest;
+        if (!dir) return;
+        rememberExportDir(dir);
         const used = new Set<string>();
-        for (const p of paths) {
-          let stem = p.replace(/^.*[\\/]/, "").replace(/\.note$/i, "") || "note";
+        const rows = paths.map((notePath) => {
+          const stem = stemOf(notePath);
           let name = stem;
           let n = 2;
           while (used.has(name.toLowerCase())) name = `${stem} (${n++})`;
           used.add(name.toLowerCase());
-          await api.exportNote({
-            notePath: p,
-            dest: `${dir}\\${name}.${ext}`,
-            format,
-            pageNumbers: opts.pageNumbers,
-            titleHeader: opts.headers?.[p] ?? null,
-            exportDate: opts.exportDate,
-            geometryBlock: opts.geometry,
-          });
-        }
-        onToast(`Exported ${paths.length} files`);
-      } else {
-        // Multi-select → one merged file; note list bottom→top (oldest first on Created ↓).
-        const notebookName = info?.name?.replace(/[<>:"/\\|?*]/g, "").trim() || "notes";
-        const dest = await saveDialog({
-          defaultPath: `${notebookName}.${ext}`,
-          filters: [{ name: ext.toUpperCase(), extensions: [ext.split(".").pop()!] }],
+          return { notePath, stem, dest: joinPath(dir, `${name}.${ext}`) };
         });
+        const writeSeparate = async (finalRows: typeof rows) => {
+          const stop = { v: false };
+          track(job, {
+            kind: "export",
+            title: `Export · ${paths.length} notes`,
+            detail: `0 / ${finalRows.length}`,
+            progress: 0,
+            cancel: () => {
+              stop.v = true;
+              stopExport();
+            },
+          });
+          const failed: string[] = [];
+          let first = "";
+          let stopped = false;
+          for (const [i, row] of finalRows.entries()) {
+            if (stop.v) {
+              stopped = true;
+              break;
+            }
+            try {
+              await api.exportNote(noteArgs(row.notePath, row.dest));
+              first ||= row.dest;
+            } catch (e) {
+              if (cancelled(e)) {
+                stopped = true;
+                break;
+              }
+              failed.push(`${row.stem}: ${e}`);
+            }
+            update(job, { detail: `${i + 1} / ${finalRows.length}`, progress: (i + 1) / finalRows.length });
+          }
+          if (stopped) {
+            finish(job, { detail: "Cancelled", ...(first ? { open: reveal(first) } : {}) });
+            return;
+          }
+          const ok = finalRows.length - failed.length;
+          if (!failed.length) done(first, `${ok} files · Show in folder`, false);
+          else {
+            fail(job, `${ok} exported, ${failed.length} failed: ${failed.join("; ")}`, first ? reveal(first) : undefined);
+            onToast(`${ok} exported, ${failed.length} failed`);
+          }
+        };
+        const existing = await api.pathsExist(rows.map((r) => r.dest));
+        if (existing.length) {
+          const exist = new Set(existing.map((p) => p.toLowerCase()));
+          const names = existing.map((p) => p.replace(/^.*[\\/]/, "")).slice(0, 3);
+          const extra = existing.length > 3 ? ` and ${existing.length - 3} more` : "";
+          const keepBoth = () => {
+            const taken = new Set(rows.map((r) => r.dest.toLowerCase()));
+            return rows.map((r) => {
+              if (!exist.has(r.dest.toLowerCase())) return r;
+              taken.delete(r.dest.toLowerCase());
+              let n = 2;
+              let dest = "";
+              do {
+                dest = joinPath(dir, `${r.stem} (${n++}).${ext}`);
+              } while (taken.has(dest.toLowerCase()) || exist.has(dest.toLowerCase()));
+              taken.add(dest.toLowerCase());
+              return { ...r, dest };
+            });
+          };
+          setConfirm({
+            title: existing.length === 1 ? "A file already exists" : `${existing.length} files already exist`,
+            message: `${names.join(", ")}${extra}. Keep both adds a number. Replace overwrites them.`,
+            okLabel: "Keep both",
+            altLabel: "Replace",
+            onOk: () => void writeSeparate(keepBoth()).catch((e) => {
+              if (cancelled(e)) finish(job, { detail: "Cancelled" });
+              else {
+                fail(job, String(e));
+                onToast(`Export failed: ${e}`);
+              }
+            }),
+            onAlt: () => void writeSeparate(rows).catch((e) => {
+              if (cancelled(e)) finish(job, { detail: "Cancelled" });
+              else {
+                fail(job, String(e));
+                onToast(`Export failed: ${e}`);
+              }
+            }),
+          });
+          return;
+        }
+        await writeSeparate(rows);
+      } else {
+        // Multi-select → one merged file, in the note list's order.
+        const dest = await chooseFile(opts.dest);
         if (!dest) return;
+        rememberExportDir(parentDir(dest));
+        track(job, { kind: "export", title: `Export · ${paths.length} notes`, cancel: stopExport });
         await api.exportNotesMerged({
           notePaths: paths,
           dest,
@@ -3232,9 +3395,14 @@ export function NotebookView({
           exportDate: opts.exportDate,
           geometryBlock: opts.geometry,
         });
-        onToast(`Exported ${dest}`);
+        done(dest, "Show in folder");
       }
     } catch (e) {
+      if (cancelled(e)) {
+        finish(job, { detail: "Cancelled" });
+        return;
+      }
+      fail(job, String(e));
       onToast(`Export failed: ${e}`);
     }
   };
@@ -3391,10 +3559,10 @@ export function NotebookView({
   const pumpDragRef = useRef(pumpMoodleDrag);
   pumpDragRef.current = pumpMoodleDrag;
   useEffect(() => {
-    setMoodlePdfInserter((pdfPath) => void insertPdfRef.current([pdfPath]));
+    setMoodleFileInserter((file) => insertFileRef.current(file));
     const offDrag = subscribeMoodleDrag(() => pumpDragRef.current());
     return () => {
-      setMoodlePdfInserter(null);
+      setMoodleFileInserter(null);
       offDrag();
     };
   }, []);
@@ -3563,6 +3731,9 @@ export function NotebookView({
           </button>
         </div>
         <div className="spacer" />
+        {/* The tools on the right stay together: when the column is too narrow they move to a
+            second row as one block, never past the column's edge. */}
+        <div className="nb-head-end">
         <QuickAskField onAsk={onQuickAsk} onCalc={onCalc} onAnalyze={onAnalyze} disabled={expired} />
 <button
           className="btn outline"
@@ -3572,7 +3743,7 @@ export function NotebookView({
           disabled={expired}
           onClick={(e) => openStudyMenu({ anchor: e.currentTarget.getBoundingClientRect() })}
         >
-          <IcAsk size={15} /> Study
+          <IcAsk size={15} /> <span className="tb-label">Study</span>
         </button>
         {(showMoodle || tourAt === "nb-moodle") && (
           <button
@@ -3596,6 +3767,7 @@ export function NotebookView({
         <button className="btn icon" title="Settings" aria-label="Settings" onClick={onOpenSettings}>
           <IcSettings size={16} />
         </button>
+        </div>
       </div>
 
       {expired && <div className="expiry-banner">{messages.expiredBanner}</div>}
@@ -5031,6 +5203,16 @@ export function NotebookView({
             if (t !== "select") setOpenRibbons((prev) => (prev.has("Draw") ? prev : new Set<Ribbon>(["Draw"])));
             setWheel(null);
           }}
+          onAction={(a) => {
+            if (a === "delete") {
+              // The same as pressing Delete: what is selected goes (locked objects stay).
+              setWheel(null);
+              window.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true, cancelable: true }));
+            } else {
+              // Size steps keep the wheel open so it can be pressed again.
+              noteActionRef.current?.(a);
+            }
+          }}
           onCenter={() => {
             const fresh = performance.now() - wheel.at < 550;
             const at = { x: wheel.x, y: wheel.y - 8 };
@@ -5148,6 +5330,12 @@ export function NotebookView({
           multi={exportOpts.multi}
           notes={sortedNotes}
           settings={settings}
+          folder={exportFolder()}
+          defaultName={
+            exportOpts.paths.length === 1
+              ? exportOpts.paths[0].replace(/^.*[\\/]/, "").replace(/\.note$/i, "") || "note"
+              : info?.name?.replace(/[<>:"/\\|?*]/g, "").trim() || "notes"
+          }
           onClose={() => setExportOpts(null)}
           onExport={(format, opts) => {
             const paths = exportOpts.paths;
@@ -5225,7 +5413,7 @@ export function NotebookView({
         notebookPath={path}
         notebookName={info?.name ?? title}
         preservePage={moodlePreserve}
-        onInsertPdf={(filePath) => void insertFileFromPath(filePath)}
+        onInsertFile={(file) => insertFileRef.current(file)}
         onClose={() => setMoodleOpen(false)}
         onFloat={() => {
           setMoodleOpen(false);
@@ -6067,218 +6255,45 @@ function ColorControl({
   );
 }
 
-/* ─── static render for pages you are not editing ─────────────────────── */
-
-/** What one export page draws when PDF pages and notes are paged apart (Rust `PageFilter`):
- *  these objects (not PDFs) and these PDF pages (canvas x, y, w, h). */
-type PageOnly = { ids: Set<string>; pdfSlots: [number, number, number, number][] };
-
-function LazyPdfStatic({
-  note,
-  view,
-  scale,
-  originX,
-  originY,
-  only,
-  onActivate,
-}: {
-  note: NotePayload;
-  view: PdfCanvasView;
-  scale: number;
-  originX: number;
-  originY: number;
-  only: PageOnly | null;
-  onActivate: () => void;
-}) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [near, setNear] = useState(false);
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const root = el.closest(".pdf-scroll");
-    const io = new IntersectionObserver(
-      ([entry]) => setNear(entry.isIntersecting),
-      { root: root instanceof Element ? root : null, rootMargin: "800px 0px" },
-    );
-    io.observe(el);
-    return () => io.disconnect();
-  }, []);
-  return (
-    <div className="pdf-static" ref={ref} onPointerDown={onActivate}>
-      {near && (
-        <div
-          style={{
-            position: "absolute",
-            transformOrigin: "0 0",
-            transform: `scale(${scale}) translate(${-originX}px, ${-originY}px)`,
-          }}
-        >
-          <PdfStatic note={note} view={view} only={only} />
-        </div>
-      )}
-    </div>
-  );
-}
-
-function PdfStatic({ note, view, only }: { note: NotePayload; view: PdfCanvasView; only: PageOnly | null }) {
-  const hidden = collapsedIds(note.doc.canvas.objects);
-  // PDFs show only this page's PDF pages: clip them to those rectangles (canvas px).
-  const slotClip = only?.pdfSlots.length
-    ? `path('${only.pdfSlots.map(([x, y, w, h]) => `M${x} ${y}H${x + w}V${y + h}H${x}Z`).join("")}')`
-    : null;
-  return (
-    <>
-      {[...note.doc.canvas.objects]
-        .sort((a, b) => (a.type === "pdf" ? 0 : 1) - (b.type === "pdf" ? 0 : 1) || a.z - b.z)
-        .map((o) => {
-          if (hidden.has(o.id)) return null;
-          if (only && o.type !== "pdf" && !only.ids.has(o.id)) return null;
-          if (only && o.type === "pdf" && !slotClip) return null;
-          if (o.type === "text") {
-            return (
-              <div
-                key={o.id}
-                className="content"
-                style={{
-                  position: "absolute",
-                  left: o.x,
-                  top: o.y,
-                  width: o.width,
-                  zIndex: 2 + o.z,
-                  fontSize: "11pt",
-                  lineHeight: 1.5,
-                }}
-                dangerouslySetInnerHTML={{ __html: blocksToHtml(o.blocks) }}
-              />
-            );
-          }
-          if (o.type === "image") {
-            const src = note.media_b64[o.media];
-            return src ? (
-              isMotionBase64(src) ? (
-                <StillImage
-                  key={o.id}
-                  b64={src}
-                  style={{ position: "absolute", left: o.x, top: o.y, width: o.width, height: o.height, zIndex: 2 + o.z }}
-                />
-              ) : (
-              <img
-                key={o.id}
-                src={imageDataUrl(src)}
-                style={{ position: "absolute", left: o.x, top: o.y, width: o.width, height: o.height, zIndex: 2 + o.z }}
-                alt=""
-              />
-              )
-            ) : null;
-          }
-          if (o.type === "file") return <FileChip key={o.id} obj={o} selected={false} onPointerDown={() => {}} />;
-          if (o.type === "group") {
-            if (!o.collapsed) return null;
-            return (
-              <div key={o.id} className="fold-mark" style={{ position: "absolute", left: o.marker_x ?? o.x, top: o.marker_y ?? o.y, width: 28, height: 28, zIndex: 2 + o.z }}>
-                <FoldMark />
-              </div>
-            );
-          }
-          if (o.type === "pdf") {
-            const view_ = (
-              <PdfView
-                key={o.id}
-                obj={o}
-                b64={note.media_b64[o.media] ?? ""}
-                view={view}
-                active={false}
-                chosen={[]}
-                zoom={1}
-                onChoose={() => {}}
-                onLayout={() => {}}
-                onDrop={() => {}}
-                onSeparate={() => {}}
-                onMove={() => {}}
-                onResize={() => {}}
-                shiftHeld={false}
-                onToggleLock={() => {}}
-              />
-            );
-            return slotClip ? (
-              <div key={o.id} style={{ position: "absolute", left: 0, top: 0, width: 0, height: 0, clipPath: slotClip }}>
-                {view_}
-              </div>
-            ) : (
-              view_
-            );
-          }
-          const it = o.item;
-          return (
-              <svg
-                key={o.id}
-                className={it.kind === "stroke" && it.highlighter ? "hl" : undefined}
-                style={{
-                  position: "absolute",
-                  left: o.x,
-                  top: o.y,
-                  overflow: "visible",
-                  width: 1,
-                  height: 1,
-                  zIndex: 2 + o.z,
-                }}
-              >
-              {it.kind === "stroke" && (
-                <StrokeInk
-                  pts={it.points}
-                  parts={it.parts}
-                  width={it.width}
-                  color={it.color}
-                  hl={!!it.highlighter}
-                  pressure={it.pressure}
-                />
-              )}
-              {it.kind === "stroke" && it.highlighter && (
-                <HlBounds pts={[...it.points, ...(it.parts ?? []).flat()]} width={it.width} />
-              )}
-              {it.kind === "shape" && it.shape === "rect" && (
-                <rect width={it.w} height={it.h} fill={it.fill ?? "none"} stroke={it.color} strokeWidth={it.width} />
-              )}
-              {it.kind === "shape" && it.shape === "ellipse" && (
-                <ellipse cx={it.w / 2} cy={it.h / 2} rx={it.w / 2} ry={it.h / 2} fill={it.fill ?? "none"} stroke={it.color} strokeWidth={it.width} />
-              )}
-              {it.kind === "arrow" && (
-                <>
-                  <ArrowInk item={it} />
-                  {it.tail_style && it.tail_style !== "none" && (
-                    <polygon
-                      points={polyPoints(arrowHeadPolygon(it.c1, it.tail, it.width))}
-                      fill={it.color}
-                    />
-                  )}
-                </>
-              )}
-              {it.kind === "shape" && (it.shape === "triangle" || it.shape === "diamond") && (
-                <polygon
-                  points={
-                    it.shape === "triangle"
-                      ? `${it.w / 2},0 ${it.w},${it.h} 0,${it.h}`
-                      : `${it.w / 2},0 ${it.w},${it.h / 2} ${it.w / 2},${it.h} 0,${it.h / 2}`
-                  }
-                  fill={it.fill ?? "none"}
-                  stroke={it.color}
-                  strokeWidth={it.width}
-                />
-              )}
-            </svg>
-          );
-        })}
-    </>
-  );
-}
-
 /* ─── export options dialog ────────────────────────────────────────────── */
+
+type ExportChoices = {
+  pageNumbers: boolean;
+  headers: Record<string, string> | null;
+  exportDate: boolean;
+  geometry: boolean;
+  separate?: boolean;
+};
+
+const EXPORT_LAST_KEY = "pl.export.last";
+
+/** What the dialog was set to last time (format and the switches), so a second export is one click. */
+function lastExportChoices(): Partial<{ format: string; pageNumbers: boolean; exportDate: boolean; geometry: boolean; separate: boolean }> {
+  try {
+    return JSON.parse(localStorage.getItem(EXPORT_LAST_KEY) || "{}") ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function parentDir(file: string): string {
+  const i = Math.max(file.lastIndexOf("\\"), file.lastIndexOf("/"));
+  return i > 0 ? file.slice(0, i) : "";
+}
+
+function joinPath(dir: string, name: string): string {
+  if (!dir) return name;
+  const sep = dir.includes("/") && !dir.includes("\\") ? "/" : "\\";
+  return dir.endsWith("\\") || dir.endsWith("/") ? dir + name : dir + sep + name;
+}
 
 function ExportOptionsModal({
   paths,
   multi,
   notes,
   settings,
+  folder,
+  defaultName,
   onClose,
   onExport,
 }: {
@@ -6286,18 +6301,23 @@ function ExportOptionsModal({
   multi: boolean;
   notes: NoteListItem[];
   settings: Settings;
+  /** Where the last export went (this notebook, else anywhere); empty the first time. */
+  folder: string;
+  /** File name without extension: the note's, or the notebook's for several notes in one file. */
+  defaultName: string;
   onClose: () => void;
-  onExport: (
-    format: string,
-    opts: { pageNumbers: boolean; headers: Record<string, string> | null; exportDate: boolean; geometry: boolean; separate?: boolean },
-  ) => void;
+  onExport: (format: string, opts: ExportChoices & { dest: string }) => void;
 }) {
-  const [format, setFormat] = useState("pdf");
-  const [pageNumbers, setPageNumbers] = useState(settings.export_defaults.page_numbers);
-  const [exportDate, setExportDate] = useState(settings.export_defaults.export_date);
-  const [geometry, setGeometry] = useState(settings.export_defaults.geometry_block);
+  const last = useMemo(lastExportChoices, []);
+  const [format, setFormat] = useState(last.format === "md" ? "md" : "pdf");
+  const [pageNumbers, setPageNumbers] = useState(last.pageNumbers ?? settings.export_defaults.page_numbers);
+  const [exportDate, setExportDate] = useState(last.exportDate ?? settings.export_defaults.export_date);
+  const [geometry, setGeometry] = useState(last.geometry ?? settings.export_defaults.geometry_block);
   const [useHeaders, setUseHeaders] = useState(multi ? settings.export_defaults.title_headers : false);
-  const [separate, setSeparate] = useState(false);
+  const [separate, setSeparate] = useState(multi && !!last.separate);
+  const [headersOpen, setHeadersOpen] = useState(paths.length <= 5);
+  const [dir, setDir] = useState(folder);
+  const [name, setName] = useState(defaultName);
   const [headers, setHeaders] = useState<Record<string, string>>(() => {
     const h: Record<string, string> = {};
     for (const p of paths) {
@@ -6306,6 +6326,39 @@ function ExportOptionsModal({
     }
     return h;
   });
+
+  const ext = format === "pdf" ? "pdf" : "md";
+  const toFolder = multi && separate;
+  /** Where it will be written: a file, or a folder for one file per note. */
+  const target = toFolder ? dir : dir ? joinPath(dir, `${name}.${ext}`) : "";
+
+  /** The system dialogs stay: Change… opens them, and the choice comes back here. */
+  const change = async (): Promise<string> => {
+    if (toFolder) {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const picked = await open({ directory: true, ...(dir ? { defaultPath: dir } : {}) });
+      if (!picked || Array.isArray(picked)) return "";
+      setDir(picked);
+      return picked;
+    }
+    const file = await saveDialog({
+      defaultPath: dir ? joinPath(dir, `${name}.${ext}`) : `${name}.${ext}`,
+      filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
+    });
+    if (!file) return "";
+    const base = file.replace(/^.*[\\/]/, "").replace(/\.(pdf|md)$/i, "");
+    setDir(parentDir(file));
+    setName(base || name);
+    return joinPath(parentDir(file), `${base || name}.${ext}`);
+  };
+
+  const run = async () => {
+    // Nothing chosen yet (first export): ask once, then it is remembered.
+    const dest = target || (await change());
+    if (!dest) return;
+    localStorage.setItem(EXPORT_LAST_KEY, JSON.stringify({ format, pageNumbers, exportDate, geometry, separate }));
+    onExport(format, { pageNumbers, headers: useHeaders ? headers : null, exportDate, geometry, separate, dest });
+  };
 
   return (
     <Modal
@@ -6317,11 +6370,8 @@ function ExportOptionsModal({
           <button className="btn outline" onClick={onClose}>
             Cancel
           </button>
-          <button
-            className="btn primary"
-            onClick={() => onExport(format, { pageNumbers, headers: useHeaders ? headers : null, exportDate, geometry, separate })}
-          >
-            Export…
+          <button className="btn primary" onClick={() => void run()}>
+            {target ? "Export" : "Choose where…"}
           </button>
         </>
       }
@@ -6337,6 +6387,17 @@ function ExportOptionsModal({
               {label}
             </div>
           ))}
+        </div>
+      </div>
+      <div className="field">
+        <span>{toFolder ? "Save in" : "Save to"}</span>
+        <div className="export-dest">
+          <span className="export-dest-path" title={target}>
+            {target || "No folder yet"}
+          </span>
+          <button type="button" className="btn outline" onClick={() => void change()}>
+            Change…
+          </button>
         </div>
       </div>
       {multi && (
@@ -6367,7 +6428,12 @@ function ExportOptionsModal({
         <input type="checkbox" checked={useHeaders} onChange={(e) => setUseHeaders(e.target.checked)} />
         Title headers
       </label>
-      {useHeaders && (
+      {useHeaders && !headersOpen && (
+        <button type="button" className="btn outline" onClick={() => setHeadersOpen(true)}>
+          Edit headers…
+        </button>
+      )}
+      {useHeaders && headersOpen && (
         <div style={{ marginTop: 8 }}>
           {paths.map((p) => (
             <div key={p} className="header-edit-row">

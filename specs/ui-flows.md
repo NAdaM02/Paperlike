@@ -18,6 +18,11 @@ screen on every launch.
 
 ### 1.1 Top bar
 
+One row at every width: as it narrows, the button labels give way to their icons (below
+about 1120 px), then the Ctrl+K hint (960 px). The notebook
+header (§2.1) does the same: the title shortens first, then Study and PDF Preview lose their
+labels (1240 px), then the tabs tighten (1060 px) and the idle Quick question field narrows.
+
 Left side:
 
 **"Blank note"**
@@ -67,43 +72,79 @@ notebook on Home once a topic is typed.
 Opens the Claude / Gemini pane on the right ([`brief.md`](brief.md), "Asking
 beside the note"). On Home nothing is attached.
 
-### 1.2 Notebook grid
+### 1.2 Home layout (Orbit Home)
 
-- Responsive grid of tiles: cover image (or generic notebook glyph in an
-  auto-colored rounded rect derived from the name hash), name beneath, standalone
-  notes use a note glyph.
-- **Hover** ≥500 ms → tooltip card with the description from `.notebook_data`
-  (nothing if none). Standalone notes: shows full path.
-- **Left click** → open Notebook view (or standalone note view §4).
-- **Right click** (notebooks) → context menu:
-  1. Change name — inline rename on the tile; renames the folder on disk.
-  2. Change image — image file picker; runs the cover pipeline
-     ([`file-formats.md`](file-formats.md) §2.2).
-  3. Change description — small text popover, saves to `.notebook_data`.
-  4. ── separator ──
-  5. Remove from Home — removes the entry from `home.json` only. Never touches
-     disk. No confirmation needed (non-destructive).
-- Right click (standalone notes): Change name / ── / Remove from Home.
-- Missing-on-disk items (folder/file gone): tile grays out with a warning badge;
-  click offers "Locate…" (file picker) or "Remove from Home".
+Code: `src/HomeOrbit.tsx` (layout, gestures, animation), `src/homeLayout.ts` (pure layout,
+tested), data changes in `HomeView.tsx`.
 
-### 1.3 "Manage notebooks" (top-right button)
-
-Enters **manage mode** (button becomes "Done"):
-
-- Tiles jiggle-free but show a grab cursor; **drag & drop reorders** the grid; drop
-  target indicated with an insertion bar.
-- **Grouping, Android-style**: dropping a tile *onto* another (center 60% of the
-  tile as the hit zone — edges mean reorder) creates a **group** containing both.
-  Group tiles render a 2×2 mini-mosaic of member covers and a name (default
-  "Group", inline-renamable). Dropping further tiles onto a group adds them.
-- Clicking a group (in normal mode) opens a centered overlay sub-grid of its
-  members; members open on click. In manage mode, clicking a group opens the same
-  overlay where members can be dragged **out** (onto the dimmed background =
-  remove from group) or reordered. A group with one member left dissolves.
-- Groups are **Home-only** (owner decision): stored purely in `home.json`, no
-  filesystem effect.
-- Esc or "Done" exits manage mode; layout saves on every completed drop.
+- **Tiles**: cover image (or a notebook glyph on a colour from the name hash), name
+  beneath; standalone notes use a note glyph. Their size is not set by hand: Home uses
+  the largest that fits (up to 240 px).
+- **Groups are clusters**, always open in place: the tiles sit on a ring (more rings
+  past ten) around the group's name and count in the middle, clockwise from the top.
+  Nothing outlines a group; while something is dragged, groups get a faint background
+  and empty places a dashed outline.
+- **Folding**: click the name (or **Fold away**) → the tiles draw into the middle and
+  the group becomes a **planet**: up to five covers circling a small orb, with the same
+  name-and-count pill below. Click it and the tiles fly back out to their places. A pair
+  folds and opens together.
+- **Zones**: left · middle · right. Drag a cluster by its name (or a planet) to another
+  zone or place; it settles there and the others ease aside. Only the zone and the
+  order are stored, never positions, so Home fits any width. Loose notebooks and notes
+  sit in the middle.
+- **Fitting**: Home never scrolls. The layout comes from the Home area (a docked Ask or
+  Study pane narrows it); the tiles start at 240 px and shrink until it fits. On a landscape area the side groups always stay beside
+  each other with Continue between them; on a portrait one they may stack.
+- **Pairs**: right-click a group's name → **Pair with ‹group›** (and **Unpair**). A pair
+  always sits left and right with the same number of places on the same ring; where
+  one half has nothing, its place stays empty. When paired, courses whose names match
+  after dropping " – Exercise" / " – Tutorial" (`courseKey`, same rule as the Study
+  pane) share a place; after that the places are the owner's, and one rule holds: a
+  place is a course together with the one opposite it. Dropping a tile on another
+  place of its own half makes the two places trade, each with what is opposite it
+  (nothing else moves; the tile opposite the target is marked while dragging).
+  Dropping it on a place of the other half moves it opposite that place, trading with
+  whatever was there: this is how two courses with different names become partners.
+  A tile brought in from outside the pair fills an empty place, or gets a new place
+  (empty opposite) when dropped on a tile. Places empty on both
+  sides close up. In the paired Exercises group a tile whose partner matches shows the
+  course name without the suffix (full name on hover); hovering a tile makes the one
+  at the same place opposite glow. Folding or moving one half does the same to the
+  other; more pairs stack downwards.
+- **Recent notes**: hovering a notebook about 300 ms (mouse or pen) fans out its three
+  most recently changed notes (by file time) with a relative date; a click opens that
+  note in its notebook. A description, if any, shows above them.
+- **Continue**: the most recently changed note on Home (title, notebook, relative
+  date) and two more below it; a click opens it at the view it was left at (the same
+  for the recent notes). Recent notes open upwards near the bottom of Home. Hidden when there
+  is none.
+- **Drag and drop** (mouse after 5 px, pen after 10 px; touch after holding 400 ms so a
+  swipe still scrolls): in a group, drop a tile on another to take its place; between
+  loose tiles, beside one to reorder or on its middle to make a new group; on a
+  group's free space or a planet to add it; anywhere outside a
+  group's circle to take it out of its group (the middle lights up). A group stays with one member; an emptied group goes
+  (and its pair ends).
+- **Touch**: holding a tile shows its recent notes and a "⋯" chip for the menu; holding a
+  group's name opens its menu, whose **Move to the left / middle / right** also serves
+  the keyboard.
+- **Right click** (notebooks): **Open Gemini Notebook** (only when one is linked: opens the
+  Study pane on it, as the account used last), Rename (renames the folder), Change cover,
+  Open Moodle for this course, Export…, Change description, ──, Remove from Home (only
+  `home.json`, never the disk). Standalone notes: Rename / ── / Remove from Home.
+- **Right click** (group name or planet): Rename group, Fold away / Open, Pair with…,
+  Move to…, **Rotate left / Rotate right** (every place moves one step anticlockwise /
+  clockwise, empty places too; a pair turns together), Unpair, ──, Ungroup (the
+  members become loose).
+- Missing-on-disk items gray out with a badge; the menu offers **Locate…**.
+- New notebooks (Add, Detect, Moodle's Add course) join the open cluster that holds
+  the most notebooks from the same folder; otherwise they are loose. In half of a pair a
+  new course goes opposite its course in the other half when that place is free, else
+  to a new place after both halves, so the pair stays lined up.
+- Groups are **Home-only** (owner decision): stored in `home.json` (`id`, `zone`,
+  `collapsed`, `pair`, `gaps` — the empty places of a paired group — all optional), no
+  filesystem effect. Removing a notebook from a paired group leaves its place empty.
+- Motion uses transforms only and nothing moves while Home is still; with reduced
+  motion there is none.
 
 ---
 
@@ -194,8 +235,16 @@ out.
 - Window size/position/maximized state persist.
 - Closing the window with unsaved changes → same Save/Discard/Cancel guard.
 - With Sync github on, closing hides the window and runs one last sync before the
-  app exits ([`app-state.md`](app-state.md) §6). Its status chip sits at the bottom
-  left; a merge conflict opens the "Pick a version" card.
+  app exits ([`app-state.md`](app-state.md) §6). Its status shows in the activity
+  indicator (below); a merge conflict opens the "Pick a version" card.
+- **Activity indicator** — first of the tools left of the Quick question field, on
+  Home and in notes. Invisible while nothing runs. Work that takes over 0.6 s (AI
+  answers in cards, Brief writing and quiz marking, exports, Sync github) shows a thin
+  ring around the newest task's icon, filling when progress is known, with a count when
+  several run. Something that finished after more than 4 s leaves an accent dot; a
+  failure leaves an amber dot. Click: the list (title, state or progress, reason when
+  it failed); a row opens its card, the exported file in Explorer, or Settings; × removes
+  a finished row. Finished rows leave after 10 minutes; failed ones stay until removed.
 - Global search entry point: Ctrl+Shift+F anywhere → [`search.md`](search.md).
 
 ---
@@ -222,8 +271,8 @@ is present, otherwise a plain placeholder.
 
 **Yes, set it up** writes the bundled `tum-aerospace` preset into the chosen
 folder (default `%USERPROFILE%\TUM`): a notebook for each first-semester lecture
-at `Lectures/<course>`, a `Material` folder inside each notebook for lecture
-PDFs, and `Exercises/<course>`. Existing files are kept, including a
+at `Lectures/<course>` and `Exercises/<course>`. (Older versions also made a
+`Material` folder in each notebook; existing ones are left as they are.) Existing files are kept, including a
 `.notebook_data` that is already there. Each of those notebooks (new or already
 present) is added to Home, and its cover is applied as the folder icon. The card
 then lists what was created. **No** records the answer and creates nothing.
@@ -241,23 +290,34 @@ come from the example setup's artwork; confirm the rights before a customer buil
 
 ## 6. Moodle course browser
 
-In a notebook, a **Moodle** button sits beside Ask when Settings → Study has the course browser on (`moodle_enabled`). If that value is missing from settings, the button also shows when the notebook path contains a `Lectures` folder, a `Material` folder is next to the notes, or `localStorage` `paperlike-moodle` is `1`.
+In a notebook, a **Moodle** button sits beside Ask when Settings → Study has the course browser on (`moodle_enabled`). If that value is missing from settings, the button also shows when the notebook path contains a `Lectures` folder or `localStorage` `paperlike-moodle` is `1`.
 
-The pane docks on the right, about 46% of the notebook. Sign in inside the pane, including two-factor prompts on `tum.de` and `aai.dfn.de`. Other links open in the system browser. A saved course opens directly; otherwise a confident name match (notebook "Mechanics 1" with "Engineering Mechanics I – Statics") opens and is stored on the notebook. The current week section is expanded. PDFs save into `Material` without overwriting, and **Insert into note** places the file on the canvas.
+The pane docks on the right, about 46% of the notebook. Sign in inside the pane, including two-factor prompts on `tum.de` and `aai.dfn.de`. Other links open in the system browser. A saved course opens directly; otherwise a confident name match (notebook "Mechanics 1" with "Engineering Mechanics I – Statics") opens and is stored on the notebook. The current week section is expanded. Nothing is saved next to the notes: a downloaded PDF or picture goes into the app's media store (`%LOCALAPPDATA%\Paperlike\cache\media`, by content key) and the note embeds it when it is added. **Add to note** (on a file page, or by dragging a file onto the note) places it on the canvas at once. A normal download shows "Downloaded … · Add to note" and joins **Recent downloads** (history button in the pane's bar): downloads from the last 14 days not yet added, newest first.
 
 ## 7. Analyze (screen area)
 
 Ctrl+Shift+A (Settings → Controls) starts it from Home or a note, and presses it
-again to leave. Drag a rectangle over the note; a toolbar sits under it (or above/inside when there
-is no room). From left: the model logo (click or wheel cycles Claude → ChatGPT →
+again to leave. Drag a rectangle over the note; objects already selected start
+framed. Sides and corners resize it, arrows move it (Alt+arrows resize, Shift for
+10 px), and a click or pen tap without a drag keeps the frame. The frame lives in
+note coordinates: scrolling or zooming while dragging extends it from where the
+drag began, and dragging near the note's edge scrolls the note. It is drawn only
+inside the note view (never over the bars); a side that runs past the view shows
+no line. A toolbar sits under it (or above/inside when there is no room), always
+inside the window. From left: the model logo (click or wheel cycles Claude → ChatGPT →
 Gemini and sets the app-wide default model), **Explain**, **Solve**, **Verify**,
 **Custom**, close. The preset actions capture the area and open the quick-question
 card beside it with the preset prompt already sent. **Custom** opens the card with
 the capture and an empty field ("Ask {model} about this area…"); the image goes with
 the first question typed. **Recapture** in the card footer captures the same area
 again and re-asks the preset prompt, or for Custom the first question. The picture
-is the open page as it is painted — folds, type and ink included — at about 175 dpi
-and never coarser than the screen. If that capture fails, the same rectangle of
+is the open page as it is painted — folds, type and ink included — at about 300 dpi
+and never coarser than the screen. On a canvas the view zooms in on the area for the
+shot (piece by piece when it is larger than the view) and then returns to exactly
+where it was when the button was pressed; a page view keeps its zoom and the
+picture is repainted at the higher resolution instead. App chrome that can float over the note (minimap,
+zoom chip, cards and their outlines, menus, toasts, selection handles, the caret) is
+hidden while the picture is taken (`body.capturing`). If that capture fails, the same rectangle of
 the screen is used.
 
 ## 8. Checklist and note-list auto-hide
@@ -290,6 +350,80 @@ note's view; a small pin in its header says so. Dragging or resizing frees it, a
 where it is on screen. Each card draws its own area outline. Closed cards go to the session
 history with their area, image and place, so reopening puts them back and Recapture works.
 
+**Site and model in a card.** The header's logo tabs (click, or scroll over them) choose the site.
+Switching sends nothing: the card keeps what it shows and adds "Not sent to {site} yet · Ask {site}
+this"; the next question, or that button, starts a fresh chat there with the capture and what was
+said so far. Beside the tabs a quiet **model name ▾** shows how the site answers (read from the
+site's own controls after each answer, last known name before) and opens what that account can
+choose there: models (those it can't use are left out), a thinking level, a Think switch. Each is
+read and set through real clicks on the site's own picker. The model and switches are remembered
+per site, so new chats start the same way. It is unavailable while any card waits for an answer,
+since the chat view is shared. When a site says the account is out of messages ("You hit your
+5-hour message limit. It resets at 10:30 PM…"), the card shows that text with "Ask {other site}
+instead" buttons.
+
 **Moving the note while selecting.** With the Analyze overlay up, the wheel scrolls and
 Ctrl+wheel zooms the note underneath, and a right or middle drag pans it, so the area can be
 framed without leaving the overlay. Cards and outlines are hidden while selecting.
+
+---
+
+## 9. Gemini Notebook pane
+
+Study → Gemini Notebook opens a pane on `notebook.google.com` (the same Google
+sign-in as the other chat panes). A row above the page sends the open note
+(**Add notes**), every note in that Paperlike notebook up to 50 (**Add course**),
+or a course question (**Explain**, **Method**, **Practice**). **To note** puts the
+last answer on the page. **Save method** appends it to a Methods note. **Listen**
+reads the Audio Overview options the page is showing and starts one; when it
+finishes, the audio is downloaded into the note that was open. Finished
+overviews already in that Gemini notebook are listed under **Already made**;
+choosing one downloads it into the open note without generating another. Closing the app
+(or the pane) while it generates does not drop it: the next launch opens the
+pane, downloads the overview, and writes the chip into that same note, even if
+another note is on screen. Cancel on the activity row is what forgets it. If
+that note was deleted, the row adds the audio to the note that is open instead. **Show source**
+opens the PDF named by the last citation, in the open note. **Cards** asks for
+eight cards and opens them in the quiz desk. **Link** stores the open Gemini
+notebook on this Paperlike notebook and reopens it next time.
+
+Beside "Gemini Notebook" in the pane's header sits the **course chip**: the linked course notebooks ("EM 1 + EM 1 –
+Exercise"); a click goes back to their Gemini notebook. Unlinked, it is a dashed "Link to
+*course*" that links the open Gemini notebook. The row below has, each with an icon: **Add notes, Add
+source** | **Explain, Method, Listen, To note** and a **More** menu (Add course, Practice,
+Show source, Cards, Save method, Link, the answer language).
+Link also offers "also *<the other notebook of the course>*" (Lectures and Exercises
+share a course name) so both use one Gemini notebook, and **Add course** then sends
+the notes of both. The pane keeps its own width, apart from Ask and Calendar.
+
+In the Moodle pane, each file on the course page has an **As source** pill beside **Add to note**, and a download's banner and each row of its Recent list have **Add as source** (**As source** in the list): it opens the Study pane if it is closed, waits for one of your Gemini notebooks, and sends that file; one that is already in the notebook is not sent again. **Add source** lists the PDFs downloaded in the Moodle pane in the last 14 days (`moodleLog.ts`), each with **Add** or "Added ✓" (its content is already in the notebook, from an earlier source or a lecture PDF in a note), and **Add all new**. A long send (Add course) goes note by note: the activity row shows "3 / 8 · Week 5", **Cancel** stops after the file it is on, and what was sent before a failure or a Cancel stays counted.
+
+**Remembering where you were.** The Gemini notebook and the tab and source open in it are
+saved on the Paperlike notebook (`.notebook_data`) automatically, not only by Link, and the
+pane goes back there when it opens, when you switch to a note of another course, and once
+after a Google sign-in. If the saved notebook belongs to another Google account a line says so
+and the link is kept. The Google account last used in the pane (its address, read from the
+page's account button) is remembered on this PC only, encrypted for this Windows user (`gemini_account.dpapi`, like the Moodle sign-in), never in a notebook. The Google sign-in itself stays in the pane's own browser profile. The pane starts on that account (`authuser=<address>`); if it still opens on another one, it goes back to that one (`authuser=<address>`, which stays right when the order
+of signed-in accounts changes).
+
+**A changed note replaces its old sources.** Each note is sent as a PDF only, under one name
+(`<notebook> - <title>.pdf`, so a "Week 5" in Lectures and one in Exercises do not replace each other): a Gemini notebook counts every file as a source, so there is no Markdown copy (an old one is deleted the next time the note is sent) and no separate copy of the lecture PDFs on its page, which the note's PDF already shows with your writing on them. Lecture PDFs themselves go in with **Add source** (Moodle downloads). When a note has changed,
+its old source is deleted in the notebook first (a note counts as changed when its own file changed since it was sent, so an unchanged note is not even exported; Chrome stamps the time into every PDF, which makes the PDF's bytes useless for that). Everything that is new goes up in batches of 10, so the source count stays flat (the free
+plan allows 50); a lecture PDF that is already there is never sent twice. Failures are
+logged (what failed and where, never page text) and the activity row's **Details** opens the
+log (`cache\gnb\log.txt`).
+
+**Menus and dialogs over the panes.** The pages in the Ask, Calendar, Study and Moodle panes are native
+views, which draw over anything the app draws beneath them. While any popup, menu or dialog is open
+(the quick-question history and model list, the Study menu, the activity list, context menus, every
+dialog) the pages that popup lies over (every page, for a dialog over the whole window) are moved off screen (not resized or hidden, so a step the app is driving in one, such as an upload, goes on unaffected) and come back where they were when the last one closes
+(`nativeCover.ts`, `native_views_cover`).
+
+Right-click a selection (or a selected area): **Explain from course**, **Learn
+this method**. They open the pane and send that text. The answer language is the
+chip on the row, edited under Settings → Study with About me. Nothing is sent
+until one of these buttons is pressed.
+
+## Contrast
+
+Every text colour (`--ink`, `--ink-2`, `--ink-3`, `--accent`, `--danger`, `--warn`, text on primary buttons) is at least 4.5:1 against the page and panel backgrounds in the Bright, Dark and Mix themes. `node dev-tools/contrast.mjs` measures it from `src/styles.css`. Borders are decorative and stay softer than 3:1 on purpose.

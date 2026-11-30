@@ -3,10 +3,10 @@ import { listen } from "@tauri-apps/api/event";
 import { api, AssistantEvent } from "./api";
 import { ASK_DEFAULT_W, clampAskWidth } from "./AskPane";
 import { IcBack, IcClose, IcDock, IcFloat, IcReload, IcWide } from "./icons";
+import { NotebookBar } from "./NotebookBar";
 
-const HOST = "calendar";
-const FLOAT_KEY = "pl.calendar.float";
-const FLOAT_BOUNDS_KEY = "pl.calendar.floatBounds";
+export type SideHost = "calendar" | "notebook";
+const TITLE: Record<SideHost, string> = { calendar: "Google Calendar", notebook: "Gemini Notebook" };
 
 let available = true;
 const subs = new Set<() => void>();
@@ -31,15 +31,20 @@ export function toggleCalendar() {
   window.dispatchEvent(new Event("pl:calendar"));
 }
 
-type FloatBounds = { left: number; top: number; width: number; height: number };
-
-function readFloat(): boolean {
-  return localStorage.getItem(FLOAT_KEY) === "1";
+/** Opens or closes the Gemini Notebook pane. */
+export function toggleNotebook() {
+  window.dispatchEvent(new Event("pl:notebook"));
 }
 
-function readFloatBounds(): FloatBounds {
+type FloatBounds = { left: number; top: number; width: number; height: number };
+
+function readFloat(host: SideHost = "calendar"): boolean {
+  return localStorage.getItem(`pl.${host}.float`) === "1";
+}
+
+function readFloatBounds(host: SideHost): FloatBounds {
   try {
-    const v = JSON.parse(localStorage.getItem(FLOAT_BOUNDS_KEY) || "") as FloatBounds;
+    const v = JSON.parse(localStorage.getItem(`pl.${host}.floatBounds`) || "") as FloatBounds;
     if (
       v &&
       typeof v.left === "number" &&
@@ -77,25 +82,29 @@ function clampFloat(b: FloatBounds): FloatBounds {
  * The sign-in stays in its own profile on this PC.
  */
 export function CalendarPane({
+  host: HOST = "calendar",
   width,
   onWidth,
   onClose,
   floating,
   onFloating,
 }: {
+  host?: SideHost;
   width: number;
   onWidth: (w: number, done: boolean) => void;
   onClose: () => void;
   floating: boolean;
   onFloating: (on: boolean) => void;
 }) {
+  const BOUNDS_KEY = `pl.${HOST}.floatBounds`;
   const slotRef = useRef<HTMLDivElement>(null);
   const paneRef = useRef<HTMLElement>(null);
   const shown = useRef(false);
   const [loading, setLoading] = useState(false);
   const [signIn, setSignIn] = useState(false);
   const [error, setError] = useState("");
-  const [bounds, setBounds] = useState<FloatBounds>(() => clampFloat(readFloatBounds()));
+  const [note, setNote] = useState("");
+  const [bounds, setBounds] = useState<FloatBounds>(() => clampFloat(readFloatBounds(HOST)));
 
   useEffect(() => {
     const place = async () => {
@@ -134,12 +143,23 @@ export function CalendarPane({
     };
   }, []);
 
+  // The native page does not follow the frame by itself: whenever the floating frame moves or
+  // changes size (and when it docks or pops out), put the page back under its slot.
+  useEffect(() => {
+    if (!shown.current) return;
+    const frame = requestAnimationFrame(() => {
+      const r = slotRef.current?.getBoundingClientRect();
+      if (r && r.width >= 40 && r.height >= 40) void api.assistantBounds(HOST, r.x, r.y, r.width, r.height);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [bounds, floating, HOST]);
+
   // Keep the embedded calendar webview lined up with the floating frame.
   useEffect(() => {
     if (!floating) return;
     const onWin = () => setBounds((b) => {
       const next = clampFloat(b);
-      localStorage.setItem(FLOAT_BOUNDS_KEY, JSON.stringify(next));
+      localStorage.setItem(BOUNDS_KEY, JSON.stringify(next));
       return next;
     });
     window.addEventListener("resize", onWin);
@@ -178,7 +198,7 @@ export function CalendarPane({
         handle.removeEventListener("pointercancel", up);
         setBounds((b) => {
           const next = clampFloat(b);
-          localStorage.setItem(FLOAT_BOUNDS_KEY, JSON.stringify(next));
+          localStorage.setItem(BOUNDS_KEY, JSON.stringify(next));
           return next;
         });
       };
@@ -212,7 +232,7 @@ export function CalendarPane({
       window.removeEventListener("pointercancel", up);
       const next = clampFloat({ ...bounds, left: ev.clientX - ox, top: ev.clientY - oy });
       setBounds(next);
-      localStorage.setItem(FLOAT_BOUNDS_KEY, JSON.stringify(next));
+      localStorage.setItem(BOUNDS_KEY, JSON.stringify(next));
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
@@ -224,11 +244,11 @@ export function CalendarPane({
   const toggleWide = () => onWidth(wide ? clampAskWidth(ASK_DEFAULT_W) : half, true);
 
   const setFloat = (on: boolean) => {
-    localStorage.setItem(FLOAT_KEY, on ? "1" : "0");
+    localStorage.setItem(`pl.${HOST}.float`, on ? "1" : "0");
     if (on) {
       const next = clampFloat(bounds);
       setBounds(next);
-      localStorage.setItem(FLOAT_BOUNDS_KEY, JSON.stringify(next));
+      localStorage.setItem(BOUNDS_KEY, JSON.stringify(next));
     }
     onFloating(on);
   };
@@ -236,7 +256,7 @@ export function CalendarPane({
   return (
     <aside
       ref={paneRef}
-      className={`ask-pane calendar-pane${floating ? " is-floating" : ""}`}
+      className={`ask-pane calendar-pane ${HOST}-pane${floating ? " is-floating" : ""}`}
       style={
         floating
           ? { left: bounds.left, top: bounds.top, width: bounds.width, height: bounds.height }
@@ -257,9 +277,11 @@ export function CalendarPane({
         ))}
       <header className="ask-head" onPointerDown={startDrag} title={floating ? "Drag to move" : undefined}>
         <div className="ask-hosts">
-          <button type="button" className="on" onClick={() => void api.assistantNav(HOST, "new")} title="Back to the calendar">
-            Google Calendar
+          <button type="button" className="on" onClick={() => void api.assistantNav(HOST, "new")} title={`Back to ${TITLE[HOST]}`}>
+            {TITLE[HOST]}
           </button>
+          {/* The Study bar puts the linked course notebooks here. */}
+          {HOST === "notebook" && <span id="nb-link-slot" className="nb-link-slot" />}
         </div>
         <div className="ask-tools">
           <button className="btn icon" type="button" title="Back" onClick={() => void api.assistantNav(HOST, "back")}>
@@ -288,8 +310,10 @@ export function CalendarPane({
           </button>
         </div>
       </header>
+      {HOST === "notebook" && <NotebookBar onNote={setNote} />}
+      {HOST === "notebook" && note && !error && <p className="ask-status info" role="status" aria-live="polite">{note}</p>}
       {(error || signIn) && (
-        <p className={`ask-status ${error ? "warn" : "info"}`}>
+        <p className={`ask-status ${error ? "warn" : "info"}`} role="status" aria-live="polite">
           {error || "Sign in to Google once. The login stays on this computer."}
         </p>
       )}

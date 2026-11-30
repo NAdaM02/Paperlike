@@ -269,6 +269,12 @@ These are **explicitly out of scope**. AI models and contributors must not add t
   files. (Users may put notebooks in a Dropbox/OneDrive folder themselves;
   external-change handling is specified in [`specs/app-state.md`](specs/app-state.md) §5.)
   The customer build may call the Paperlike server for activation and feedback.
+  Two things the user starts themselves send note content to a service the user is signed
+  in to: **Brief, Ask, Quick questions and Analyze** to Claude, ChatGPT or Gemini, and
+  **Study → Add notes** to their own Google Gemini Notebook (the note's PDF and Markdown,
+  lecture PDFs included); **Keep PDFs of my notes** writes into the user's own git
+  repository. Nothing is sent without that button or switch, and the Paperlike server
+  receives none of it.
   Updates check `https://paperlike.duckdns.org/updates/…` when “Install updates
   when I close Paperlike” is on (default) or when the user taps Check for updates.
 - **No database/opaque library** — data lives in user-visible files and folders.
@@ -356,3 +362,34 @@ TypeScript UI**. PDF via `printpdf`; dialogs via `tauri-plugin-dialog`.
    affected spec in the same change** so they never drift from reality.
 7. Constants in specs (sizes, timings, limits) are deliberate defaults — implement
    them as named constants in one place so they are cheap to tune later.
+
+---
+
+## 9. Release smoke test
+
+Run on a clean Windows user profile (or Windows Sandbox) with the installer from `npm run tauri build`
+before a release. Tick each line; anything that fails is a bug to fix first.
+
+1. **Install and first run.** The installer finishes with no admin prompt beyond the usual; Paperlike opens
+   on Home; the welcome tour appears once and can be closed; no console window appears.
+2. **A notebook with a PDF.** Create a notebook, add a note, drop a lecture PDF in, draw, type, save.
+   Close and reopen: everything is there. The `.note` is valid (rename to `.zip`: the PDF is a stored,
+   hash-named entry).
+3. **Export, online.** Export the note to PDF: the activity indicator shows "Getting the PDF engine
+   (one time)" and, when it is done, the file matches PDF Preview (math, ink, lecture pages). A second
+   export is fast.
+4. **Export, offline and without the engine.** Disconnect, delete `%LOCALAPPDATA%\Paperlike\cache\render`,
+   export: the PC's Chrome or Edge prints it. Rename those away too: the built-in exporter writes a PDF
+   without math, and nothing crashes. `PAPERLIKE_RENDER=0` does the same on purpose.
+5. **The print bundle.** `print\` sits beside `paperlike-app.exe`; `paperlike export <note>` from the
+   install folder works without the window.
+6. **Search.** Search a word that is only on a lecture slide: after the background pass ("Reading lecture
+   PDFs for search") the note is found and the hit opens that PDF.
+7. **Sync github** (a throw-away repository): sync, edit on a second clone, sync both, pick a version on a
+   real conflict; with "Keep PDFs of my notes" on, `_PDF/…` appears and is small.
+8. **Study.** Sign in to Google in the pane, link a notebook, Add notes, Explain, Listen; the audio chip plays.
+9. **Updates.** With a newer build published, "update on exit" offers and installs it; Paperlike restarts
+   on the new version and the notes are untouched.
+10. **Uninstall.** The program files go; `%APPDATA%\Paperlike` (settings, recovery, backups) stays.
+
+Results of the last run are written here: not run yet (needs a clean profile and a signed build).

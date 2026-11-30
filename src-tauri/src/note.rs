@@ -13,7 +13,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::atomic;
 
-pub const APP_VERSION: &str = "1.3.18";
+pub const APP_VERSION: &str = "1.3.27";
 pub const NOTE_FORMAT: &str = "paperlike-note";
 /// Newest `version` this build understands; newer notes open read-only.
 pub const NOTE_VERSION: u32 = 1;
@@ -155,6 +155,9 @@ pub struct FileObject {
     pub size: u64,
     pub width: f64,
     pub height: f64,
+    /// Audio chips only: drawn as a short bar (expand and play) instead of the full card.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub collapsed: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub locked: bool,
     /// Fields this version does not know, kept so a save writes them back.
@@ -793,22 +796,7 @@ pub fn save_note(path: &Path, note: &mut NoteFile) -> Result<()> {
     note.doc.format = NOTE_FORMAT.into();
 
     // GC unused media
-    let mut used = HashSet::new();
-    for obj in &note.doc.canvas.objects {
-        if let CanvasObject::Image(img) = obj {
-            used.insert(img.media.clone());
-        } else if let CanvasObject::Pdf(pdf) = obj {
-            used.insert(pdf.media.clone());
-        } else if let CanvasObject::File(file) = obj {
-            used.insert(file.media.clone());
-        }
-    }
-    // Objects from a newer version keep their files too.
-    for obj in &note.doc.canvas.unknown_objects {
-        if let Some(m) = obj.get("media").and_then(|m| m.as_str()) {
-            used.insert(m.to_string());
-        }
-    }
+    let used = used_media(&note.doc);
     note.media.retain(|k, _| used.contains(k));
 
     let json = serde_json::to_string_pretty(&note.doc)?;
@@ -833,59 +821,179 @@ pub fn save_note(path: &Path, note: &mut NoteFile) -> Result<()> {
     Ok(())
 }
 
-/// Read the named `media/` entries of a saved note. Names that are not in the
-/// file are simply left out; the caller decides whether that is an error.
-pub fn read_media_entries(path: &Path, names: &[String]) -> Result<HashMap<String, Vec<u8>>> {
-    let mut out = HashMap::new();
-    if names.is_empty() {
-        return Ok(out);
+/// Points objects at new media names (older notes' names → content keys, media.rs).
+pub fn rename_media(doc: &mut NoteDocument, renames: &HashMap<String, String>) {
+    if renames.is_empty() {
+        return;
     }
-    let file = std::fs::File::open(path).with_context(|| format!("read {}", path.display()))?;
-    let mut zip = ZipArchive::new(file).context("not a valid .note ZIP")?;
-    for name in names {
-        if out.contains_key(name) || !name.starts_with("media/") || name.contains("..") {
-            continue;
+    for obj in doc.canvas.objects.iter_mut() {
+        let media = match obj {
+            CanvasObject::Image(o) => &mut o.media,
+            CanvasObject::Pdf(o) => &mut o.media,
+            CanvasObject::File(o) => &mut o.media,
+            _ => continue,
+        };
+        if let Some(k) = renames.get(media) {
+            *media = k.clone();
         }
-        let Ok(mut entry) = zip.by_name(name) else { continue };
-        if entry.size() > 120_000_000 {
-            bail!("media entry too large: {name}");
-        }
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut buf)?;
-        out.insert(name.clone(), buf);
     }
-    Ok(out)
+    for obj in doc.canvas.unknown_objects.iter_mut() {
+        if let Some(k) = obj.get("media").and_then(|m| m.as_str()).and_then(|m| renames.get(m)) {
+            obj["media"] = serde_json::Value::String(k.clone());
+        }
+    }
 }
 
-/// Marker in the error a save returns when a file the editor said was already
-/// saved is not in the note on disk. The editor then saves again sending every file.
-pub const MEDIA_MISSING: &str = "media-missing";
-
-/// For an incremental save: put back the files the editor did not resend.
-/// `keep` names files by the editor's keys; `aliases` maps a key to the
-/// content-addressed name an earlier save stored it under.
-pub fn fill_kept_media(
-    path: &Path,
-    media: &mut HashMap<String, Vec<u8>>,
-    keep: &[String],
-    aliases: &HashMap<String, String>,
-) -> Result<()> {
-    let wanted: Vec<(String, String)> = keep
-        .iter()
-        .filter(|k| !media.contains_key(*k))
-        .map(|k| (k.clone(), aliases.get(k).cloned().unwrap_or_else(|| k.clone())))
-        .collect();
-    if wanted.is_empty() {
-        return Ok(());
-    }
-    let names: Vec<String> = wanted.iter().map(|(_, stored)| stored.clone()).collect();
-    let found = read_media_entries(path, &names)?;
-    for (key, stored) in wanted {
-        let Some(bytes) = found.get(&stored) else {
-            bail!("{MEDIA_MISSING}: {key}");
+/// Media the note's objects use. Objects from a newer version keep their files too.
+pub fn used_media(doc: &NoteDocument) -> HashSet<String> {
+    let mut used = HashSet::new();
+    for obj in &doc.canvas.objects {
+        match obj {
+            CanvasObject::Image(o) => used.insert(o.media.clone()),
+            CanvasObject::Pdf(o) => used.insert(o.media.clone()),
+            CanvasObject::File(o) => used.insert(o.media.clone()),
+            _ => false,
         };
-        media.insert(key, bytes.clone());
     }
+    for obj in &doc.canvas.unknown_objects {
+        if let Some(m) = obj.get("media").and_then(|m| m.as_str()) {
+            used.insert(m.to_string());
+        }
+    }
+    used
+}
+
+/// A copy of the replaced note goes to `backups\` on its first save in a session and then
+/// at most this often: autosave runs every few seconds, and a big note copied each time
+/// doubled the disk writes.
+const BACKUP_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+fn backup_due(path: &Path) -> bool {
+    use std::sync::{LazyLock, Mutex};
+    static LAST: LazyLock<Mutex<HashMap<std::path::PathBuf, std::time::Instant>>> = LazyLock::new(Default::default);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    let now = std::time::Instant::now();
+    match last.get(path) {
+        Some(t) if now.duration_since(*t) < BACKUP_EVERY => false,
+        _ => {
+            last.insert(path.to_path_buf(), now);
+            true
+        }
+    }
+}
+
+/// Saves `doc` with the media it uses, without holding any of it in memory: each file is
+/// copied as stored bytes from wherever the media store has it (this note's previous
+/// version, another note, or staging). Media that was already missing is left out; the
+/// object still opens, showing a missing picture (§1.1). A key in `expected` (the editor
+/// had it) that can't be found fails the save instead, so nothing is quietly dropped.
+pub fn save_note_streaming(path: &Path, doc: &mut NoteDocument, expected: &HashSet<String>) -> Result<()> {
+    // One save at a time per note: the second one waits and then copies from the first one's file.
+    let lock = save_lock(path);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    save_note_locked(path, doc, expected)
+}
+
+fn save_lock(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = path.to_string_lossy().to_lowercase().replace('/', "\\");
+    let mut map = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+    map.entry(key).or_default().clone()
+}
+
+/// Every entry of a finished zip is read through, which checks its CRC-32.
+fn verify_zip(path: &Path) -> Result<()> {
+    let mut zip = ZipArchive::new(std::io::BufReader::new(std::fs::File::open(path)?))?;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        let name = entry.name().map(|n| n.to_string()).unwrap_or_default();
+        std::io::copy(&mut entry, &mut std::io::sink()).with_context(|| format!("damaged entry {name}"))?;
+    }
+    Ok(())
+}
+
+fn save_note_locked(path: &Path, doc: &mut NoteDocument, expected: &HashSet<String>) -> Result<()> {
+    use crate::media::{self, CopyFrom};
+    use std::io::BufReader;
+
+    if doc.version > NOTE_VERSION {
+        bail!("this note was written by a newer Paperlike (version {}); it opens read-only", doc.version);
+    }
+    // The file being replaced is always a source, even under a path the store hasn't seen
+    // (the note was renamed since it was opened).
+    if path.exists() {
+        let _ = media::index_note(path);
+    }
+    doc.meta.modified = Utc::now();
+    doc.meta.app_version = APP_VERSION.into();
+    doc.format = NOTE_FORMAT.into();
+    let json = serde_json::to_string_pretty(doc)?;
+    let mut keys: Vec<String> = used_media(doc).into_iter().collect();
+    keys.sort();
+    if let Some(gone) = keys.iter().find(|k| expected.contains(*k) && !media::exists(k)) {
+        bail!("media-missing: {gone}");
+    }
+
+    // Media the file on disk holds now. Losing one of these in a save is never right.
+    let held: HashSet<String> = if path.exists() {
+        std::fs::File::open(path)
+            .ok()
+            .and_then(|f| ZipArchive::new(BufReader::new(f)).ok())
+            .map(|mut z| {
+                (0..z.len())
+                    .filter_map(|i| z.by_index_raw(i).ok().and_then(|e| e.name().ok().map(|n| n.into_owned())))
+                    .filter(|n| n.starts_with("media/"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        HashSet::new()
+    };
+    let mut kept: HashSet<String> = HashSet::new();
+
+    // A save that removes media the file holds always keeps the previous version.
+    let due = backup_due(path);
+    let drops_media = held.iter().any(|h| !keys.contains(h));
+    atomic::atomic_write_verified(path, due || drops_media, |w| {
+        let mut zip = ZipWriter::new(w);
+        zip.start_file("note.json", SimpleFileOptions::default().compression_method(CompressionMethod::Deflated))?;
+        zip.write_all(json.as_bytes())?;
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let mut sources: HashMap<std::path::PathBuf, ZipArchive<BufReader<std::fs::File>>> = HashMap::new();
+        for key in &keys {
+            match media::copy_source(key) {
+                Some(CopyFrom::Zip { note, name }) => {
+                    if !sources.contains_key(&note) {
+                        let file = std::fs::File::open(&note).with_context(|| format!("read {}", note.display()))?;
+                        sources.insert(note.clone(), ZipArchive::new(BufReader::new(file))?);
+                    }
+                    let src = sources.get_mut(&note).expect("just opened");
+                    let Some(i) = src.index_for_name(&name) else { continue };
+                    kept.insert(key.clone());
+                    if src.by_index_raw(i)?.compression() == CompressionMethod::Stored {
+                        zip.raw_copy_file_rename(src.by_index_raw(i)?, key)?;
+                    } else {
+                        // Older notes compressed some media; it is stored from now on.
+                        zip.start_file(key.as_str(), stored)?;
+                        std::io::copy(&mut src.by_index(i)?, &mut zip)?;
+                    }
+                }
+                Some(CopyFrom::File(p)) => {
+                    zip.start_file(key.as_str(), stored)?;
+                    std::io::copy(&mut std::fs::File::open(&p)?, &mut zip)?;
+                    kept.insert(key.clone());
+                }
+                None => {}
+            }
+        }
+        if let Some(lost) = keys.iter().find(|k| held.contains(*k) && !kept.contains(*k)) {
+            bail!("media-lost: {lost} is in the saved note but could not be read, so nothing was written");
+        }
+        zip.finish()?;
+        Ok(())
+    }, verify_zip)?;
+    media::reindex(path);
     Ok(())
 }
 
@@ -1038,51 +1146,6 @@ mod tests {
     }
 
     #[test]
-    fn incremental_save_reuses_files_already_in_the_note() {
-        let dir = std::env::temp_dir().join(format!("ow_incr_note_{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("pics.note");
-        let png = b"\x89PNG fake picture bytes".to_vec();
-        let pdf = b"%PDF-1.4 fake".to_vec();
-
-        // First save: the editor sends both files under its own temporary keys,
-        // the same picture twice.
-        let mut note = NoteFile::new_empty();
-        note.doc.canvas.objects = vec![image("a", "media/tmp1.png"), image("b", "media/tmp2.png")];
-        note.media.insert("media/tmp1.png".into(), png.clone());
-        note.media.insert("media/tmp2.png".into(), png.clone());
-        let aliases = normalize_media(&mut note);
-        save_note(&path, &mut note).unwrap();
-        assert_eq!(note.media.len(), 1, "identical pictures are stored once");
-
-        // Second save: the editor still uses its old keys and resends nothing for them,
-        // adding one new file.
-        let mut media = HashMap::new();
-        media.insert("media/tmp3.pdf".to_string(), pdf.clone());
-        let keep = vec!["media/tmp1.png".to_string(), "media/tmp2.png".to_string()];
-        fill_kept_media(&path, &mut media, &keep, &aliases).unwrap();
-        let mut next = NoteFile::new_empty();
-        next.doc.canvas.objects = vec![image("a", "media/tmp1.png"), image("b", "media/tmp2.png")];
-        next.media = media;
-        normalize_media(&mut next);
-        save_note(&path, &mut next).unwrap();
-
-        let back = load_note(&path).unwrap();
-        for obj in &back.doc.canvas.objects {
-            let CanvasObject::Image(img) = obj else { panic!("image") };
-            assert_eq!(back.media.get(&img.media), Some(&png));
-        }
-        assert_eq!(back.media.len(), 1, "the unused PDF is not kept");
-
-        // A file the editor claims is saved but is not in the note asks for a full save.
-        let mut media = HashMap::new();
-        let err = fill_kept_media(&path, &mut media, &["media/nope.png".to_string()], &HashMap::new())
-            .unwrap_err();
-        assert!(err.to_string().starts_with(MEDIA_MISSING));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn missing_media_still_opens_and_saves() {
         let dir = std::env::temp_dir().join(format!("ow_missing_media_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
@@ -1095,5 +1158,264 @@ mod tests {
         assert_eq!(back.doc.canvas.objects.len(), 1, "the object stays, shown as missing");
         save_note(&path, &mut back).expect("and it still saves");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Media from this note's old file, another note and staging, saved without loading it.
+    #[test]
+    fn streaming_save_copies_media_from_every_source() {
+        use crate::media;
+        let dir = std::env::temp_dir().join(format!("ow_stream_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let own = format!("own picture {}", uuid::Uuid::new_v4()).into_bytes();
+        let other = format!("other note's pdf {}", uuid::Uuid::new_v4()).into_bytes();
+        let fresh = format!("pasted just now {}", uuid::Uuid::new_v4()).into_bytes();
+        let (k_own, k_other) = (media::key_for(&own, "png"), media::key_for(&other, "pdf"));
+
+        let path = dir.join("a.note");
+        let mut a = NoteFile::new_empty();
+        a.doc.canvas.objects.push(image("i_00000001", &k_own));
+        a.media.insert(k_own.clone(), own.clone());
+        save_note(&path, &mut a).unwrap();
+        let b_path = dir.join("b.note");
+        let mut b = NoteFile::new_empty();
+        b.doc.canvas.objects.push(image("i_00000002", &k_other));
+        b.media.insert(k_other.clone(), other.clone());
+        save_note(&b_path, &mut b).unwrap();
+        media::index_note(&path).unwrap();
+        media::index_note(&b_path).unwrap();
+        let (k_fresh, _) = media::put_bytes(&fresh, "png").unwrap();
+
+        let mut doc = load_note_document(&path).unwrap();
+        doc.canvas.objects.push(image("i_00000003", &k_other));
+        doc.canvas.objects.push(image("i_00000004", &k_fresh));
+        doc.canvas.unknown_objects.push(serde_json::json!({"type": "future", "media": k_own}));
+        let expected: HashSet<String> = [k_own.clone(), k_other.clone(), k_fresh.clone()].into();
+        save_note_streaming(&path, &mut doc, &expected).unwrap();
+
+        let back = load_note(&path).unwrap();
+        assert_eq!(back.media.get(&k_own), Some(&own));
+        assert_eq!(back.media.get(&k_other), Some(&other));
+        assert_eq!(back.media.get(&k_fresh), Some(&fresh));
+        assert_eq!(back.doc.canvas.unknown_objects.len(), 1);
+        let mut zip = ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
+        for k in [&k_own, &k_other, &k_fresh] {
+            assert_eq!(zip.by_name(k).unwrap().compression(), CompressionMethod::Stored);
+        }
+        // Saving again copies from the file it just wrote.
+        let mut again = load_note_document(&path).unwrap();
+        save_note_streaming(&path, &mut again, &expected).unwrap();
+        assert_eq!(load_note(&path).unwrap().media.len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_save_leaves_out_media_that_is_gone() {
+        let dir = std::env::temp_dir().join(format!("ow_stream_gone_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gone.note");
+        let mut doc = NoteFile::new_empty().doc;
+        doc.canvas.objects.push(image("i_00000001", "media/ffffffffffffff00.png"));
+        save_note_streaming(&path, &mut doc, &HashSet::new()).unwrap();
+        let back = load_note(&path).unwrap();
+        assert!(back.media.is_empty());
+        assert_eq!(back.doc.canvas.objects.len(), 1, "the object stays, shown as missing");
+
+        // The editor had it, so its loss is an error and the file on disk stays as it was.
+        let before = fs::read(&path).unwrap();
+        let expected: HashSet<String> = ["media/ffffffffffffff00.png".to_string()].into();
+        let err = save_note_streaming(&path, &mut doc, &expected).unwrap_err();
+        assert!(err.to_string().starts_with("media-missing"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        doc.version = NOTE_VERSION + 1;
+        assert!(save_note_streaming(&path, &mut doc, &HashSet::new()).is_err(), "newer notes are never rewritten");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn simultaneous_saves_of_one_note_never_damage_it() {
+        use crate::media;
+        let dir = std::env::temp_dir().join(format!("ow_stream_race_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("race.note");
+        let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let (key, _) = media::put_bytes(&big, "png").unwrap();
+        let mut doc = NoteFile::new_empty().doc;
+        doc.canvas.objects.push(image("i_00000001", &key));
+        let expected: HashSet<String> = [key.clone()].into();
+        save_note_streaming(&path, &mut doc, &expected).unwrap();
+
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (path, expected) = (path.clone(), expected.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..4 {
+                        let mut d = load_note_document(&path).unwrap();
+                        save_note_streaming(&path, &mut d, &expected).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        verify_zip(&path).expect("every entry is intact");
+        assert_eq!(load_note(&path).unwrap().media.get(&key), Some(&big));
+        let tmp_left = fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!tmp_left, "no temp files are left behind");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    fn peak_working_set() -> u64 {
+        #[repr(C)]
+        struct Counters {
+            cb: u32,
+            page_faults: u32,
+            peak: usize,
+            rest: [usize; 7],
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn K32GetProcessMemoryInfo(p: isize, c: *mut Counters, cb: u32) -> i32;
+        }
+        let mut c = Counters { cb: std::mem::size_of::<Counters>() as u32, page_faults: 0, peak: 0, rest: [0; 7] };
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        c.peak as u64
+    }
+
+    /// 30 PDFs of 10 MB in one note: insert, save, reopen, save again. Run on its own:
+    /// `cargo test --lib --release stress_thirty -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn stress_thirty_large_pdfs_stay_small_in_memory_and_valid() {
+        use crate::media;
+        let dir = std::env::temp_dir().join(format!("ow_stress_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stress.note");
+        let mut doc = NoteFile::new_empty().doc;
+        let mut keys = HashSet::new();
+        for n in 0..30u32 {
+            let mut bytes = b"%PDF-1.4
+".to_vec();
+            bytes.extend((0..10_000_000u32).map(|i| (i.wrapping_mul(2654435761).wrapping_add(n * 7919) >> 13) as u8));
+            let (key, _) = media::put_bytes(&bytes, "pdf").unwrap();
+            doc.canvas.objects.push(image(&format!("i_{n:08}"), &key));
+            keys.insert(key);
+        }
+        let before = peak_working_set();
+        let t = std::time::Instant::now();
+        save_note_streaming(&path, &mut doc, &keys).unwrap();
+        let first = t.elapsed();
+        let mut again = load_note_document(&path).unwrap();
+        let t = std::time::Instant::now();
+        save_note_streaming(&path, &mut again, &keys).unwrap();
+        let second = t.elapsed();
+        let growth = peak_working_set().saturating_sub(before);
+        println!("first save {first:?}, second save {second:?}, peak working set grew {} MB", growth / 1_000_000);
+        verify_zip(&path).unwrap();
+        assert_eq!(ZipArchive::new(fs::File::open(&path).unwrap()).unwrap().len(), 31);
+        assert!(first.as_secs() < 30 && second.as_secs() < 30);
+        assert!(growth < 150_000_000, "saving must not hold the media in memory");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A heavy note: a 200-page PDF, 2,000 strokes, 300 text windows, 50 images. Prints how long
+    /// opening it (the part Rust does) and saving it take. Run on its own:
+    /// `cargo test --lib --release large_note_times -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn large_note_times() {
+        use crate::media;
+        let dir = std::env::temp_dir().join(format!("ow_large_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("large.note");
+        let pages: Vec<String> = (1..=200).map(|n| format!("Slide {n} about internal forces")).collect();
+        let refs: Vec<&str> = pages.iter().map(String::as_str).collect();
+        let pdf = crate::pdftext::tests::pdf_with_pages(&refs);
+        let (pdf_key, _) = media::put_bytes(&pdf, "pdf").unwrap();
+        let mut doc = NoteFile::new_empty().doc;
+        let obj = |v: serde_json::Value| -> CanvasObject { serde_json::from_value(v).unwrap() };
+        doc.canvas.objects.push(obj(serde_json::json!({
+            "type": "pdf", "id": "p1", "x": 0.0, "y": 0.0, "z": 1, "media": pdf_key,
+            "pages": (1..=200).collect::<Vec<u32>>(), "aspects": vec![1.41; 200],
+            "layout": "stack", "pageWidth": 600.0, "gap": 14.0
+        })));
+        for i in 0..2000u32 {
+            let pts: Vec<[f64; 2]> = (0..40).map(|k| [k as f64 * 3.0, ((k * 7 + i) % 25) as f64]).collect();
+            doc.canvas.objects.push(obj(serde_json::json!({
+                "type": "drawing", "id": format!("d{i}"), "x": (i % 50) as f64 * 40.0, "y": (i / 50) as f64 * 40.0, "z": 2,
+                "item": { "kind": "stroke", "points": pts, "width": 2.0, "color": "#222222" }
+            })));
+        }
+        for i in 0..300u32 {
+            doc.canvas.objects.push(obj(serde_json::json!({
+                "type": "text", "id": format!("t{i}"), "x": 700.0, "y": i as f64 * 60.0, "z": 3, "width": 300.0,
+                "blocks": [{ "kind": "p", "runs": [{ "text": format!("Text window {i}: the free-body diagram of the beam.") }] }]
+            })));
+        }
+        let mut keys = HashSet::from([pdf_key]);
+        for i in 0..50u32 {
+            let bytes: Vec<u8> = (0..200_000u32).map(|k| (k.wrapping_mul(31).wrapping_add(i)) as u8).collect();
+            let (key, _) = media::put_bytes(&bytes, "png").unwrap();
+            doc.canvas.objects.push(obj(serde_json::json!({
+                "type": "image", "id": format!("i{i}"), "x": 1100.0, "y": i as f64 * 150.0, "z": 4,
+                "media": key, "width": 200.0, "height": 140.0
+            })));
+            keys.insert(key);
+        }
+        let t = std::time::Instant::now();
+        save_note_streaming(&path, &mut doc, &keys).unwrap();
+        let first_save = t.elapsed();
+        let size = fs::metadata(&path).unwrap().len();
+        let t = std::time::Instant::now();
+        let loaded = load_note_document(&path).unwrap();
+        let load_json = t.elapsed();
+        let t = std::time::Instant::now();
+        let _ = media::index_note(&path).unwrap();
+        let index = t.elapsed();
+        let mut again = loaded;
+        let t = std::time::Instant::now();
+        save_note_streaming(&path, &mut again, &keys).unwrap();
+        let resave = t.elapsed();
+        println!(
+            "large note: {} objects, file {} KB; first save {first_save:?}, load note.json {load_json:?}, index media {index:?}, save again {resave:?}",
+            again.canvas.objects.len(),
+            size / 1024
+        );
+        assert!(load_json.as_secs() < 5 && resave.as_secs() < 10);
+        // Kept for the front-end profile (dev-tools/perf): open this note in the app and pan around it.
+        let keep = std::env::temp_dir().join("paperlike-perf");
+        let _ = fs::create_dir_all(&keep);
+        let _ = fs::copy(&path, keep.join("large.note"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_entry_is_found_before_it_replaces_the_note() {
+        let dir = std::env::temp_dir().join(format!("ow_verify_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v.zip");
+        {
+            let mut zip = ZipWriter::new(fs::File::create(&path).unwrap());
+            zip.start_file("media/a.png", SimpleFileOptions::default().compression_method(CompressionMethod::Stored)).unwrap();
+            zip.write_all(&vec![7u8; 4096]).unwrap();
+            zip.finish().unwrap();
+        }
+        verify_zip(&path).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[100] ^= 0xff; // inside the stored data
+        fs::write(&path, bytes).unwrap();
+        assert!(verify_zip(&path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backups_are_spaced_out() {
+        let p = std::env::temp_dir().join(format!("ow_bak_due_{}.note", uuid::Uuid::new_v4()));
+        assert!(backup_due(&p));
+        assert!(!backup_due(&p));
     }
 }

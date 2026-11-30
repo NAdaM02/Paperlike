@@ -2,7 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { api, DetectedItem, HomeTile, SearchHit, Settings } from "./api";
+import { api, DetectedItem, HomeTile, RecentNote, SearchHit } from "./api";
+import { HomeOrbit, type OrbitControl } from "./HomeOrbit";
+import type { Zone } from "./homeLayout";
+import * as edit from "./homeEdit";
+import type { DropTarget, HomeItemJson } from "./homeEdit";
 import { QuickAskField, QuickSeed } from "./QuickAsk";
 import { openStudyMenu } from "./StudyMenu";
 import { messages } from "./copy/messages";
@@ -15,7 +19,6 @@ import {
   Modal,
   PromptDialog,
   PromptState,
-  coverGradient,
   pickLocalImage,
 } from "./ui";
 import {
@@ -26,76 +29,28 @@ import {
   IcFolder,
   IcGrid,
   IcImage,
+  IcLink,
   IcPlus,
   IcRadar,
   IcRename,
+  IcRotateCcw,
+  IcRotateCw,
   IcSearch,
+  IcExport,
   IcSettings,
   IcTrash,
   IcUngroup,
 } from "./icons";
 import { keyLabel } from "./platform";
 
-/** Short group title from the two tiles that formed it. */
-function makeGroupName(a: string, b: string): string {
-  const left = (a || "Note").trim() || "Note";
-  const right = (b || "Note").trim() || "Note";
-  const joined = `${left} · ${right}`;
-  return joined.length > 36 ? `${joined.slice(0, 33)}…` : joined;
-}
-
-const HOME_TILE_MIN = 112;
+/** Largest a Home tile gets; Home shrinks them from there until everything fits (HomeOrbit). */
 const HOME_TILE_MAX = 240;
-const HOME_TILE_DEFAULT = 168;
-
-function clampHomeTileSize(n: number): number {
-  return Math.min(HOME_TILE_MAX, Math.max(HOME_TILE_MIN, Math.round(n)));
-}
-
-/** FLIP animate tiles after a layout change (size / column reflow). */
-function flipHomeTiles(root: HTMLElement | null, apply: () => void) {
-  if (!root) {
-    apply();
-    return;
-  }
-  const tiles = Array.from(root.querySelectorAll<HTMLElement>(".tile[data-path]"));
-  const first = new Map(tiles.map((el) => [el.dataset.path!, el.getBoundingClientRect()]));
-  apply();
-  requestAnimationFrame(() => {
-    for (const el of tiles) {
-      const path = el.dataset.path;
-      if (!path) continue;
-      const a = first.get(path);
-      if (!a) continue;
-      const b = el.getBoundingClientRect();
-      const dx = a.left - b.left;
-      const dy = a.top - b.top;
-      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
-      el.style.transition = "none";
-      el.style.transform = `translate(${dx}px, ${dy}px)`;
-      el.classList.add("flip-animating");
-      requestAnimationFrame(() => {
-        el.style.transition = "";
-        el.style.transform = "";
-        const clear = () => {
-          el.classList.remove("flip-animating");
-          el.removeEventListener("transitionend", clear);
-        };
-        el.addEventListener("transitionend", clear);
-        window.setTimeout(clear, 220);
-      });
-    }
-  });
-}
-
-type HomeItemJson =
-  | { kind: "notebook"; path: string }
-  | { kind: "note"; path: string }
-  | { kind: "group"; name: string; items: HomeItemJson[] };
 
 type Props = {
   onOpenNotebook: (path: string) => void;
   onOpenStandalone: (path: string) => void;
+  /** Open a note inside its notebook (recent notes, Continue). */
+  onOpenNote?: (notebookPath: string, notePath: string) => void;
   onToast: (msg: string) => void;
   onOpenSearch: () => void;
   onBlankNote: () => void;
@@ -103,8 +58,6 @@ type Props = {
   onCalc?: () => void;
   onAnalyze?: () => void;
   onOpenSettings: () => void;
-  settings: Settings;
-  onSettingsChange: (s: Settings) => void;
   /** Customer trial is over: open and look, do not create or rename. */
   expired?: boolean;
   /** Days left in the trial, shown beside the name. */
@@ -112,6 +65,8 @@ type Props = {
   onOpenLicense?: () => void;
   /** Open this notebook's Moodle course in a floating window. */
   onOpenCourseMoodle?: (path: string, name: string) => void;
+  /** Opens the notebook with its export dialog up, for every note in it. */
+  onExportNotebook?: (path: string) => void;
   /** Bumped by the app when Home changed outside this view (study setup, new notes). */
   reloadKey?: number;
 };
@@ -123,6 +78,7 @@ type ScanProgress = { walked: number; found: number; path: string };
 export function HomeView({
   onOpenNotebook,
   onOpenStandalone,
+  onOpenNote,
   onToast,
   onOpenSearch,
   onBlankNote,
@@ -130,12 +86,11 @@ export function HomeView({
   onCalc,
   onAnalyze,
   onOpenSettings,
-  settings,
-  onSettingsChange,
   expired = false,
   trialDays = null,
   onOpenLicense,
   onOpenCourseMoodle,
+  onExportNotebook,
   reloadKey = 0,
 }: Props) {
   const [tiles, setTiles] = useState<HomeTile[]>([]);
@@ -144,69 +99,10 @@ export function HomeView({
   const [ctx, setCtx] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState>(null);
   const [prompt, setPrompt] = useState<PromptState>(null);
-  const [groupOpen, setGroupOpen] = useState<string | null>(null);
+  const [recent, setRecent] = useState<Record<string, RecentNote[]>>({});
   const [addMenu, setAddMenu] = useState<{ x: number; y: number } | null>(null);
-  const [tileSize, setTileSize] = useState(() =>
-    clampHomeTileSize(settings.home_tile_size ?? HOME_TILE_DEFAULT),
-  );
-  const dragRef = useRef<{
-    path: string;
-    x: number;
-    y: number;
-    cx: number;
-    cy: number;
-    active: boolean;
-    pointerId: number;
-    group?: string;
-  } | null>(null);
-  const dropHintRef = useRef<{ path: string; zone: "before" | "after" | "into" } | null>(null);
-  const suppressClick = useRef(false);
   const shellRef = useRef<HTMLDivElement>(null);
-  const tileSizeSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const draggingPathRef = useRef<string | null>(null);
-  const [dropHint, setDropHint] = useState<{ path: string; zone: "before" | "after" | "into" } | null>(null);
-  const [draggingPath, setDraggingPath] = useState<string | null>(null);
-
-  useEffect(() => {
-    draggingPathRef.current = draggingPath;
-  }, [draggingPath]);
-
-  useEffect(() => {
-    setTileSize(clampHomeTileSize(settings.home_tile_size ?? HOME_TILE_DEFAULT));
-  }, [settings.home_tile_size]);
-
-  useEffect(
-    () => () => {
-      if (tileSizeSaveTimer.current) clearTimeout(tileSizeSaveTimer.current);
-    },
-    [],
-  );
-
-  const applyTileSize = useCallback(
-    (raw: number) => {
-      const next = clampHomeTileSize(raw);
-      if (next === tileSize) return;
-      const root = shellRef.current;
-      // Set the CSS var synchronously so FLIP measures the reflowed layout.
-      flipHomeTiles(draggingPathRef.current ? null : root, () => {
-        root?.style.setProperty("--home-tile-min", `${next}px`);
-        setTileSize(next);
-      });
-
-      const saved = { ...settings, home_tile_size: next };
-      onSettingsChange(saved);
-      if (tileSizeSaveTimer.current) clearTimeout(tileSizeSaveTimer.current);
-      tileSizeSaveTimer.current = setTimeout(() => {
-        void api.saveSettings(saved).catch((e) => onToast(String(e)));
-      }, 280);
-    },
-    [tileSize, settings, onSettingsChange, onToast],
-  );
-
-  const setHint = (h: { path: string; zone: "before" | "after" | "into" } | null) => {
-    dropHintRef.current = h;
-    setDropHint(h);
-  };
+  const orbitRef = useRef<OrbitControl | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -220,14 +116,28 @@ export function HomeView({
     refresh();
   }, [refresh, reloadKey]);
 
+  // Recent notes for the notebooks on Home, after the first paint, so Home never waits on the disk.
   useEffect(() => {
-    if (!groupOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setGroupOpen(null);
+    const paths = tiles
+      .flatMap((t) => (t.kind === "group" ? (t.group_items ?? []) : [t]))
+      .filter((t) => !t.missing)
+      .map((t) => t.path);
+    if (!paths.length) {
+      setRecent({});
+      return;
+    }
+    let dead = false;
+    const id = window.setTimeout(() => {
+      api
+        .homeRecent(paths)
+        .then((r) => !dead && setRecent(r))
+        .catch(() => {});
+    }, 0);
+    return () => {
+      dead = true;
+      window.clearTimeout(id);
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [groupOpen]);
+  }, [tiles]);
 
   /* ── adding ── */
   const addNotebooks = async () => {
@@ -347,119 +257,115 @@ export function HomeView({
     await refresh();
   };
 
-  const keyOf = (it: HomeItemJson) => (it.kind === "group" ? `group:${it.name}` : it.path);
-
-  const moveTile = async (fromKey: string, toKey: string, zone: "before" | "after" | "into") => {
-    if (fromKey === toKey) return;
-    try {
-      const items = await loadItems();
-      const fromIdx = items.findIndex((i) => keyOf(i) === fromKey);
-      if (fromIdx < 0) return;
-      const [moved] = items.splice(fromIdx, 1);
-      const toIdx = items.findIndex((i) => keyOf(i) === toKey);
-      if (toIdx < 0) {
-        items.splice(fromIdx, 0, moved);
-        return;
-      }
-      if (zone === "into" && moved.kind !== "group") {
-        const target = items[toIdx];
-        if (target.kind === "group") {
-          target.items.push(moved);
-        } else {
-          const a =
-            tiles.find((t) => t.kind !== "group" && t.path === target.path)?.name ?? "Note";
-          const b =
-            tiles.find((t) => t.kind !== "group" && t.path === moved.path)?.name ?? "Note";
-          items[toIdx] = { kind: "group", name: makeGroupName(a, b), items: [target, moved] };
-        }
-      } else {
-        const insertAt = zone === "before" ? toIdx : toIdx + 1;
-        items.splice(insertAt, 0, moved);
-      }
-      await saveItems(items);
-    } catch (e) {
-      onToast(`Couldn't rearrange: ${e}`);
+  const nameOf = (path: string) => {
+    for (const t of tiles) {
+      if (t.path === path) return t.name;
+      const hit = t.group_items?.find((g) => g.path === path);
+      if (hit) return hit.name;
     }
+    // Not on screen yet (just added): the folder or file name, as Home will show it.
+    return path.split(/[\\/]/).pop()?.replace(/\.note$/i, "") || "Note";
   };
 
-  const moveWithinGroup = async (
-    groupName: string,
-    fromPath: string,
-    toPath: string,
-    zone: "before" | "after",
-  ) => {
-    if (fromPath === toPath) return;
+  /** Loads home.json, applies one change (homeEdit.ts) and saves it if anything changed. */
+  const change = async (apply: (items: HomeItemJson[]) => boolean, failed = "Couldn't rearrange"): Promise<boolean> => {
     try {
       const items = await loadItems();
-      const g = items.find((i) => i.kind === "group" && i.name === groupName);
-      if (!g || g.kind !== "group") return;
-      const fromIdx = g.items.findIndex((i) => i.kind !== "group" && i.path === fromPath);
-      if (fromIdx < 0) return;
-      const [moved] = g.items.splice(fromIdx, 1);
-      const toIdx = g.items.findIndex((i) => i.kind !== "group" && i.path === toPath);
-      if (toIdx < 0) {
-        g.items.splice(fromIdx, 0, moved);
-        return;
-      }
-      const insertAt = zone === "before" ? toIdx : toIdx + 1;
-      g.items.splice(insertAt, 0, moved);
+      if (!apply(items)) return false;
       await saveItems(items);
+      return true;
     } catch (e) {
-      onToast(`Couldn't rearrange: ${e}`);
+      onToast(`${failed}: ${e}`);
+      return false;
     }
   };
-
-  const removeFromGroup = async (groupName: string, path: string) => {
-    try {
-      const items = await loadItems();
-      const g = items.find((i) => i.kind === "group" && i.name === groupName);
-      if (!g || g.kind !== "group") return;
-      const idx = g.items.findIndex((i) => i.kind !== "group" && i.path === path);
-      if (idx < 0) return;
-      const [moved] = g.items.splice(idx, 1);
-      const gi = items.indexOf(g);
-      items.splice(gi + 1, 0, moved);
-      if (g.items.length <= 1) {
-        if (g.items.length === 1) items.splice(items.indexOf(g), 1, g.items[0]);
-        else items.splice(items.indexOf(g), 1);
-        setGroupOpen(null);
-      }
-      await saveItems(items);
-    } catch (e) {
-      onToast(`Couldn't ungroup: ${e}`);
-    }
+  const moveItem = (path: string, target: DropTarget) => change((items) => edit.moveItem(items, path, target, nameOf));
+  const moveCluster = (id: string, zone: Zone, before: string | null) =>
+    change((items) => edit.moveCluster(items, id, zone, before, nameOf), "Couldn't move");
+  const toggleCollapse = (id: string) => change((items) => edit.toggleCollapse(items, id, nameOf));
+  const pairWith = (id: string, otherId: string) => change((items) => edit.pairWith(items, id, otherId, nameOf));
+  const rotateGroup = (id: string, dir: 1 | -1) => {
+    orbitRef.current?.capture();
+    return change((items) => edit.rotateGroup(items, id, dir, nameOf));
   };
+  const unpair = (id: string) => change((items) => edit.unpair(items, id, nameOf));
+  const ungroup = (id: string) => change((items) => edit.ungroup(items, id, nameOf));
 
-  const renameGroup = (oldName: string) => {
+  const renameGroup = (id: string) => {
+    const tile = tiles.find((t) => t.kind === "group" && (t.group_id ?? t.path) === id);
     setPrompt({
       title: "Rename group",
       label: "Group name",
-      initial: oldName,
+      initial: tile?.name ?? "",
       onOk: async (name) => {
-        if (!name.trim()) return;
-        const items = await loadItems();
-        const g = items.find((i) => i.kind === "group" && i.name === oldName);
-        if (g && g.kind === "group") g.name = name.trim();
-        await saveItems(items);
-        if (groupOpen === oldName) setGroupOpen(name.trim());
+        await change((items) => edit.renameGroup(items, id, name, nameOf));
       },
     });
   };
 
+  const clusterMenu = (id: string, x: number, y: number) => {
+    const me = tiles.find((t) => t.kind === "group" && (t.group_id ?? t.path) === id);
+    if (!me) return;
+    const fold: MenuItem = {
+      label: me.collapsed ? "Open" : "Fold away",
+      icon: <IcGrid size={14} />,
+      onClick: () => (orbitRef.current ? orbitRef.current.toggle(id) : void toggleCollapse(id)),
+    };
+    if (expired) {
+      setCtx({ x, y, items: [fold] });
+      return;
+    }
+    const idOf = (t: HomeTile) => t.group_id ?? t.path;
+    const others = tiles.filter((t) => t.kind === "group" && idOf(t) !== id && idOf(t) !== me.pair);
+    const items: MenuItem[] = [
+      { label: "Rename group", icon: <IcRename size={14} />, onClick: () => renameGroup(id) },
+      fold,
+      ...others.map(
+        (o): MenuItem => ({
+          label: `Pair with ${o.name}`,
+          icon: <IcBook size={14} />,
+          onClick: () => void pairWith(id, idOf(o)),
+        }),
+      ),
+    ];
+    // Also how touch and the keyboard move a group.
+    const zoneNames: [Zone, string][] = [["left", "Move to the left"], ["center", "Move to the middle"], ["right", "Move to the right"]];
+    const here = me.zone === "left" || me.zone === "right" ? me.zone : "center";
+    for (const [z, label] of zoneNames) {
+      if (z !== here && !(me.pair && z === "center"))
+        items.push({
+          label,
+          icon: <IcGrid size={14} />,
+          onClick: () => {
+            orbitRef.current?.capture();
+            void moveCluster(id, z, null);
+          },
+        });
+    }
+    if (!me.collapsed && (me.group_items?.length ?? 0) > 1) {
+      items.push(
+        { label: "Rotate left", icon: <IcRotateCcw size={14} />, onClick: () => void rotateGroup(id, -1) },
+        { label: "Rotate right", icon: <IcRotateCw size={14} />, onClick: () => void rotateGroup(id, 1) },
+      );
+    }
+    if (me.pair) items.push({ label: "Unpair", icon: <IcUngroup size={14} />, onClick: () => void unpair(id) });
+    items.push("sep", { label: "Ungroup", icon: <IcUngroup size={14} />, onClick: () => void ungroup(id) });
+    setCtx({ x, y, items });
+  };
+
+  /** Opens the Study pane on a linked Gemini notebook (the pane may need a moment to appear). */
+  const openGemini = async (url: string) => {
+    window.dispatchEvent(new Event("pl:notebook-open"));
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => setTimeout(r, 300));
+      if (await api.gnbGo(url).then(() => true, () => false)) return;
+    }
+    onToast("Couldn't open the Study pane.");
+  };
+
   /* ── tile actions ── */
   const tileMenu = (tile: HomeTile): MenuItem[] => {
-    if (expired) {
-      if (tile.kind === "group") {
-        return [{ label: "Open group", icon: <IcGrid size={14} />, onClick: () => setGroupOpen(tile.name) }];
-      }
-      return [];
-    }
-    if (tile.kind === "group") {
-      return [
-        { label: "Open group", icon: <IcGrid size={14} />, onClick: () => setGroupOpen(tile.name) },
-        { label: "Rename group", icon: <IcRename size={14} />, onClick: () => renameGroup(tile.name) },
-      ];
-    }
+    if (expired) return [];
     const items: MenuItem[] = [];
     if (tile.missing) {
       items.push({
@@ -482,6 +388,14 @@ export function HomeView({
           rewrite(items2);
           await saveItems(items2);
         },
+      });
+    }
+    if (tile.kind === "notebook" && !tile.missing && tile.gemini_url) {
+      const url = tile.gemini_url;
+      items.push({
+        label: "Open Gemini Notebook",
+        icon: <IcLink size={14} />,
+        onClick: () => void openGemini(url),
       });
     }
     if (tile.kind === "notebook" && !tile.missing) {
@@ -524,6 +438,11 @@ export function HomeView({
           label: "Open Moodle for this course",
           icon: <IcBook size={14} />,
           onClick: () => onOpenCourseMoodle?.(tile.path, tile.name),
+        },
+        {
+          label: "Export…",
+          icon: <IcExport size={14} />,
+          onClick: () => onExportNotebook?.(tile.path),
         },
         {
           label: "Change description",
@@ -581,10 +500,6 @@ export function HomeView({
   };
 
   const openTile = (tile: HomeTile) => {
-    if (tile.kind === "group") {
-      setGroupOpen(tile.name);
-      return;
-    }
     if (tile.missing) {
       onToast("Missing on disk — right-click to locate or remove");
       return;
@@ -593,208 +508,12 @@ export function HomeView({
     else onOpenStandalone(tile.path);
   };
 
-  /* ── pointer drag (HTML5 DnD is unreliable in WebView2) ── */
-  const zoneAt = (
-    clientX: number,
-    el: HTMLElement,
-    allowInto: boolean,
-  ): "before" | "after" | "into" => {
-    const r = el.getBoundingClientRect();
-    const rel = (clientX - r.left) / Math.max(1, r.width);
-    if (allowInto && rel > 0.33 && rel < 0.67) return "into";
-    return rel <= 0.5 ? "before" : "after";
-  };
 
-  const tileUnderPoint = (clientX: number, clientY: number, group?: string): HTMLElement | null => {
-    const sel = group ? ".group-grid .tile[data-path]" : ".home-grid .tile[data-path]";
-    const nodes = document.querySelectorAll<HTMLElement>(sel);
-    for (const el of nodes) {
-      const r = el.getBoundingClientRect();
-      if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
-        return el;
-      }
-    }
-    return null;
-  };
-
-  const updateDropTarget = (clientX: number, clientY: number, fromPath: string, group?: string) => {
-    const best = tileUnderPoint(clientX, clientY, group);
-    const path = best?.dataset.path;
-    if (!best || !path || path === fromPath) {
-      if (dropHintRef.current) setHint(null);
-      return;
-    }
-    const zone = zoneAt(clientX, best, !group);
-    const prev = dropHintRef.current;
-    if (!prev || prev.path !== path || prev.zone !== zone) setHint({ path, zone });
-  };
-
-  const endDrag = async () => {
-    const d = dragRef.current;
-    dragRef.current = null;
-    const hint = dropHintRef.current;
-    setDraggingPath(null);
-    setHint(null);
-    if (!d?.active) return;
-    suppressClick.current = true;
-    if (d.group) {
-      if (hint && hint.path !== d.path) {
-        await moveWithinGroup(
-          d.group,
-          d.path,
-          hint.path,
-          hint.zone === "before" ? "before" : "after",
-        );
-      } else if (!tileUnderPoint(d.cx, d.cy, d.group)) {
-        // Dropped on empty group chrome → remove from group.
-        await removeFromGroup(d.group, d.path);
-      }
-      return;
-    }
-    if (hint && hint.path !== d.path) await moveTile(d.path, hint.path, hint.zone);
-  };
-
-  const renderTile = (tile: HomeTile, inGroup?: string) => (
-    <div
-      key={tile.path}
-      data-path={tile.path}
-      role="button"
-      tabIndex={0}
-      aria-label={tile.name || "Untitled"}
-      className={[
-        "tile",
-        tile.missing ? "missing" : "",
-        draggingPath === tile.path ? "dragging" : "",
-        dropHint?.path === tile.path
-          ? `drop-${inGroup && dropHint.zone === "into" ? "after" : dropHint.zone}`
-          : "",
-      ].join(" ")}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          openTile(tile);
-        }
-      }}
-      onPointerDown={(e) => {
-        if (e.button !== 0) return;
-        if ((e.target as HTMLElement).closest("button, input, a")) return;
-        try {
-          (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-        } catch {
-          /* ignore */
-        }
-        dragRef.current = {
-          path: tile.path,
-          x: e.clientX,
-          y: e.clientY,
-          cx: e.clientX,
-          cy: e.clientY,
-          active: false,
-          pointerId: e.pointerId,
-          group: inGroup,
-        };
-      }}
-      onPointerMove={(e) => {
-        const d = dragRef.current;
-        if (!d || d.pointerId !== e.pointerId || d.path !== tile.path) return;
-        d.cx = e.clientX;
-        d.cy = e.clientY;
-        const dx = e.clientX - d.x;
-        const dy = e.clientY - d.y;
-        if (!d.active) {
-          if (dx * dx + dy * dy < 49) return;
-          d.active = true;
-          suppressClick.current = true;
-          setDraggingPath(d.path);
-        }
-        updateDropTarget(e.clientX, e.clientY, d.path, d.group);
-      }}
-      onPointerUp={async (e) => {
-        const d = dragRef.current;
-        if (!d || d.pointerId !== e.pointerId || d.path !== tile.path) return;
-        try {
-          (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
-        } catch {
-          /* ignore */
-        }
-        d.cx = e.clientX;
-        d.cy = e.clientY;
-        const wasDrag = d.active;
-        await endDrag();
-        if (!wasDrag && !suppressClick.current) openTile(tile);
-        if (wasDrag) {
-          window.setTimeout(() => {
-            suppressClick.current = false;
-          }, 0);
-        }
-      }}
-      onPointerCancel={() => {
-        void endDrag();
-      }}
-      onClick={(e) => {
-        if (suppressClick.current) {
-          e.preventDefault();
-          e.stopPropagation();
-          suppressClick.current = false;
-        }
-      }}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        setCtx({ x: e.clientX, y: e.clientY, items: tileMenu(tile) });
-      }}
-    >
-      <div className="tile-cover" style={{ background: coverGradient(tile.name) }}>
-        {tile.kind === "group" ? (
-          <div className="mosaic">
-            {(tile.group_items ?? []).slice(0, 4).map((g) => (
-              <div key={g.path} style={{ background: coverGradient(g.name) }}>
-                {g.cover_png_base64 ? (
-                  <img src={`data:image/png;base64,${g.cover_png_base64}`} alt="" draggable={false} />
-                ) : g.kind === "note" ? (
-                  <IcDoc size={16} />
-                ) : (
-                  <IcBook size={16} />
-                )}
-              </div>
-            ))}
-          </div>
-        ) : tile.cover_png_base64 ? (
-          <img src={`data:image/png;base64,${tile.cover_png_base64}`} alt="" draggable={false} />
-        ) : (
-          <div className="fallback">{tile.kind === "note" ? <IcDoc size={34} /> : <IcBook size={34} />}</div>
-        )}
-        {tile.missing && <span className="tile-badge">missing</span>}
-        {inGroup && (
-          <button
-            type="button"
-            className="tile-ungroup"
-            title="Remove from group"
-            aria-label="Remove from group"
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation();
-              void removeFromGroup(inGroup, tile.path);
-            }}
-          >
-            <IcUngroup size={14} />
-          </button>
-        )}
-      </div>
-      <div className="tile-name">{tile.name || "Untitled"}</div>
-      {tile.description && !inGroup && <div className="tile-tip">{tile.description}</div>}
-    </div>
-  );
-
-  const groupTiles = groupOpen
-    ? tiles.find((t) => t.kind === "group" && t.name === groupOpen)?.group_items ?? []
-    : [];
-
-  const tileMinStyle = { ["--home-tile-min" as string]: `${tileSize}px` };
 
   return (
-    <div className="app-shell" ref={shellRef} style={tileMinStyle}>
+    <div className="app-shell" ref={shellRef}>
       {expired && <div className="expiry-banner">{messages.expiredBanner}</div>}
-      <div className="topbar">
+      <div className="topbar home-topbar">
         <div className="topbar-start">
           <div className="brand">
             Paperlike
@@ -807,7 +526,7 @@ export function HomeView({
             disabled={expired}
             title={expired ? messages.expiredBanner : "Start a new note"}
           >
-            <IcPlus size={15} /> New note
+            <IcPlus size={15} /> <span className="tb-label">New note</span>
           </button>
           <button
             className="btn outline"
@@ -820,23 +539,11 @@ export function HomeView({
               setAddMenu({ x: r.left, y: r.bottom + 4 });
             }}
           >
-            <IcPlus size={15} /> Add
+            <IcPlus size={15} /> <span className="tb-label">Add</span>
             <IcChevron size={12} />
           </button>
         </div>
         <div className="topbar-end">
-          <label className="home-tile-size" title="Notebook size">
-            <IcGrid size={14} />
-            <input
-              type="range"
-              min={HOME_TILE_MIN}
-              max={HOME_TILE_MAX}
-              step={8}
-              value={tileSize}
-              aria-label="Notebook size"
-              onChange={(e) => applyTileSize(Number(e.target.value))}
-            />
-          </label>
           <button className="btn icon" title={keyLabel("Search everywhere (Ctrl+Shift+F)")} aria-label="Search everywhere" onClick={onOpenSearch}>
             <IcSearch size={16} />
           </button>
@@ -849,7 +556,7 @@ export function HomeView({
             disabled={expired}
             onClick={(e) => openStudyMenu({ anchor: e.currentTarget.getBoundingClientRect() })}
           >
-            <IcAsk size={15} /> Study
+            <IcAsk size={15} /> <span className="tb-label">Study</span>
           </button>
           <button className="btn icon" data-tour="home-settings" title="Settings" aria-label="Settings" onClick={onOpenSettings}>
             <IcSettings size={16} />
@@ -862,9 +569,25 @@ export function HomeView({
       )}
 
       <div className="home-scroll">
-        <div className="grid home-grid" data-tour="home-grid">
-          {tiles.map((t) => renderTile(t))}
-        </div>
+        {!!tiles.length && (
+          <HomeOrbit
+            tiles={tiles}
+            tileSize={HOME_TILE_MAX}
+            recent={recent}
+            locked={expired}
+            onOpen={openTile}
+            onOpenNote={(notebook, note) => (notebook ? onOpenNote?.(notebook, note) : onOpenStandalone(note))}
+            onTileMenu={(tile, x, y) => {
+              const items = tileMenu(tile);
+              if (items.length) setCtx({ x, y, items });
+            }}
+            onClusterMenu={clusterMenu}
+            onMoveItem={moveItem}
+            onMoveCluster={moveCluster}
+            onToggleCollapse={toggleCollapse}
+            controlRef={orbitRef}
+          />
+        )}
         {!tiles.length && (
           <div className="empty-state">
             <div className="big empty-icon" aria-hidden>
@@ -999,46 +722,6 @@ export function HomeView({
         </Modal>
       )}
 
-      {/* group overlay */}
-      {groupOpen && (
-        <div
-          className="group-overlay"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setGroupOpen(null);
-          }}
-        >
-          <div className="group-panel" role="dialog" aria-label={groupOpen}>
-            <header className="group-panel-head">
-              <div className="group-panel-titles">
-                <h2>{groupOpen}</h2>
-                <p>
-                  {groupTiles.length} item{groupTiles.length === 1 ? "" : "s"} · drag to reorder ·
-                  drop on empty space to remove
-                </p>
-              </div>
-              <div className="group-panel-actions">
-                <button className="btn outline" onClick={() => renameGroup(groupOpen)}>
-                  <IcRename size={14} /> Rename
-                </button>
-                <button className="btn primary" onClick={() => setGroupOpen(null)}>
-                  Done
-                </button>
-              </div>
-            </header>
-            <div className="group-grid">
-              {groupTiles.map((t) => renderTile(t, groupOpen))}
-              {!groupTiles.length && (
-                <div className="group-empty">
-                  <div className="big empty-icon" aria-hidden>
-                    <IcGrid size={36} />
-                  </div>
-                  <div>This group is empty</div>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
 
       {ctx && <ContextMenu x={ctx.x} y={ctx.y} items={ctx.items} onClose={() => setCtx(null)} />}
       <ConfirmDialog state={confirm} onClose={() => setConfirm(null)} />

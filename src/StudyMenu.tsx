@@ -1,4 +1,9 @@
+import { useCoverNative } from "./nativeCover";
 import { KeyboardEvent as ReactKeyboardEvent, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { selectedNoteArea } from "./canvasAnchor";
+import { toggleNotebook } from "./CalendarPane";
+import { requestStudy } from "./NotebookBar";
+import { currentNoteSelection } from "./QuickAsk";
 import { CHAT_HOSTS, CHAT_NAME, ChatHost, defaultHost, setDefaultHost, subscribeDefaultHost } from "./chat";
 import { checkSignIn, SIGNIN_LABEL, SignIn, useSignIn } from "./chatStatus";
 import { loadQuizPrefs, QUIZ_COUNTS, QUIZ_KINDS, QuizPrefs, QuizScope, saveQuizPrefs } from "./quiz";
@@ -34,6 +39,7 @@ function entries(): Entry[] {
   const kept = note?.history.length ?? 0;
   return [
     { id: "ask", key: "A", label: a.askOpen ? "Close the Ask pane" : "Ask in pane", hint: "Chat beside the note, with it attached", run: a.onAskPane },
+    { id: "notebook", key: "N", label: "Gemini Notebook", hint: "Explain topics and methods from your course material", run: toggleNotebook },
     { id: "quiz", key: "Q", label: "Quiz me…", hint: "Scope, number of cards and question type", run: a.onQuiz },
     { id: "brief", key: "S", label: "Study sheet, formulas, explain…", hint: "From the notes you pick", run: a.onBrief },
     {
@@ -52,7 +58,16 @@ export function studyMenuItems(at: { x: number; y: number }): MenuItem[] {
   const list = entries();
   if (!list.length) return [];
   const host = defaultHost();
+  const looking = currentNoteSelection();
+  const onCourse = !!(looking || selectedNoteArea());
+  const course: MenuItem[] = onCourse
+    ? [
+        { label: "Explain from course", title: "Ask the course notebook about this", onClick: () => requestStudy("explain", looking) },
+        { label: "Learn this method", title: "Steps, traps, and how a worked solution maps onto them", onClick: () => requestStudy("method", looking) },
+      ]
+    : [];
   return [
+    ...course,
     ...list.map((e) => ({ label: e.label, hint: e.key, disabled: e.disabled, title: e.hint, onClick: e.run })),
     { label: `AI: ${CHAT_NAME[host]}…`, title: "Switch the AI and see whether you are signed in", onClick: () => openStudyMenu(at) },
   ];
@@ -121,6 +136,7 @@ export function ProviderSwitch({ compact }: { compact?: boolean }) {
 /** The popup. Mounted once by the App; opened by openStudyMenu. */
 export function StudyMenu() {
   const [at, setAt] = useState<{ x: number; y: number } | null>(null);
+  useCoverNative(!!at, ".study-menu");
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
   const ref = useRef<HTMLDivElement>(null);
   const note = useOpenQuizNote();
@@ -230,7 +246,7 @@ export function StudyMenu() {
       <div className="study-head">
         Study <span className="muted">{keyLabel("Ctrl+J")}</span>
       </div>
-      {group(["ask"])}
+      {group(["ask", "notebook"])}
       <hr />
       {group(["quiz", "brief", "review"])}
       <hr />

@@ -1,3 +1,4 @@
+import { useCoverNative } from "./nativeCover";
 import { ReactNode, useEffect, useRef, useState } from "react";
 import { IcClose } from "./icons";
 import { imageDataUrl } from "./stillImage";
@@ -18,6 +19,7 @@ export function Modal({
   wide?: boolean;
   className?: string;
 }) {
+  useCoverNative(true);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -48,6 +50,9 @@ export type ConfirmState = {
   okLabel?: string;
   danger?: boolean;
   onOk: () => void;
+  /** A second action, between Cancel and the main button. */
+  altLabel?: string;
+  onAlt?: () => void;
 } | null;
 
 export function ConfirmDialog({
@@ -67,6 +72,17 @@ export function ConfirmDialog({
           <button className="btn outline" onClick={onClose}>
             Cancel
           </button>
+          {state.altLabel && state.onAlt && (
+            <button
+              className="btn outline"
+              onClick={() => {
+                state.onAlt?.();
+                onClose();
+              }}
+            >
+              {state.altLabel}
+            </button>
+          )}
           <button
             className={state.danger ? "btn danger-fill" : "btn primary"}
             onClick={() => {
@@ -181,6 +197,7 @@ export function ContextMenu({
   onClose: () => void;
   header?: ReactNode;
 }) {
+  useCoverNative(true, ".menu");
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ x, y });
   useEffect(() => {
@@ -253,8 +270,8 @@ export function coverGradient(name: string): string {
   return `linear-gradient(135deg, hsl(${h} 42% 52%), hsl(${(h + 40) % 360} 46% 38%))`;
 }
 
-/* ── bytes → base64 (chunked; avoids call-stack overflow on big files) ── */
-export function bytesToB64(bytes: Uint8Array): string {
+/* ── bytes → base64 (chunked; avoids call-stack overflow on big files); notebook covers only ── */
+function bytesToB64(bytes: Uint8Array): string {
   let binary = "";
   const chunk = 0x8000;
   for (let i = 0; i < bytes.length; i += chunk) {
@@ -263,17 +280,10 @@ export function bytesToB64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-export function b64ToBytes(b64: string): Uint8Array {
-  const binary = atob(b64);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
-  return out;
-}
-
 export type PickedImage = { name: string; b64: string; width: number; height: number };
 
-/** Natural pixel size of a base64 image, so it can be placed at the right aspect ratio. */
-export function imageSize(b64: string): Promise<{ width: number; height: number }> {
+/** Natural pixel size of a base64 image (a picked cover). */
+function imageSize(b64: string): Promise<{ width: number; height: number }> {
   return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => resolve({ width: img.naturalWidth || 1, height: img.naturalHeight || 1 });
@@ -291,18 +301,6 @@ export function fitImage(
 ): { width: number; height: number } {
   const scale = Math.min(1, maxW / width, maxH / height);
   return { width: Math.round(width * scale), height: Math.round(height * scale) };
-}
-
-export function pickLocalPdf(): Promise<File[]> {
-  return new Promise((resolve) => {
-    const input = document.createElement("input");
-    input.type = "file";
-    input.accept = "application/pdf,.pdf";
-    input.multiple = true;
-    input.onchange = () => resolve([...(input.files ?? [])]);
-    input.oncancel = () => resolve([]);
-    input.click();
-  });
 }
 
 export async function pickLocalImage(multiple = false): Promise<PickedImage[]> {

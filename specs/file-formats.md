@@ -37,10 +37,20 @@ Rules:
 - A note is self-contained: every picture and PDF lives in its `media/`, never as a
   path to an outside file, so a copied `.note` opens anywhere. An object whose media
   entry is missing still opens and saves; it shows as a missing picture or page.
-- Saving is incremental: the editor sends only files that are not in the note on disk
-  yet and names the rest (`media_keep`), which are copied over from the existing file.
-  If a named file is not there, the save is redone with every file. Large PDFs are
-  therefore not resent on each autosave.
+- Media is named by content key the moment it enters the editor (picked, dropped,
+  pasted, downloaded): `media/<first 16 hex of SHA-256>.<ext>`. The editor holds only
+  keys; the bytes stay in the app's media store (`src-tauri/src/media.rs`) — in a note
+  file, read straight from the ZIP, or staged in `%LOCALAPPDATA%\Paperlike\cache\media`
+  until a note saves them — and load over the `plmedia` protocol (byte ranges for
+  PDFs). Saving streams the new ZIP: `note.json`, then each file the objects use,
+  copied as stored bytes from wherever the store has it (this note's previous version,
+  another open note, staging). Nothing is decoded or held whole in memory. Notes from
+  before content keys get keys when opened; the next save writes those names.
+  **Safety rules:** one save per note at a time (a second waits and copies from the
+  first one's file); the new ZIP is written under a temp name of its own and every
+  entry is read through (CRC-32) before it replaces the note; a save that could not
+  read a media file the note on disk already holds is refused with an error, and the
+  old file stays. Media that was never in the file is skipped, as before.
 - Writers MUST produce `note.json` as UTF-8, pretty-printed with 2-space indent
   (human inspectability is a goal; file size is not a concern at note scale).
 
@@ -256,6 +266,8 @@ both themes and in exports.
 
 The bytes live in `media/` like images and PDFs; `name` is the original file name
 used for Open and Save as, `size` is in bytes. `locked` works as on other objects.
+An audio chip may set `collapsed: true`; the card is then a 56×28 bar. Omitted
+when the card is open. `width` and `height` stay the expanded size.
 
 ### 1.4 Versioning & robustness
 
@@ -298,9 +310,15 @@ Files in a notebook folder that are neither `*.note` nor `.notebook_data` are
     "created":      [ { "after": "10-21" } ],
     "created_desc": []
   },
-  "sort": "name"                                  // optional; note-list order — see §2.3
+  "sort": "name",                                 // optional; note-list order — see §2.3
+  "gemini_notebook_url": "https://notebook.google.com/notebook/<id>", // optional; the course's Gemini Notebook, no query (no account slot)
+  "gemini_view": { "tab": "studio", "source": "Week 5.pdf" }          // optional; where the pane was in it: tab (sources | chat | studio) and the open source's title
 }
 ```
+
+`gemini_notebook_url` and `gemini_view` are kept up to date while the Study pane is open (after the same
+page has stayed for three checks, about 10 s) and by **Link**; they hold no account name or email, because the
+file is synced. Older files without them load unchanged.
 
 The notebook's **name is the folder name**. "Change name" on Home renames the
 folder.

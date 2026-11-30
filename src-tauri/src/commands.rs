@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
 
 use crate::export::{self, ExportOptions, PageRect};
+use crate::media::{self, MediaInfo};
 use crate::naming;
 use crate::note::{self, NoteFile};
 use crate::notebook::{self, DetectedItem, NoteListItem, NotebookInfo};
@@ -59,6 +60,19 @@ pub struct HomeTile {
     pub missing: bool,
     pub group_name: Option<String>,
     pub group_items: Option<Vec<HomeTile>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gaps: Option<Vec<u32>>,
+    /// Notebooks: the Gemini notebook linked to it, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_url: Option<String>,
 }
 
 #[tauri::command]
@@ -73,12 +87,12 @@ fn item_to_tile(it: &HomeItem) -> HomeTile {
         HomeItem::Notebook { path } => {
             let p = Path::new(path);
             let missing = !notebook::is_notebook(p);
-            let (description, cover) = if !missing {
+            let (description, cover, gemini_url) = if !missing {
                 notebook::load_notebook_data(p)
-                    .map(|d| (d.description, d.cover.map(|c| c.png_base64)))
-                    .unwrap_or((None, None))
+                    .map(|d| (d.description, d.cover.map(|c| c.png_base64), d.gemini_notebook_url))
+                    .unwrap_or((None, None, None))
             } else {
-                (None, None)
+                (None, None, None)
             };
             HomeTile {
                 kind: "notebook".into(),
@@ -92,6 +106,12 @@ fn item_to_tile(it: &HomeItem) -> HomeTile {
                 missing,
                 group_name: None,
                 group_items: None,
+                group_id: None,
+                zone: None,
+                collapsed: false,
+                pair: None,
+                gaps: None,
+                gemini_url,
             }
         }
         HomeItem::Note { path } => {
@@ -108,17 +128,29 @@ fn item_to_tile(it: &HomeItem) -> HomeTile {
                 missing: !p.is_file(),
                 group_name: None,
                 group_items: None,
+                group_id: None,
+                zone: None,
+                collapsed: false,
+                pair: None,
+                gaps: None,
+                gemini_url: None,
             }
         }
-        HomeItem::Group { name, items } => HomeTile {
+        HomeItem::Group { name, items, id, zone, collapsed, pair, gaps } => HomeTile {
             kind: "group".into(),
-            path: format!("group:{name}"),
+            path: format!("group:{}", id.as_deref().unwrap_or(name)),
             name: name.clone(),
             description: None,
             cover_png_base64: None,
             missing: false,
             group_name: Some(name.clone()),
             group_items: Some(items.iter().map(item_to_tile).collect()),
+            group_id: id.clone(),
+            zone: zone.clone(),
+            collapsed: *collapsed,
+            pair: pair.clone(),
+            gaps: gaps.clone(),
+            gemini_url: None,
         },
     }
 }
@@ -141,14 +173,202 @@ pub(crate) fn add_paths_to_home(
                 notebook::ensure_notebook(&p).map_err(err_str)?;
             }
             if notebook::is_notebook(&p) {
-                home.items.push(HomeItem::Notebook { path });
+                place_with_folder_mates(&mut home.items, HomeItem::Notebook { path });
             }
         } else if p.extension().and_then(|e| e.to_str()) == Some("note") {
-            home.items.push(HomeItem::Note { path });
+            place_with_folder_mates(&mut home.items, HomeItem::Note { path });
         }
     }
     state::save_home(app_paths, &home).map_err(err_str)?;
     Ok(home)
+}
+
+/// A new Home item goes into the open cluster that holds the most items from the same folder
+/// (a new course from Moodle lands beside the others), or stays loose.
+fn place_with_folder_mates(items: &mut Vec<HomeItem>, new: HomeItem) {
+    let parent_of = |it: &HomeItem| match it {
+        HomeItem::Notebook { path } | HomeItem::Note { path } => Path::new(path).parent().map(|p| p.to_string_lossy().to_lowercase()),
+        HomeItem::Group { .. } => None,
+    };
+    let Some(parent) = parent_of(&new) else {
+        items.push(new);
+        return;
+    };
+    let mut best: Option<(usize, usize)> = None;
+    for (i, it) in items.iter().enumerate() {
+        if let HomeItem::Group { items: members, collapsed: false, .. } = it {
+            let mates = members.iter().filter(|m| parent_of(m).as_deref() == Some(parent.as_str())).count();
+            if mates > 0 && best.is_none_or(|(_, n)| mates > n) {
+                best = Some((i, mates));
+            }
+        }
+    }
+    match best {
+        Some((i, _)) => {
+            let spot = pair_spot(items, i, &new);
+            if let HomeItem::Group { items: members, gaps, .. } = &mut items[i] {
+                match (spot, gaps.as_mut()) {
+                    (Some(at), Some(gaps)) => put_at_place(members, gaps, new, at),
+                    _ => members.push(new),
+                }
+            }
+        }
+        None => items.push(new),
+    }
+}
+
+fn item_path(it: &HomeItem) -> Option<&str> {
+    match it {
+        HomeItem::Notebook { path } | HomeItem::Note { path } => Some(path),
+        HomeItem::Group { .. } => None,
+    }
+}
+
+/// A group's places: each holds the index of a member, or nothing (an empty place of a pair).
+fn group_places(len: usize, gaps: &[u32]) -> Vec<Option<usize>> {
+    let mut out = Vec::new();
+    let (mut i, mut k) = (0usize, 0u32);
+    while i < len {
+        if gaps.contains(&k) {
+            out.push(None);
+        } else {
+            out.push(Some(i));
+            i += 1;
+        }
+        k += 1;
+    }
+    out
+}
+
+/// Where a new member of half of a pair goes, so the pair stays lined up: opposite its course
+/// in the other half when that place is free here, else a new place after both halves.
+/// None when the group is not laid out as a pair yet (Home lines it up by name then).
+fn pair_spot(items: &[HomeItem], group: usize, new: &HomeItem) -> Option<usize> {
+    let HomeItem::Group { items: members, gaps: Some(gaps), pair: Some(pair), .. } = &items[group] else { return None };
+    let partner = items.iter().find_map(|it| match it {
+        HomeItem::Group { id: Some(id), items: m, gaps: Some(g), pair: Some(back), .. } if id == pair && Some(back) == items_id(&items[group]) => Some((m, g)),
+        _ => None,
+    });
+    let (other, other_gaps) = partner?;
+    let mine = group_places(members.len(), gaps);
+    let theirs = group_places(other.len(), other_gaps);
+    let name_key = |p: &str| crate::gnotebook::course_key(&Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+    let key = name_key(item_path(new)?);
+    let free_here = |k: usize| mine.get(k).is_none_or(|x| x.is_none());
+    let opposite = theirs.iter().enumerate().find_map(|(k, x)| {
+        let j = (*x)?;
+        (free_here(k) && item_path(&other[j]).map(name_key).as_deref() == Some(key.as_str())).then_some(k)
+    });
+    Some(opposite.unwrap_or(mine.len().max(theirs.len())))
+}
+
+fn items_id(it: &HomeItem) -> Option<&String> {
+    match it {
+        HomeItem::Group { id, .. } => id.as_ref(),
+        _ => None,
+    }
+}
+
+/// Puts `new` at place `at` of a paired group, keeping every other member at its place.
+fn put_at_place(members: &mut Vec<HomeItem>, gaps: &mut Vec<u32>, new: HomeItem, at: usize) {
+    let mut places: Vec<Option<HomeItem>> = group_places(members.len(), gaps).into_iter().map(|x| x.map(|i| members[i].clone())).collect();
+    while places.len() <= at {
+        places.push(None);
+    }
+    places[at] = Some(new);
+    *gaps = places.iter().enumerate().filter(|(_, x)| x.is_none()).map(|(k, _)| k as u32).collect();
+    *members = places.into_iter().flatten().collect();
+}
+
+/// Takes `path` out of a group. In a paired group its place stays empty, so the halves stay lined up.
+fn remove_member(items: &mut Vec<HomeItem>, gaps: &mut Option<Vec<u32>>, path: &str) {
+    let at = items.iter().position(|g| matches!(g, HomeItem::Notebook { path: p } | HomeItem::Note { path: p } if p == path));
+    let Some(at) = at else { return };
+    items.remove(at);
+    if let Some(gaps) = gaps {
+        gaps.sort_unstable();
+        // The place of the `at`-th member: skip the empty places before it.
+        let (mut place, mut seen) = (0u32, 0usize);
+        loop {
+            if gaps.binary_search(&place).is_err() {
+                if seen == at {
+                    break;
+                }
+                seen += 1;
+            }
+            place += 1;
+        }
+        gaps.push(place);
+        gaps.sort_unstable();
+    }
+}
+
+/// Clusters that lost their last item go, and their partner is no longer paired.
+fn drop_empty_groups(items: &mut Vec<HomeItem>) {
+    let gone: Vec<String> = items
+        .iter()
+        .filter_map(|it| match it {
+            HomeItem::Group { items, id, .. } if items.is_empty() => id.clone(),
+            _ => None,
+        })
+        .collect();
+    items.retain(|it| !matches!(it, HomeItem::Group { items, .. } if items.is_empty()));
+    for it in items.iter_mut() {
+        if let HomeItem::Group { pair, .. } = it {
+            if pair.as_ref().is_some_and(|p| gone.contains(p)) {
+                *pair = None;
+            }
+        }
+    }
+}
+
+/// The few notes changed last in each notebook (and standalone notes themselves), newest first,
+/// by file time only so Home never opens a note to fill this in.
+#[derive(Debug, Serialize)]
+pub struct RecentNote {
+    pub path: String,
+    pub title: String,
+    /// Milliseconds since 1970.
+    pub modified: i64,
+}
+
+fn modified_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn recent_notes(path: &Path, max: usize) -> Vec<RecentNote> {
+    let note = |p: &Path, meta: &std::fs::Metadata| RecentNote {
+        path: p.to_string_lossy().to_string(),
+        title: p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+        modified: modified_ms(meta),
+    };
+    if path.is_file() {
+        return std::fs::metadata(path).map(|m| vec![note(path, &m)]).unwrap_or_default();
+    }
+    let mut out: Vec<RecentNote> = std::fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("note"))
+        .filter_map(|e| e.metadata().ok().map(|m| note(&e.path(), &m)))
+        .collect();
+    out.sort_by_key(|n| std::cmp::Reverse(n.modified));
+    out.truncate(max);
+    out
+}
+
+#[tauri::command]
+pub async fn home_recent(paths: Vec<String>) -> std::collections::HashMap<String, Vec<RecentNote>> {
+    tauri::async_runtime::spawn_blocking(move || paths.into_iter().map(|p| {
+        let list = recent_notes(Path::new(&p), 3);
+        (p, list)
+    }).collect())
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -164,17 +384,11 @@ pub fn remove_from_home(state: State<AppState>, path: String) -> Result<HomeStat
         HomeItem::Group { .. } => true, // groups are pruned below
     });
     for it in home.items.iter_mut() {
-        if let HomeItem::Group { items, .. } = it {
-            items.retain(|g| match g {
-                HomeItem::Notebook { path: p } | HomeItem::Note { path: p } => p != &path,
-                _ => true,
-            });
+        if let HomeItem::Group { items, gaps, .. } = it {
+            remove_member(items, gaps, &path);
         }
     }
-    home.items.retain(|it| match it {
-        HomeItem::Group { items, .. } => !items.is_empty(),
-        _ => true,
-    });
+    drop_empty_groups(&mut home.items);
     state::save_home(&state.paths, &home).map_err(err_str)?;
     Ok(home)
 }
@@ -481,57 +695,49 @@ pub struct NotePayload {
     pub created: String,
     pub modified: String,
     pub doc: note::NoteDocument,
-    /// media path -> base64
-    pub media_b64: std::collections::HashMap<String, String>,
+    /// Media the note uses, by content key. The bytes stay in Rust (media.rs); the editor
+    /// loads them over the `plmedia` protocol.
+    #[serde(default)]
+    pub media: std::collections::HashMap<String, MediaInfo>,
     /// Written by a newer Paperlike: shown, never saved.
     #[serde(default)]
     pub read_only: bool,
     /// Objects of kinds this version cannot show; they ride along and are saved back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unknown_objects: Vec<serde_json::Value>,
-    /// Incremental save: files already in the note on disk, which the editor did
-    /// not resend in `media_b64`. Saving copies them over from the file.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub media_keep: Vec<String>,
 }
 
-/// Per note path, the editor's media keys and the content-addressed names an
-/// earlier save stored them under. The editor keeps its own keys for the whole
-/// session, so an incremental save needs this to find the stored file.
-fn media_aliases() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, std::collections::HashMap<String, String>>> {
-    static ALIASES: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<PathBuf, std::collections::HashMap<String, String>>>,
-    > = std::sync::OnceLock::new();
-    ALIASES.get_or_init(Default::default)
-}
-
+/// Opens a note without reading its media: only `note.json` and the ZIP's directory.
 #[tauri::command]
-pub fn load_note(path: String) -> Result<NotePayload, String> {
+pub async fn load_note(path: String) -> Result<NotePayload, String> {
+    tauri::async_runtime::spawn_blocking(move || load_note_payload(path))
+        .await
+        .map_err(err_str)?
+}
+
+fn load_note_payload(path: String) -> Result<NotePayload, String> {
     let p = Path::new(&path);
-    let mut n = note::load_note(p).map_err(err_str)?;
-    let unknown_objects = std::mem::take(&mut n.doc.canvas.unknown_objects);
-    let read_only = n.doc.version > note::NOTE_VERSION;
-    let stem = p
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let media_b64 = n
-        .media
-        .iter()
-        .map(|(k, v)| (k.clone(), base64_encode(v)))
-        .collect();
+    if std::fs::metadata(p).is_ok_and(|m| m.len() == 0) {
+        // A renamed empty file: note::load_note turns it into a real empty note.
+        note::load_note(p).map_err(err_str)?;
+    }
+    let indexed = media::index_note(p).map_err(|e| format!("{e:#}"))?;
+    let mut doc = note::load_note_document(p).map_err(|e| format!("{e:#}"))?;
+    note::rename_media(&mut doc, &indexed.renames);
+    let unknown_objects = std::mem::take(&mut doc.canvas.unknown_objects);
+    let read_only = doc.version > note::NOTE_VERSION;
+    let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     Ok(NotePayload {
-        path,
         title: stem.clone(),
         display_title: naming::display_title(&stem),
         empty_named: naming::is_empty_named(&stem),
-        created: note::ts_rfc3339(n.doc.meta.created),
-        modified: note::ts_rfc3339(n.doc.meta.modified),
-        doc: n.doc,
-        media_b64,
+        created: note::ts_rfc3339(doc.meta.created),
+        modified: note::ts_rfc3339(doc.meta.modified),
+        path,
+        doc,
+        media: indexed.media,
         read_only,
         unknown_objects,
-        media_keep: Vec::new(),
     })
 }
 
@@ -545,8 +751,7 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
     STANDARD.decode(s).map_err(err_str)
 }
 
-/// What the editor needs back after an autosave. Returning the whole note
-/// would send the full document across the bridge again only to be dropped.
+/// What the editor needs back after a save.
 #[derive(Debug, Clone, Serialize)]
 pub struct SavedNoteInfo {
     pub path: String,
@@ -556,71 +761,32 @@ pub struct SavedNoteInfo {
     pub modified: String,
 }
 
+/// Saves the note; its media is copied as stored bytes, never sent from the editor.
 #[tauri::command]
-pub fn save_note_info(payload: NotePayload) -> Result<SavedNoteInfo, String> {
-    let saved = save_note(payload)?;
-    Ok(SavedNoteInfo {
-        path: saved.path,
-        title: saved.title,
-        empty_named: saved.empty_named,
-        created: saved.created,
-        modified: saved.modified,
-    })
+pub async fn save_note_info(payload: NotePayload) -> Result<SavedNoteInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || save_note(payload))
+        .await
+        .map_err(err_str)?
 }
 
-#[tauri::command]
-pub fn save_note(payload: NotePayload) -> Result<NotePayload, String> {
+fn save_note(payload: NotePayload) -> Result<SavedNoteInfo, String> {
     gate_edit()?;
-    let mut media = std::collections::HashMap::new();
-    for (k, v) in payload.media_b64 {
-        media.insert(k, base64_decode(&v)?);
-    }
     if payload.read_only {
         return Err("This note was written by a newer Paperlike; it opens read-only.".into());
     }
     let path = PathBuf::from(&payload.path);
-    if !payload.media_keep.is_empty() {
-        let aliases = media_aliases()
-            .lock()
-            .map(|m| m.get(&path).cloned().unwrap_or_default())
-            .unwrap_or_default();
-        note::fill_kept_media(&path, &mut media, &payload.media_keep, &aliases).map_err(err_str)?;
-    }
-    let mut note = NoteFile {
-        doc: payload.doc,
-        media,
-    };
-    note.doc.canvas.unknown_objects = payload.unknown_objects;
-    let renames = note::normalize_media(&mut note);
-    note::save_note(&path, &mut note).map_err(err_str)?;
+    let expected: std::collections::HashSet<String> = payload.media.into_keys().collect();
+    let mut doc = payload.doc;
+    doc.canvas.unknown_objects = payload.unknown_objects;
+    note::save_note_streaming(&path, &mut doc, &expected).map_err(|e| format!("{e:#}"))?;
     crate::gitsync::note_saved(&path.to_string_lossy());
-    if !renames.is_empty() {
-        if let Ok(mut all) = media_aliases().lock() {
-            all.entry(path.clone()).or_default().extend(renames);
-        }
-    }
-    let unknown_objects = std::mem::take(&mut note.doc.canvas.unknown_objects);
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let media_b64 = note
-        .media
-        .iter()
-        .map(|(k, v)| (k.clone(), base64_encode(v)))
-        .collect();
-    Ok(NotePayload {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    Ok(SavedNoteInfo {
         path: payload.path,
         title: stem.clone(),
-        display_title: naming::display_title(&stem),
         empty_named: naming::is_empty_named(&stem),
-        created: note::ts_rfc3339(note.doc.meta.created),
-        modified: note::ts_rfc3339(note.doc.meta.modified),
-        doc: note.doc,
-        media_b64,
-        read_only: false,
-        unknown_objects,
-        media_keep: Vec::new(),
+        created: note::ts_rfc3339(doc.meta.created),
+        modified: note::ts_rfc3339(doc.meta.modified),
     })
 }
 
@@ -700,22 +866,60 @@ pub struct ExportArgs {
     pub geometry_block: bool,
 }
 
+enum PdfPath {
+    Written,
+    Fallback,
+    Cancelled,
+}
+
+fn try_headless_pdf(notes: &[(PathBuf, String, Option<String>)], dest: &Path, opts: &ExportOptions) -> PdfPath {
+    match crate::render_export::try_export(notes, dest, opts) {
+        Ok(()) => PdfPath::Written,
+        Err(e) if e.to_string().contains("export cancelled") => PdfPath::Cancelled,
+        Err(e) => {
+            eprintln!("paperlike-render: {e:#}; using the built-in exporter");
+            PdfPath::Fallback
+        }
+    }
+}
+
+#[tauri::command]
+pub fn cancel_export() {
+    crate::render_export::request_cancel();
+}
+
+/// Which of these paths already name a file. Used before a batch export overwrites anything.
+#[tauri::command]
+pub fn paths_exist(paths: Vec<String>) -> Vec<String> {
+    paths.into_iter().filter(|p| Path::new(p).is_file()).collect()
+}
+
 #[tauri::command]
 pub async fn export_note(args: ExportArgs) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let note = note::load_note(Path::new(&args.note_path)).map_err(err_str)?;
         let title = Path::new(&args.note_path)
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
         let opts = ExportOptions {
-            format: args.format,
+            format: args.format.clone(),
             page_numbers: args.page_numbers,
-            title_header: args.title_header,
+            title_header: args.title_header.clone(),
             export_date: args.export_date,
             geometry_block: args.geometry_block,
         };
-        export::export_note(&note, &title, Path::new(&args.dest), &opts).map_err(err_str)
+        if args.format == "pdf" {
+            let item = (PathBuf::from(&args.note_path), title.clone(), args.title_header.clone());
+            match try_headless_pdf(&[item], Path::new(&args.dest), &opts) {
+                PdfPath::Written => return Ok(()),
+                PdfPath::Cancelled => return Err("Export cancelled".into()),
+                PdfPath::Fallback if crate::render_export::cancelled() => return Err("Export cancelled".into()),
+                PdfPath::Fallback => {}
+            }
+        }
+        let note = note::load_note(Path::new(&args.note_path)).map_err(err_str)?;
+        export::export_note(&note, &title, Path::new(&args.dest), &opts).map_err(err_str)?;
+        drop_if_cancelled(&args.format, Path::new(&args.dest))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -741,6 +945,35 @@ pub async fn export_notes_merged(args: ExportMergedArgs) -> Result<(), String> {
 }
 
 fn export_notes_merged_sync(args: ExportMergedArgs) -> Result<(), String> {
+    if args.format == "pdf" {
+        let multi = args.note_paths.len() > 1;
+        let items: Vec<(PathBuf, String, Option<String>)> = args
+            .note_paths
+            .iter()
+            .map(|path| {
+                let title = Path::new(path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let header = args.title_headers.as_ref().and_then(|m| m.get(path).cloned());
+                let header = if multi { Some(header.unwrap_or_else(|| title.clone())) } else { header };
+                (PathBuf::from(path), title, header)
+            })
+            .collect();
+        let opts = ExportOptions {
+            format: "pdf".into(),
+            page_numbers: args.page_numbers,
+            title_header: None,
+            export_date: args.export_date,
+            geometry_block: args.geometry_block,
+        };
+        match try_headless_pdf(&items, Path::new(&args.dest), &opts) {
+            PdfPath::Written => return Ok(()),
+            PdfPath::Cancelled => return Err("Export cancelled".into()),
+            PdfPath::Fallback if crate::render_export::cancelled() => return Err("Export cancelled".into()),
+            PdfPath::Fallback => {}
+        }
+    }
     let mut notes = Vec::with_capacity(args.note_paths.len());
     for path in &args.note_paths {
         let note = note::load_note(Path::new(path)).map_err(err_str)?;
@@ -761,7 +994,18 @@ fn export_notes_merged_sync(args: ExportMergedArgs) -> Result<(), String> {
         export_date: args.export_date,
         geometry_block: args.geometry_block,
     };
-    export::export_notes_merged(&notes, Path::new(&args.dest), &opts).map_err(err_str)
+    export::export_notes_merged(&notes, Path::new(&args.dest), &opts).map_err(err_str)?;
+    drop_if_cancelled(&opts.format, Path::new(&args.dest))
+}
+
+/// The built-in PDF exporter cannot be stopped midway. If Cancel came in meanwhile,
+/// the finished file is removed so a cancelled export leaves nothing behind.
+fn drop_if_cancelled(format: &str, dest: &Path) -> Result<(), String> {
+    if format == "pdf" && crate::render_export::cancelled() {
+        let _ = std::fs::remove_file(dest);
+        return Err("Export cancelled".into());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -771,11 +1015,14 @@ pub fn compute_pdf_pages(note_path: String) -> Result<Vec<PageRect>, String> {
 }
 
 #[tauri::command]
-pub async fn search_global(state: State<'_, AppState>, query: String) -> Result<Vec<SearchHit>, String> {
+pub async fn search_global(app: tauri::AppHandle, state: State<'_, AppState>, query: String) -> Result<Vec<SearchHit>, String> {
     let paths = state.paths.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let home = state::load_home(&paths).map_err(err_str)?;
-        search::global_search(&paths, &home.items, &query).map_err(err_str)
+        let hits = search::global_search(&paths, &home.items, &query).map_err(err_str)?;
+        // New PDFs since the last run are read in the background; the next search sees them.
+        search::index_pdfs_in_background(app, home.items);
+        Ok(hits)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -811,6 +1058,26 @@ pub fn get_notebook_ui(state: State<AppState>, path: String) -> Result<NotebookU
         }
     }
     Ok(nb)
+}
+
+/// Remembers which note was open in a notebook and where it was being looked at, so the notebook
+/// opens there next time, also after a restart. Only `ui-state.json` is written (this runs every few
+/// seconds while a view moves; `.notebook_data` is synced and is left alone).
+#[tauri::command]
+pub fn set_notebook_view(state: State<AppState>, path: String, note: String, cam: [f64; 3]) -> Result<(), String> {
+    if !cam.iter().all(|v| v.is_finite()) || note.is_empty() {
+        return Ok(());
+    }
+    let mut ui = state::load_ui_state(&state.paths).map_err(err_str)?;
+    let nb = ui.notebooks.entry(path).or_default();
+    nb.last_note = Some(note.clone());
+    nb.cams.insert(note, cam);
+    // A notebook with hundreds of notes keeps its newest views; the oldest names go.
+    while nb.cams.len() > 300 {
+        let Some(first) = nb.cams.keys().next().cloned() else { break };
+        nb.cams.remove(&first);
+    }
+    state::save_ui_state(&state.paths, &ui).map_err(err_str)
 }
 
 #[tauri::command]
@@ -857,6 +1124,7 @@ fn recovery_file(state: &AppState, note_path: &str) -> PathBuf {
     state.paths.recovery.join(format!("{key}.json"))
 }
 
+/// The unsaved note, with its media by key (staged files stay until it is saved or dropped).
 #[tauri::command]
 pub fn write_recovery(state: State<AppState>, note_path: String, payload: NotePayload) -> Result<(), String> {
     state.paths.ensure().map_err(err_str)?;
@@ -946,7 +1214,20 @@ pub struct Recovered {
 pub fn recover_note(state: State<AppState>, key: String) -> Result<Recovered, String> {
     let file = recovery_by_key(&state, &key)?;
     let text = std::fs::read_to_string(&file).map_err(err_str)?;
-    let mut payload: NotePayload = serde_json::from_str(&text).map_err(err_str)?;
+    let mut raw: serde_json::Value = serde_json::from_str(&text).map_err(err_str)?;
+    // Copies written before media moved to the store carry their files as base64:
+    // stage them, and point the objects at their keys.
+    let old = raw.get_mut("media_b64").map(serde_json::Value::take);
+    let mut payload: NotePayload = serde_json::from_value(raw).map_err(err_str)?;
+    let mut renames = std::collections::HashMap::new();
+    for (name, b64) in old.as_ref().and_then(|o| o.as_object()).into_iter().flatten() {
+        let Some(bytes) = b64.as_str().and_then(|b| base64_decode(b).ok()) else { continue };
+        let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("bin");
+        if let Ok((key, _)) = media::put_bytes(&bytes, ext) {
+            renames.insert(name.clone(), key);
+        }
+    }
+    note::rename_media(&mut payload.doc, &renames);
     let original = PathBuf::from(&payload.path);
     let dest = if original.parent().is_some_and(|d| d.is_dir()) {
         original
@@ -1007,15 +1288,40 @@ pub fn create_blank_note(state: State<AppState>) -> Result<String, String> {
     Ok(path_str)
 }
 
-/// The notes bundle a supported chat site can take as an attachment.
-#[tauri::command]
-pub fn save_brief_bundle(title: String, body: String) -> Result<String, String> {
-    let dir = notes_folder().join("briefs");
-    std::fs::create_dir_all(&dir).map_err(err_str)?;
-    let stem = naming::sanitize_title(&title);
-    let path = dir.join(format!("{stem}.md"));
-    std::fs::write(&path, body).map_err(err_str)?;
-    Ok(path.to_string_lossy().to_string())
+/// Chat files from the last week stay; older ones, and the folder older builds used
+/// in Documents\Paperlike\briefs, are removed.
+pub fn clean_chat_cache() {
+    std::thread::spawn(|| {
+        state::prune_old_files(&state::cache_dir("chat"), 7);
+        state::prune_old_files(&state::cache_dir("downloads"), 7);
+        // Upload copies for Gemini Notebook; the manifests and the log beside them stay.
+        for e in std::fs::read_dir(state::cache_dir("gnb")).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with("up-") && e.path().is_dir() {
+                state::prune_old_files(&e.path(), 7);
+            }
+            // Files written for Moodle sources (`src-…pdf`) are copied again when they are sent.
+            let old_file = e.file_name().to_string_lossy().starts_with("src-")
+                && e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 7 * 86_400);
+            if old_file {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        let legacy = notes_folder().join("briefs");
+        state::prune_old_files(&legacy.join("attachments"), 7);
+        let _ = std::fs::remove_dir(&legacy);
+        // Staged media nobody saved: kept as long as a recovery copy may still need it.
+        let mut keep = std::collections::HashSet::new();
+        for e in std::fs::read_dir(AppPaths::resolve().recovery).into_iter().flatten().flatten() {
+            let text = std::fs::read_to_string(e.path()).unwrap_or_default();
+            for (i, _) in text.match_indices("media/") {
+                let tail: String = text[i..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.')).collect();
+                if media::is_key(&tail) {
+                    keep.insert(tail);
+                }
+            }
+        }
+        media::prune_staged(30, &keep);
+    });
 }
 
 #[tauri::command]
@@ -1190,6 +1496,18 @@ pub fn update_note_history(state: State<AppState>) -> Result<Vec<UpdateNote>, St
 }
 
 #[tauri::command]
+pub fn open_exported(path: String) -> Result<(), String> {
+    // Only what an export writes: a PDF or Markdown file that is there.
+    let p = Path::new(&path);
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !matches!(ext.as_str(), "pdf" | "md") || !p.is_file() {
+        return Err("Not an exported file.".into());
+    }
+    std::process::Command::new("explorer").arg(p).spawn().map_err(err_str)?;
+    Ok(())
+}
+
+#[tauri::command]
 pub fn reveal_path(path: String) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -1245,6 +1563,7 @@ fn assistant_label(host: &str) -> String {
         "chatgpt" => "ask-chatgpt".into(),
         "gemini" => "ask-gemini".into(),
         "calendar" => "ask-calendar".into(),
+        "notebook" => "ask-notebook".into(),
         _ => "ask-claude".into(),
     }
 }
@@ -1254,14 +1573,69 @@ fn assistant_url(host: &str) -> &'static str {
         "chatgpt" => "https://chatgpt.com/",
         "gemini" => "https://gemini.google.com/app",
         "calendar" => "https://calendar.google.com/calendar/r",
+        "notebook" => "https://notebook.google.com/",
         _ => "https://claude.ai/new",
+    }
+}
+
+/// The pane pages that are on screen right now, with where they are, while a popup covers them.
+type CoveredViews = (usize, Vec<(String, tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)>);
+static COVERED: std::sync::Mutex<CoveredViews> = std::sync::Mutex::new((0, Vec::new()));
+
+/// A popup, menu or dialog drawn by the app lies under the panes' native pages (Ask, Calendar, Study,
+/// Moodle), which draw over anything beneath them. While one is open (`on`), the pages it lies over
+/// (all of them without `rect`) step aside; when the last one closes they come back where they were.
+/// Calls nest.
+#[tauri::command]
+pub fn native_views_cover(app: tauri::AppHandle, on: bool, rect: Option<[f64; 4]>) {
+    use tauri::Manager;
+    let mut labels: Vec<String> = ["claude", "gemini", "chatgpt", "calendar", "notebook"].iter().map(|h| assistant_label(h)).collect();
+    labels.push("moodle".into());
+    let mut guard = COVERED.lock().unwrap_or_else(|p| p.into_inner());
+    if on {
+        guard.0 += 1;
+        if guard.0 != 1 {
+            return;
+        }
+        guard.1.clear();
+        for label in labels {
+            let Some(view) = app.get_webview(&label) else { continue };
+            let (Ok(pos), Ok(size)) = (view.position(), view.size()) else { continue };
+            // Parked or hidden pages sit far off screen at 1 x 1: they stay as they are.
+            if pos.x < -1000 || size.width < 10 {
+                continue;
+            }
+            // With the popup's rectangle (x, y, w, h in window points), only the pages it lies over move.
+            if let Some([rx, ry, rw, rh]) = rect {
+                let k = view.window().scale_factor().unwrap_or(1.0);
+                let (vx, vy) = (pos.x as f64 / k, pos.y as f64 / k);
+                let (vw, vh) = (size.width as f64 / k, size.height as f64 / k);
+                if rx >= vx + vw || vx >= rx + rw || ry >= vy + vh || vy >= ry + rh {
+                    continue;
+                }
+            }
+            guard.1.push((label, pos, size));
+            // Only moved out of the way: its size and visibility stay, so the page keeps its layout and
+            // keeps running (a step the app is driving in it, such as an upload, must not notice).
+            let _ = view.set_position(tauri::LogicalPosition::new(-8000.0, -8000.0));
+        }
+    } else {
+        guard.0 = guard.0.saturating_sub(1);
+        if guard.0 != 0 {
+            return;
+        }
+        for (label, pos, size) in std::mem::take(&mut guard.1) {
+            let Some(view) = app.get_webview(&label) else { continue };
+            let _ = view.set_position(pos);
+            let _ = view.set_size(size);
+        }
     }
 }
 
 fn hide_assistant(app: &tauri::AppHandle, except: &str) {
     use tauri::{LogicalPosition, LogicalSize};
     let mut hid = false;
-    for host in ["claude", "gemini", "chatgpt", "calendar"] {
+    for host in ["claude", "gemini", "chatgpt", "calendar", "notebook"] {
         let label = assistant_label(host);
         if label == except {
             continue;
@@ -1308,7 +1682,8 @@ fn emit_assistant(app: &tauri::AppHandle, host: &str, kind: &str, detail: String
 fn chat_profile(state: &State<'_, AppState>, host: &str) -> std::path::PathBuf {
     state.paths.root.join("browser").join(match host {
         "chatgpt" => "chatgpt",
-        "gemini" => "gemini",
+        // Gemini Notebook is a Google page: one Google login serves both.
+        "gemini" | "notebook" => "gemini",
         "calendar" => "calendar",
         _ => "claude",
     })
@@ -1327,14 +1702,25 @@ fn chat_builder(
         .data_directory(profile)
         .enable_clipboard_access()
         .disable_drag_drop_handler()
-        .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Allow);
+    .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Allow);
     // On a Mac the page runs in WebKit. claude.ai's Cloudflare check holds a WebKit page that
     // calls itself Chrome (or Safari) at "Verify you are human", which a hidden quick-question
     // view can't get past; under WebKit's own name it goes straight on to the chat.
-    if cfg!(target_os = "macos") && host == "claude" {
-        return Ok(builder);
-    }
-    Ok(builder.user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"))
+    let builder = if cfg!(target_os = "macos") && host == "claude" {
+        builder
+    } else {
+        builder.user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+    };
+    // Dev builds open a DevTools port on the Gemini browser (the Gemini and Study panes share it) so its
+    // pages can be inspected. Not on Claude's or ChatGPT's: their sites watch for automation, and every
+    // webview on one profile must share its browser arguments, which they do, one profile per host.
+    #[cfg(debug_assertions)]
+    let builder = if matches!(host, "gemini" | "notebook") {
+        builder.additional_browser_args("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port=0")
+    } else {
+        builder
+    };
+    Ok(builder)
 }
 
 /// A browser pane inside the main window. Each host keeps its own profile, so a login survives.
@@ -1352,7 +1738,7 @@ pub async fn assistant_show(
     use tauri::webview::PageLoadEvent;
     use tauri::{LogicalPosition, LogicalSize, Manager};
     let label = assistant_label(&host);
-    let url = assistant_url(&host).to_string();
+    let url = if host == "notebook" { crate::gnotebook::start_url() } else { assistant_url(&host).to_string() };
     hide_assistant(&app, &label);
     if let Some(view) = app.get_webview(&label) {
         view.set_position(LogicalPosition::new(x, y)).map_err(err_str)?;
@@ -1360,10 +1746,24 @@ pub async fn assistant_show(
         view.show().map_err(err_str)?;
         return Ok(false);
     }
+    if host == "notebook" {
+        crate::gnotebook::account_session_reset();
+    }
     let (load_app, load_host) = (app.clone(), host.clone());
     // Once a pane is attached the window holds several webviews, so it is no longer a WebviewWindow.
     let window = app.get_window("main").ok_or("main window is missing")?;
+    // Links that ask for a new window (Google's account chooser) load in this pane instead of
+    // a separate browser window, so switching account stays inside the app.
+    let (nw_app, nw_label) = (app.clone(), label.clone());
     let builder = chat_builder(&state, &host, &label, &url)?
+        .on_new_window(move |target, _features| {
+            if matches!(target.scheme(), "http" | "https") {
+                if let Some(view) = nw_app.get_webview(&nw_label) {
+                    let _ = view.navigate(target);
+                }
+            }
+            tauri::webview::NewWindowResponse::Deny
+        })
         .on_page_load(move |_view, payload| {
             let kind = match payload.event() {
                 PageLoadEvent::Started => "loading",
@@ -1386,6 +1786,7 @@ pub fn assistant_nav(app: tauri::AppHandle, host: String, action: String) -> Res
         "back" => view.eval("history.back()"),
         "forward" => view.eval("history.forward()"),
         "reload" => view.reload(),
+        _ if host == "notebook" => view.navigate(crate::gnotebook::start_url().parse().map_err(|e: url::ParseError| e.to_string())?),
         _ => view.navigate(assistant_url(&host).parse().map_err(|e: url::ParseError| e.to_string())?),
     }
     .map_err(err_str)
@@ -1419,6 +1820,9 @@ pub fn assistant_focus(app: tauri::AppHandle, host: String) -> Result<(), String
 /// Markdown with layout and colour, and every PDF that sits on the canvas.
 struct StagedFiles {
     paths: Vec<PathBuf>,
+    /// What each file is called to the reader, parallel to `paths`: the same for a note and its
+    /// lecture PDFs on every send (the `paths` names carry a counter).
+    names: Vec<String>,
     /// A PDF on the page was left out. The note's own export is still in `paths` when it worked.
     notice: Option<String>,
 }
@@ -1520,20 +1924,36 @@ fn export_caught(note: &NoteFile, title: &str, dest: &Path, format: &str) -> Res
     }
 }
 
+/// The files a note set stages for a chat, plus a notice when a PDF was left out.
+/// The staged files (path and the name a reader sees) and a notice when something was left out.
+pub(crate) type StagedNotes = (Vec<(PathBuf, String)>, Option<String>);
+
+pub(crate) fn stage_notes(note_paths: &[String]) -> Result<StagedNotes, String> {
+    stage_attachments_with(note_paths, false).map(|s| (s.paths.into_iter().zip(s.names).collect(), s.notice))
+}
+
 fn stage_attachments(note_paths: &[String]) -> Result<StagedFiles, String> {
+    stage_attachments_with(note_paths, true)
+}
+
+/// `chat` is for the chat panes: each note's Markdown and a copy of every lecture PDF on its page
+/// come along. A Gemini notebook counts every file as a source and the note's own PDF already has
+/// those pages in it, so it gets that one PDF per note (`chat` false).
+fn stage_attachments_with(note_paths: &[String], chat: bool) -> Result<StagedFiles, String> {
     let owned = note_paths.to_vec();
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stage_attachments_work(&owned))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stage_attachments_work(&owned, chat))) {
         Ok(result) => result,
         Err(_) => Err("Couldn't export this note.".into()),
     }
 }
 
-fn stage_attachments_work(note_paths: &[String]) -> Result<StagedFiles, String> {
+fn stage_attachments_work(note_paths: &[String], chat: bool) -> Result<StagedFiles, String> {
     // Each send writes new names. The previous send's files stay: the chat pane still has
     // them open, and deleting them crashes WebView2.
-    let dir = notes_folder().join("briefs").join("attachments");
+    let dir = state::cache_dir("chat");
     std::fs::create_dir_all(&dir).map_err(|_| "Couldn't prepare the attachment folder.".to_string())?;
     let mut out = Vec::new();
+    let mut names = Vec::new();
     let mut notice = None;
     for raw in note_paths {
         let path = saved_note_path(raw)?;
@@ -1542,6 +1962,8 @@ fn stage_attachments_work(note_paths: &[String]) -> Result<StagedFiles, String> 
         let base = next_attach_base(&title);
         let mut copies: Vec<(String, Vec<u8>)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        // Lecture PDFs the built-in exporter would leave out (too big to draw as pictures).
+        let mut left_out = false;
         let pdfs: Vec<String> = note
             .media
             .keys()
@@ -1560,6 +1982,7 @@ fn stage_attachments_work(note_paths: &[String]) -> Result<StagedFiles, String> 
             let Some(bytes) = note.media.get(&name).cloned() else { continue };
             if !raster {
                 note.media.remove(&name);
+                left_out = true;
             }
             let mut file_name = safe_pdf_name(&name);
             if !seen.insert(file_name.to_ascii_lowercase()) {
@@ -1569,12 +1992,28 @@ fn stage_attachments_work(note_paths: &[String]) -> Result<StagedFiles, String> 
             copies.push((file_name, bytes));
         }
         let pdf = dir.join(format!("{base}.pdf"));
-        export_caught(&note, &title, &pdf, "pdf")?;
+        // Study sources get the same PDF as a manual export (lecture pages, math, ink). The built-in
+        // exporter leaves out lecture PDFs it cannot place, which gave pages that looked empty.
+        let opts = ExportOptions { format: "pdf".into(), page_numbers: true, title_header: Some(title.clone()), export_date: false, geometry_block: false };
+        let browser_made = !chat && crate::render_export::try_export(&[(path.clone(), title.clone(), Some(title.clone()))], &pdf, &opts).is_ok();
+        if !browser_made {
+            // A Study source without its lecture pages would look empty in Gemini: better not send it.
+            if !chat && left_out {
+                return Err(format!(
+                    "{title}: its lecture PDFs need the PDF renderer, which is not ready yet (it downloads once). Try again in a minute."
+                ));
+            }
+            export_caught(&note, &title, &pdf, "pdf")?;
+        }
         out.push(pdf);
-        let md = dir.join(format!("{base}.md"));
-        export_caught(&note, &title, &md, "md")?;
-        out.push(md);
-        for (file_name, bytes) in copies {
+        names.push(format!("{title}.pdf"));
+        if chat {
+            let md = dir.join(format!("{base}.md"));
+            export_caught(&note, &title, &md, "md")?;
+            out.push(md);
+            names.push(format!("{title}.md"));
+        }
+        for (file_name, bytes) in copies.into_iter().filter(|_| chat) {
             if bytes.len() > MAX_MEDIA_PDF {
                 notice = Some("A PDF on the page is too large, so it was left out.".to_string());
                 continue;
@@ -1586,9 +2025,10 @@ fn stage_attachments_work(note_paths: &[String]) -> Result<StagedFiles, String> 
                 continue;
             }
             out.push(dest);
+            names.push(file_name);
         }
     }
-    Ok(StagedFiles { paths: out, notice })
+    Ok(StagedFiles { paths: out, names, notice })
 }
 
 /// One Chrome DevTools Protocol call in a pane. Unlike page script, input sent this way
@@ -1596,12 +2036,18 @@ fn stage_attachments_work(note_paths: &[String]) -> Result<StagedFiles, String> 
 /// The DevTools Protocol is a WebView2 feature. macOS does the same steps with WebKit's own
 /// calls (src/mac_webview.rs); other systems have neither.
 #[cfg(not(any(windows, target_os = "macos")))]
-async fn cdp(_view: &tauri::Webview, _method: &str, _params: serde_json::Value) -> Result<serde_json::Value, String> {
+pub(crate) async fn cdp(_view: &tauri::Webview, _method: &str, _params: serde_json::Value) -> Result<serde_json::Value, String> {
     Err("The chat pane isn't available on this system.".into())
 }
 
+/// macOS: the few DevTools calls the chat code makes, done with WebKit and AppKit (mac_webview::cdp).
+#[cfg(target_os = "macos")]
+pub(crate) async fn cdp(view: &tauri::Webview, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+    crate::mac_webview::cdp(view, method, params).await
+}
+
 #[cfg(windows)]
-async fn cdp(view: &tauri::Webview, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+pub(crate) async fn cdp(view: &tauri::Webview, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
     let (tx, rx) = std::sync::mpsc::channel::<Result<serde_json::Value, String>>();
     let (method, params) = (method.to_string(), params.to_string());
     view.with_webview(move |pw| {
@@ -1634,13 +2080,13 @@ async fn cdp(view: &tauri::Webview, method: &str, params: serde_json::Value) -> 
 
 /// Runs an async page expression and returns its JSON value.
 #[cfg(target_os = "macos")]
-async fn page_eval(view: &tauri::Webview, expression: String) -> Result<serde_json::Value, String> {
+pub(crate) async fn page_eval(view: &tauri::Webview, expression: String) -> Result<serde_json::Value, String> {
     crate::mac_webview::eval(view, &expression).await
 }
 
 /// Runs an async page expression and returns its JSON value.
 #[cfg(not(target_os = "macos"))]
-async fn page_eval(view: &tauri::Webview, expression: String) -> Result<serde_json::Value, String> {
+pub(crate) async fn page_eval(view: &tauri::Webview, expression: String) -> Result<serde_json::Value, String> {
     let res = cdp(
         view,
         "Runtime.evaluate",
@@ -1654,92 +2100,9 @@ async fn page_eval(view: &tauri::Webview, expression: String) -> Result<serde_js
 }
 
 /// Message boxes of the supported chat sites, then generic fallbacks.
-const LOGIN_WALL_JS: &str = r#"
-const owLoginWall = () => {
-  const url = location.href;
-  if (/\/(login|signin|sign-in|auth)(\/|$|\?)|accounts\.google\.|ServiceLogin/i.test(url)) return true;
-  const shown = (el) => {
-    const r = el.getBoundingClientRect();
-    return r.width > 8 && r.height > 8;
-  };
-  const label = (el) => ((el.innerText || el.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
-  const nodes = [...document.querySelectorAll('button, a, [role="button"], h1, h2')].filter(shown);
-  return nodes.some((el) => /^(log in|sign in|sign up|continue with google|continue with email|continue with apple)$/i.test(label(el)))
-    || nodes.some((el) => (el.tagName === 'H1' || el.tagName === 'H2') && /sign in|log in/i.test(label(el)));
-};
-"#;
+const LOGIN_WALL_JS: &str = include_str!("chat/scripts/login_wall.js");
 
-const COMPOSER_JS: &str = r#"
-const owBox = () => {
-  const selectors = [
-    '#prompt-textarea',
-    'div#prompt-textarea[contenteditable="true"]',
-    'textarea#prompt-textarea',
-    'div.ProseMirror[contenteditable="true"]',
-    'rich-textarea [contenteditable="true"]',
-    '.ql-editor[contenteditable="true"]',
-    '[contenteditable="true"][role="textbox"]',
-    'textarea',
-  ];
-  for (const s of selectors) {
-    for (const el of document.querySelectorAll(s)) {
-      const r = el.getBoundingClientRect();
-      if (r.width > 60 && r.height > 8) return el;
-    }
-  }
-  return null;
-};
-const owWalk = (node, fn) => {
-  if (!node) return;
-  if (node.nodeType === 11) { for (const c of node.childNodes) owWalk(c, fn); return; }
-  if (node.nodeType === 3) { fn(node, null); return; }
-  if (node.nodeType !== 1) return;
-  fn(node, node);
-  if (node.shadowRoot) owWalk(node.shadowRoot, fn);
-  for (const c of node.childNodes) owWalk(c, fn);
-};
-const owBlob = () => {
-  let t = "";
-  owWalk(document.body, (node, el) => {
-    if (!el) { t += node.textContent || ""; return; }
-    t += "\n" + [el.getAttribute("title"), el.getAttribute("aria-label"), el.getAttribute("alt"), el.getAttribute("data-name"), el.getAttribute("aria-description")].filter(Boolean).join("\n");
-  });
-  return t.toLowerCase();
-};
-const owHits = (blob, mark) => {
-  const needle = String(mark || "").toLowerCase().trim();
-  const key = needle.length > 18 ? needle.slice(0, 18) : needle;
-  if (key.length < 3) return 0;
-  let n = 0, i = 0;
-  while ((i = blob.indexOf(key, i)) >= 0) { n++; i += Math.max(1, key.length); }
-  return n;
-};
-const owCount = (marks) => { const blob = owBlob(); return marks.map((m) => owHits(blob, m)); };
-const owChip = (el) => {
-  const tag = (el.tagName || "").toLowerCase();
-  const cls = typeof el.className === "string" ? el.className.toLowerCase() : "";
-  if (tag === "img") {
-    // Image uploads show a local preview first (blob: or data: URL) on every chat site.
-    const src = el.getAttribute("src") || "";
-    return src.startsWith("blob:") || src.startsWith("data:image");
-  }
-  return tag.includes("file-preview") || tag.includes("uploader-file") || /file-preview|file-chip|attachment-chip|uploaded-file|upload-preview/.test(cls);
-};
-const owChips = () => { let n = 0; owWalk(document.body, (_n, el) => { if (el && owChip(el)) n++; }); return n; };
-const owHeld = (marks) => {
-  const names = [];
-  owWalk(document.body, (_n, el) => {
-    if (el && el.tagName === "INPUT" && el.type === "file" && el.files) {
-      for (const f of el.files) names.push((f.name || "").toLowerCase());
-    }
-  });
-  return marks.filter((m) => {
-    const key = String(m || "").toLowerCase().slice(0, 18);
-    return key.length >= 3 && names.some((name) => name.includes(key));
-  }).length;
-};
-const owSleep = (ms) => new Promise((r) => setTimeout(r, ms));
-"#;
+const COMPOSER_JS: &str = include_str!("chat/scripts/composer.js");
 
 /// Waits for the message box, focuses it, and returns its centre plus how often each
 /// file name already shows on the page.
@@ -1807,22 +2170,10 @@ fn type_text_js(text: &str, replace: bool) -> String {
 }
 
 /// A visible file input that takes PDFs, preferring one that takes several files.
-const FILE_INPUT_JS: &str = r#"(() => {
-  const ok = (i) => !i.disabled && (!i.accept || /pdf|application|\*|\.md|text/i.test(i.accept));
-  const inputs = [...document.querySelectorAll('input[type="file"]')].filter(ok);
-  return inputs.find((i) => i.multiple) || inputs[0] || null;
-})()"#;
+const FILE_INPUT_JS: &str = include_str!("chat/scripts/file_input.js");
 
 /// The file input for pictures: one that takes images, else the general one.
-const IMAGE_INPUT_JS: &str = r#"(() => {
-  const inputs = [...document.querySelectorAll('input[type="file"]')].filter((i) => !i.disabled);
-  const takes = (i) => !i.accept || /image|png|\*/i.test(i.accept);
-  return inputs.find((i) => i.accept && /image|png/i.test(i.accept) && i.multiple)
-    || inputs.find((i) => i.accept && /image|png/i.test(i.accept))
-    || inputs.find((i) => takes(i) && i.multiple)
-    || inputs.find(takes)
-    || null;
-})()"#;
+const IMAGE_INPUT_JS: &str = include_str!("chat/scripts/image_input.js");
 
 /// True when every file is a picture (Analyze captures).
 fn all_images(files: &[String]) -> bool {
@@ -1884,7 +2235,7 @@ fn synth_attach_js(files: &serde_json::Value, mode: &str) -> String {
 }
 
 /// What file inputs the page has (for the log when an attachment does not show).
-const FILE_INPUTS_DIAG_JS: &str = r#"(() => [...document.querySelectorAll('input[type="file"]')].map((i) => `${i.accept || "*"}${i.multiple ? " multi" : ""}${i.disabled ? " disabled" : ""}`).join(" | ") || "none")()"#;
+const FILE_INPUTS_DIAG_JS: &str = include_str!("chat/scripts/file_inputs_diag.js");
 
 #[cfg(not(target_os = "macos"))]
 /// Pastes the clipboard (which holds the files) into the focused message box.
@@ -1907,11 +2258,19 @@ async fn attach_by_input(view: &tauri::Webview, files: &[String]) -> Result<bool
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn attach_by_input_with(view: &tauri::Webview, files: &[String], pick: &str) -> Result<bool, String> {
+pub(crate) async fn attach_by_input_with(view: &tauri::Webview, files: &[String], pick: &str) -> Result<bool, String> {
     let res = cdp(view, "Runtime.evaluate", serde_json::json!({ "expression": pick })).await?;
     let Some(object_id) = res["result"]["objectId"].as_str() else { return Ok(false) };
     cdp(view, "DOM.setFileInputFiles", serde_json::json!({ "files": files, "objectId": object_id })).await?;
     Ok(true)
+}
+
+/// macOS: the files become the page's own `File` objects in the input `pick` finds (input_attach_js),
+/// as if picked in its file dialog. WebKit has no DevTools call that sets a file input.
+#[cfg(target_os = "macos")]
+pub(crate) async fn attach_by_input_with(view: &tauri::Webview, files: &[String], pick: &str) -> Result<bool, String> {
+    let payload = file_payload(files);
+    Ok(page_eval(view, input_attach_js(&payload, pick)).await? == serde_json::Value::Bool(true))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2013,19 +2372,23 @@ pub struct AttachResult {
     pub found_box: bool,
     /// The chat shows the files as attachments.
     pub attached: bool,
+    /// The message went out (asked for, and every file attached).
+    pub sent: bool,
     /// Set when a file on the page was left out. The note itself is still in `files` when it exported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
 }
 
-/// Put the notes and the question into the chat's message box. The files also go on the
-/// clipboard, so Ctrl+V in the message box attaches them if the chat refuses them.
+/// Put the notes and the question into the chat's message box and, with `send`, send it.
+/// The files also go on the clipboard, so Ctrl+V in the message box attaches them if the
+/// chat refuses them; then nothing is sent, so a question never goes out without its files.
 #[tauri::command]
 pub async fn assistant_attach(
     app: tauri::AppHandle,
     host: String,
     note_paths: Vec<String>,
     text: String,
+    send: Option<bool>,
 ) -> Result<AttachResult, String> {
     use tauri::Manager;
     let staged = tauri::async_runtime::spawn_blocking(move || stage_attachments(&note_paths))
@@ -2051,7 +2414,7 @@ pub async fn assistant_attach(
         .collect::<Vec<_>>());
     let found = page_eval(&view, find_box_js(&marks)).await?;
     if found["found"] != serde_json::Value::Bool(true) {
-        return Ok(AttachResult { files: names, found_box: false, attached: false, notice });
+        return Ok(AttachResult { files: names, found_box: false, attached: false, sent: false, notice });
     }
     let before = found["before"].clone();
     let chips = found.get("chips").cloned().unwrap_or(serde_json::json!(0));
@@ -2077,8 +2440,12 @@ pub async fn assistant_attach(
     if !text.is_empty() {
         page_eval(&view, type_text_js(text, false)).await?;
     }
+    let sent = send.unwrap_or(false) && attached && (!text.is_empty() || !paths.is_empty());
+    if sent {
+        press_send(&view, !paths.is_empty()).await;
+    }
     let _ = view.set_focus();
-    Ok(AttachResult { files: names, found_box: true, attached, notice })
+    Ok(AttachResult { files: names, found_box: true, attached, sent, notice })
 }
 
 
@@ -2100,6 +2467,15 @@ fn is_conversation_url(url: &str, host: &str) -> bool {
         _ => "/chat/",
     };
     is_chat_url(&parsed, host) && parsed.path().strip_prefix(prefix).is_some_and(|id| !id.is_empty())
+}
+
+/// The text selected on the pane's page (an answer to pin to the note). Empty when nothing is.
+#[tauri::command]
+pub async fn assistant_selection(app: tauri::AppHandle, host: String) -> Result<String, String> {
+    use tauri::Manager;
+    let Some(view) = app.get_webview(&assistant_label(&host)) else { return Ok(String::new()) };
+    let v = page_eval(&view, "String(window.getSelection ? window.getSelection().toString() : '')".into()).await?;
+    Ok(v.as_str().unwrap_or("").trim().to_string())
 }
 
 /// Open a conversation in the Ask pane, e.g. one started from a quick question.
@@ -2203,134 +2579,7 @@ fn emit_quick(app: &tauri::AppHandle, ev: QuickEvent) {
 
 /// Page helpers for the reply: where replies sit on each site, whether one is still being
 /// written, and a converter from the rendered reply back to Markdown with LaTeX.
-const REPLY_JS: &str = r#"
-const plReplySel = [
-  '[data-message-author-role="assistant"]', 'article[data-turn="assistant"]', '.agent-turn',
-  '.font-claude-response', '.font-claude-message', '[data-testid="assistant-message"]',
-  'model-response message-content', 'message-content', '.model-response-text', 'model-response',
-  // ChatGPT (2026): each message block starts with a screen-reader heading carrying its role.
-  ':is(h1,h2,h3,h4,h5,h6)[data-conversation-role]:not([data-conversation-role="user"])',
-];
-const plReplyCounts = () => plReplySel.map((s) => document.querySelectorAll(s).length);
-// A matched role heading stands for the block it heads; the heading itself is sr-only.
-const plReplyEl = (el) => (el && /^H[1-6]$/.test(el.tagName) && el.hasAttribute('data-conversation-role') ? el.parentElement : el);
-// Newest conversation turn, and an error banner in it (e.g. ChatGPT's "cloudflare_challenge" + Retry).
-const plLastTurn = () => { const t = document.querySelectorAll('[data-turn-key], [data-talvt-turn-state], article[data-turn]'); return t.length ? t[t.length - 1] : null; };
-const plTurnBusy = () => { const t = plLastTurn(); const st = t && (t.getAttribute('data-talvt-turn-state') || (t.querySelector('[data-talvt-turn-state]') || {getAttribute: () => null}).getAttribute('data-talvt-turn-state')); return !!st && !/^(complete|done|error|failed)$/i.test(st); };
-// The model's visible reasoning for the newest question: Gemini's thoughts panel, Claude's and
-// ChatGPT's thinking blocks. Only blocks after the last user message count.
-const plThinkSel = [
-  'model-thoughts', '[data-test-id*="thought" i]', '[data-testid*="thinking" i]', '[data-testid*="reasoning" i]',
-  '[class*="thinking-block" i]', '[class*="thoughts" i]', '[class*="reasoning" i]', '[aria-label*="thinking" i]',
-];
-const plUserSel = '[data-message-author-role="user"], [data-testid="user-message"], user-query, [data-conversation-role="user"]';
-const plThinking = () => {
-  const users = document.querySelectorAll(plUserSel);
-  const lastUser = users.length ? users[users.length - 1] : null;
-  const after = (el) => !lastUser || !!(lastUser.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
-  let best = null;
-  for (const s of plThinkSel) {
-    let found;
-    try { found = [...document.querySelectorAll(s)]; } catch (e) { continue; }
-    const el = found.filter((x) => after(x) && !x.closest('nav, aside, header, form, [contenteditable="true"]')).pop();
-    if (el && (el.innerText || '').trim()) { best = el; break; }
-  }
-  if (!best) return null;
-  const lines = (best.innerText || '').split('\n').map((l) => l.trim())
-    .filter((l) => l && !/^(show|hide) (thinking|reasoning|more|less)$/i.test(l) && !/^(thinking|reasoning|thoughts?)[.…]*$/i.test(l) && !/^thought for\b/i.test(l));
-  const t = lines.join('\n');
-  return t ? t.slice(-1500) : null;
-};
-const plPageError = () => {
-  const t = plLastTurn();
-  const scope = t || document.querySelector('main') || document.body;
-  const a = [...scope.querySelectorAll('[role="alert"]')].filter((x) => owShown(x)).pop();
-  if (!a) return null;
-  const txt = (a.innerText || '').split('\n').map((l) => l.trim()).filter((l) => l && !/^(retry|try again|újra|újrapróbálkozás)$/i.test(l)).join(' ');
-  return txt ? txt.slice(0, 200) : null;
-};
-const owShown = (b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-const owButton = (cls, re) => [...document.querySelectorAll(`button.${cls}, button[aria-label]`)].find((b) =>
-  owShown(b) && (b.classList.contains(cls) || re.test((b.getAttribute('aria-label') || '').trim())));
-const owStopButton = () => {
-  const labeled = [...document.querySelectorAll('button, [role="button"]')].find((b) => {
-    if (!owShown(b)) return false;
-    const s = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.className || '')).toLowerCase();
-    return /\bstop\b/.test(s) || s.includes('interrupt') || s.includes('leállítás');
-  });
-  return labeled || owButton('stop', /^(stop\b|interrupt\b|válasz leállítása|leállítás)/i);
-};
-const owSendButton = () => {
-  const b = owButton('send-button', /^(send( message)?|üzenet küldése|küldés)$/i);
-  return b && !b.classList.contains('stop') && b !== owStopButton() ? b : null;
-};
-const owStopVisible = () => !!owStopButton();
-const owTex = (el) => {
-  const a = el.querySelector('annotation[encoding="application/x-tex"]');
-  const t = a ? a.textContent : el.getAttribute('data-math');
-  return t == null ? null : t.trim();
-};
-// Claude marks its thinking summary (and other page chrome) as data-find-omitted.
-const owSkip = 'button, svg, style, script, .sr-only, [data-find-omitted], time, [datetime]';
-const owBlockTags = /^(P|UL|OL|H[1-6]|PRE|TABLE|BLOCKQUOTE|HR|DIV|SECTION|ARTICLE)$/;
-// Chat UI footers that ride along with the reply node (Claude / ChatGPT / Gemini).
-const owChromeLine = /^(just now|edited|copied|regenerate|retry|good response|bad response|share|copy|claude (said|response)|chatgpt said|gemini said|\d+\s*(sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|d|day|days)\s*ago|responding|thinking|(?:\S+\s+){0,3}is (?:responding|thinking|typing|writing))[.…]*$/i;
-const owMd = (root) => {
-  const inline = (n) => {
-    if (n.nodeType === 3) return n.textContent;
-    if (n.nodeType !== 1) return '';
-    const el = n;
-    if (el.matches('.katex-display, .math-block')) { const t = owTex(el); if (t != null) return `\n$$${t}$$\n`; }
-    if (el.matches('.katex, .math-inline, [data-math]')) { const t = owTex(el); if (t != null) return `$${t}$`; }
-    if (el.matches(owSkip)) return '';
-    const kids = [...el.childNodes].map(inline).join('');
-    switch (el.tagName) {
-      case 'STRONG': case 'B': return kids.trim() ? `**${kids}**` : kids;
-      case 'EM': case 'I': return kids.trim() ? `*${kids}*` : kids;
-      case 'CODE': return el.closest('pre') ? kids : '`' + kids + '`';
-      case 'BR': return '\n';
-      default: return kids;
-    }
-  };
-  const hasBlocks = (el) => [...el.children].some((c) => owBlockTags.test(c.tagName) || c.tagName.includes('-'));
-  const out = [];
-  const list = (el, depth) => {
-    const lines = [];
-    let i = 1;
-    for (const li of el.children) {
-      if (li.tagName !== 'LI') continue;
-      const clone = li.cloneNode(true);
-      clone.querySelectorAll('ul, ol').forEach((x) => x.remove());
-      const mark = el.tagName === 'OL' ? `${i++}. ` : '- ';
-      lines.push('  '.repeat(depth) + mark + inline(clone).replace(/\s+/g, ' ').trim());
-      for (const sub of li.querySelectorAll(':scope > ul, :scope > ol')) lines.push(list(sub, depth + 1));
-    }
-    return lines.join('\n');
-  };
-  const block = (el) => {
-    for (const n of el.childNodes) {
-      if (n.nodeType === 3) { if (n.textContent.trim()) out.push(n.textContent.trim()); continue; }
-      if (n.nodeType !== 1) continue;
-      const t = n.tagName;
-      if (n.matches(owSkip)) continue;
-      if (/^H[1-6]$/.test(t)) out.push('#'.repeat(Math.min(+t[1], 4)) + ' ' + inline(n).trim());
-      else if (t === 'P') out.push(inline(n).trim());
-      else if (t === 'UL' || t === 'OL') out.push(list(n, 0));
-      else if (t === 'PRE') out.push('```\n' + n.innerText.replace(/\n$/, '') + '\n```');
-      else if (t === 'HR') out.push('---');
-      else if (t === 'BLOCKQUOTE') out.push(inline(n).trim().split('\n').map((l) => '> ' + l).join('\n'));
-      else if (t === 'TABLE') out.push([...n.querySelectorAll('tr')].map((r) => [...r.children].map((c) => inline(c).trim()).join(' | ')).join('\n'));
-      else if (n.matches('.katex-display, .math-block')) out.push(inline(n).trim());
-      else if (hasBlocks(n)) block(n);
-      else { const s = inline(n).trim(); if (s) out.push(s); }
-    }
-  };
-  block(root);
-  return out.filter(Boolean).filter((line) => !owChromeLine.test(line.trim())).join('\n\n')
-    .replace(/\n*(Just now|Edited|\d+\s*(sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours)\s*ago)\s*$/i, '')
-    .trim();
-};
-"#;
+const REPLY_JS: &str = include_str!("chat/scripts/reply.js");
 
 /// What the background page looks like, for `quick-log.txt`.
 fn quick_diag_js() -> String {
@@ -2398,8 +2647,9 @@ fn quick_read_js() -> String {
   const k = now.findIndex((n, i) => n > (before[i] ?? 0));
   const writing = owStopVisible() || plTurnBusy() || !!document.querySelector('[data-is-streaming="true"], [data-is-streaming="1"], .result-streaming, [data-testid="stop-button"]');
   const signin = owLoginWall();
+  plOpenThinking();
   const thinking = plThinking();
-  if (k < 0) return {{ found: false, writing, signin, error: plPageError(), url: location.href, thinking }};
+  if (k < 0) return {{ found: false, writing, signin, error: plPageError(), limit: plLimitNotice(), url: location.href, thinking }};
   const all = document.querySelectorAll(plReplySel[k]);
   const el = plReplyEl(all[all.length - 1]);
   return {{ found: true, writing, signin, text: el ? owMd(el) : '', url: location.href, thinking }};
@@ -2421,13 +2671,46 @@ fn quick_send_js() -> String {
     )
 }
 
+/// Sends what is in the message box: waits while attachments upload (the site keeps its
+/// send button off until then, and sending early drops the file), then clicks send, or
+/// presses Enter when there is no button. Returns how long it waited and the click result
+/// (a click that sends also leaves the page, so the script may fail although it worked).
+async fn press_send(view: &tauri::Webview, wait_upload: bool) -> (std::time::Duration, serde_json::Value) {
+    use std::time::{Duration, Instant};
+    let wait = Instant::now();
+    if wait_upload {
+        while wait.elapsed() < Duration::from_secs(30) {
+            if page_eval(view, send_ready_js()).await.map(|v| v == serde_json::Value::Bool(true)).unwrap_or(false) {
+                break;
+            }
+            tokio_sleep(Duration::from_millis(400)).await;
+        }
+    }
+    let waited = wait.elapsed();
+    let clicked = page_eval(view, quick_send_js()).await.unwrap_or_else(|e| serde_json::json!(e));
+    if clicked == serde_json::Value::Bool(false) {
+        #[cfg(target_os = "macos")]
+        let _ = crate::mac_webview::press_return(view).await;
+        #[cfg(not(target_os = "macos"))]
+        for kind in ["keyDown", "keyUp"] {
+            let _ = cdp(
+                view,
+                "Input.dispatchKeyEvent",
+                serde_json::json!({ "type": kind, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": if kind == "keyDown" { "\r" } else { "" } }),
+            )
+            .await;
+        }
+    }
+    (waited, clicked)
+}
+
 fn quick_stop_js() -> String {
     format!("(() => {{ {REPLY_JS} const btn = owStopButton(); if (btn) btn.click(); return !!btn; }})()")
 }
 
 /// The background view for quick questions: same profile as the Ask pane, placed outside the
 /// window so it never covers the app while the page still runs at full speed.
-async fn quick_view(app: &tauri::AppHandle, state: &State<'_, AppState>, host: &str) -> Result<(tauri::Webview, bool), String> {
+pub(crate) async fn quick_view(app: &tauri::AppHandle, state: &State<'_, AppState>, host: &str) -> Result<(tauri::Webview, bool), String> {
     use tauri::{LogicalPosition, LogicalSize, Manager};
     let label = quick_label(host);
     // Serialize create so Strict Mode / double Analyze cannot both race past get_webview
@@ -2438,7 +2721,9 @@ async fn quick_view(app: &tauri::AppHandle, state: &State<'_, AppState>, host: &
             return Ok((view, false));
         }
         let window = app.get_window("main").ok_or("main window is missing")?;
-        let builder = chat_builder(state, host, &label, new_chat_url(host))?;
+        // Nothing the page opens may become a window of its own: this view is never shown.
+        let builder = chat_builder(state, host, &label, new_chat_url(host))?
+            .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny);
         match window.add_child(
             builder,
             LogicalPosition::new(-6000.0, -6000.0),
@@ -2469,7 +2754,7 @@ async fn quick_view(app: &tauri::AppHandle, state: &State<'_, AppState>, host: &
 #[tauri::command]
 pub fn stage_analyze_png(png_b64: String) -> Result<String, String> {
     let bytes = base64_decode(&png_b64)?;
-    let dir = notes_folder().join("briefs").join("attachments");
+    let dir = state::cache_dir("chat");
     std::fs::create_dir_all(&dir).map_err(err_str)?;
     static ATTACH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = ATTACH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2512,14 +2797,16 @@ pub async fn capture_view_region(
     {
     let clip = serde_json::json!({ "x": x, "y": y, "width": width, "height": height, "scale": scale });
     // Paint again at `scale` so type and ink stay sharp. If that isn't available,
-    // copy the same rectangle from the window surface.
+    // copy the same rectangle from the window surface. The rectangle is always on
+    // screen: capturing beyond the viewport would resize the page for a moment,
+    // which makes the layout jump and can leave stale paint behind.
     let painted = cdp(
         &view,
         "Page.captureScreenshot",
         serde_json::json!({
             "format": "png",
             "fromSurface": false,
-            "captureBeyondViewport": true,
+            "captureBeyondViewport": false,
             "clip": clip,
         }),
     )
@@ -2635,7 +2922,7 @@ fn capture_desktop_region(x: i32, y: i32, width: u32, height: u32) -> Result<Str
         }
 
         // BGRA → RGBA for the image crate
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
         let img = image::RgbaImage::from_raw(width, height, pixels)
@@ -2652,6 +2939,7 @@ fn capture_desktop_region(x: i32, y: i32, width: u32, height: u32) -> Result<Str
 /// `fresh` starts a new conversation; otherwise the question follows up in the current one.
 /// `file_paths` are extra files (e.g. Analyze PNGs) attached alongside any notes.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn quick_ask(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -2663,6 +2951,7 @@ pub async fn quick_ask(
     note_paths: Option<Vec<String>>,
     file_paths: Option<Vec<String>>,
     resume: Option<String>,
+    prefs: Option<String>,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -2725,6 +3014,20 @@ pub async fn quick_ask(
             found = page_eval(&view, find_box_js(&serde_json::json!([]))).await?;
         }
         quick_log(&log, &view, &format!("private chat: {toggled}")).await;
+    }
+    // What the user chose on this site (its model, a Think switch): a new chat may start from the
+    // site's default. Best effort: a failed step is only logged, and the question goes out as is.
+    if fresh && found["found"] == serde_json::Value::Bool(true) {
+        if let Some(prefs) = prefs.as_deref().and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok()) {
+            let changed = crate::chat_model::apply(&view, &prefs).await;
+            quick_note(&log, &format!("model choices {prefs}: changed={changed}"));
+            if changed {
+                tokio_sleep(Duration::from_millis(700)).await;
+                if let Ok(v) = page_eval(&view, find_box_js(&serde_json::json!([]))).await {
+                    found = v;
+                }
+            }
+        }
     }
     if found["found"] != serde_json::Value::Bool(true) {
         let url = found["url"].as_str().map(str::to_string);
@@ -2835,34 +3138,9 @@ pub async fn quick_ask(
     let typed = page_eval(&view, type_text_js(text.trim(), true)).await?;
     quick_log(&log, &view, &format!("typed: {typed}")).await;
     tokio_sleep(Duration::from_millis(250)).await;
-    // An attachment still uploading keeps the send button off; sending early drops the picture.
-    if !attach_paths.is_empty() {
-        let wait = Instant::now();
-        while wait.elapsed() < Duration::from_secs(30) {
-            if page_eval(&view, send_ready_js()).await.map(|v| v == serde_json::Value::Bool(true)).unwrap_or(false) {
-                break;
-            }
-            tokio_sleep(Duration::from_millis(400)).await;
-        }
-        quick_log(&log, &view, &format!("upload wait: {} ms", wait.elapsed().as_millis())).await;
-    }
-    // A click that sends the message also leaves the page, so the script result can
-    // fail even though the question went out. Poll for the reply either way.
-    let clicked = page_eval(&view, quick_send_js()).await.unwrap_or_else(|e| serde_json::json!(e));
-    quick_log(&log, &view, &format!("send button clicked: {clicked}")).await;
-    if clicked == serde_json::Value::Bool(false) {
-        #[cfg(target_os = "macos")]
-        let _ = crate::mac_webview::press_return(&view).await;
-        #[cfg(not(target_os = "macos"))]
-        for kind in ["keyDown", "keyUp"] {
-            let _ = cdp(
-                &view,
-                "Input.dispatchKeyEvent",
-                serde_json::json!({ "type": kind, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": if kind == "keyDown" { "\r" } else { "" } }),
-            )
-            .await;
-        }
-    }
+    // Poll for the reply whatever the click reported (see press_send).
+    let (waited, clicked) = press_send(&view, !attach_paths.is_empty()).await;
+    quick_log(&log, &view, &format!("upload wait: {} ms; send button clicked: {clicked}", waited.as_millis())).await;
 
     let started = Instant::now();
     let mut last = String::new();
@@ -2913,6 +3191,15 @@ pub async fn quick_ask(
         // mid-answer (thinking, tool use), and ending early hides the waiting row.
         if found && !writing && !last.is_empty() && steady >= 7 {
             break;
+        }
+        // Out of messages: the site says so in a banner and answers nothing. Waiting longer
+        // would only end in "didn't answer", so say what the site said.
+        if !found && !writing && started.elapsed() > Duration::from_secs(2) {
+            if let Some(limit) = read["limit"].as_str().filter(|l| !l.trim().is_empty()) {
+                quick_log(&log, &view, &format!("limit notice: {limit}")).await;
+                fail(&format!("limit:{}", limit.trim()), url);
+                return Ok(());
+            }
         }
         // The site answered with an error banner instead of a reply: say so now
         // rather than sitting on "responding" until the timeout.
@@ -3022,7 +3309,7 @@ pub async fn chat_status(app: tauri::AppHandle, state: State<'_, AppState>, host
     Ok("unknown".into())
 }
 
-async fn tokio_sleep(d: std::time::Duration) {
+pub(crate) async fn tokio_sleep(d: std::time::Duration) {
     let _ = tauri::async_runtime::spawn_blocking(move || std::thread::sleep(d)).await;
 }
 
@@ -3138,6 +3425,13 @@ pub fn feedback_send(state: State<AppState>, body: String) -> Result<serde_json:
     crate::feedback::send(&state.paths, &body)
 }
 
+/// The technical details the feedback form can attach (shown before anything is sent).
+#[tauri::command]
+pub fn feedback_details(app: tauri::AppHandle, state: State<AppState>) -> String {
+    let webview = tauri::webview_version().unwrap_or_else(|_| "unknown".into());
+    crate::feedback::details(&state.paths, &app.package_info().version.to_string(), &webview)
+}
+
 #[tauri::command]
 pub fn feedback_list(state: State<AppState>) -> Result<serde_json::Value, String> {
     crate::feedback::list(&state.paths)
@@ -3235,21 +3529,7 @@ pub fn import_markdown(src: String, dest_dir: String) -> Result<ImportedMarkdown
     })
 }
 
-const GOOGLE_EMAIL_JS: &str = r#"(() => {
-  const re = /[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/;
-  for (const el of document.querySelectorAll('[data-email], [data-identifier]')) {
-    const v = el.getAttribute('data-email') || el.getAttribute('data-identifier') || '';
-    const m = v.match(re);
-    if (m) return m[0];
-  }
-  for (const el of document.querySelectorAll('[aria-label]')) {
-    const m = (el.getAttribute('aria-label') || '').match(re);
-    if (m) return m[0];
-  }
-  const text = document.body ? document.body.innerText.slice(0, 8000) : '';
-  const m = text.match(re);
-  return m ? m[0] : '';
-})()"#;
+const GOOGLE_EMAIL_JS: &str = include_str!("chat/scripts/google_email.js");
 
 #[tauri::command]
 pub fn google_status(state: State<'_, AppState>) -> crate::google_account::GoogleStatus {
@@ -3398,6 +3678,130 @@ pub fn google_forget(app: tauri::AppHandle, state: State<'_, AppState>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::pending_note_action;
+    use crate::state::HomeItem;
+
+    fn group(name: &str, id: &str, collapsed: bool, paths: &[&str]) -> HomeItem {
+        HomeItem::Group {
+            name: name.into(),
+            items: paths.iter().map(|p| HomeItem::Notebook { path: (*p).into() }).collect(),
+            id: Some(id.into()),
+            zone: None,
+            collapsed,
+            pair: None,
+            gaps: None,
+        }
+    }
+
+    fn members(it: &HomeItem) -> usize {
+        match it {
+            HomeItem::Group { items, .. } => items.len(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn a_new_notebook_joins_the_open_cluster_of_its_folder() {
+        let mut items = vec![
+            group("Old", "a", true, &[r"C:\TUM\Lectures\Old 1", r"C:\TUM\Lectures\Old 2"]),
+            group("Lectures", "b", false, &[r"C:\TUM\Lectures\EM 1"]),
+            group("Exercises", "c", false, &[r"C:\TUM\Exercises\EM 1 – Exercise"]),
+        ];
+        super::place_with_folder_mates(&mut items, HomeItem::Notebook { path: r"C:\TUM\Lectures\Mechanics".into() });
+        super::place_with_folder_mates(&mut items, HomeItem::Notebook { path: r"C:\TUM\Exercises\Mechanics – Exercise".into() });
+        super::place_with_folder_mates(&mut items, HomeItem::Notebook { path: r"D:\Other\Thing".into() });
+        // The collapsed cluster has more folder-mates but is left alone.
+        assert_eq!((members(&items[0]), members(&items[1]), members(&items[2])), (2, 2, 2));
+        assert!(matches!(&items[3], HomeItem::Notebook { path } if path.ends_with("Thing")));
+    }
+
+    #[test]
+    fn a_new_course_lands_opposite_its_partner_in_a_pair() {
+        let nb = |p: &str| HomeItem::Notebook { path: p.into() };
+        let pairs = |left_gaps: Vec<u32>, right_gaps: Vec<u32>| {
+            vec![
+                HomeItem::Group {
+                    name: "Lectures".into(),
+                    items: vec![nb(r"C:\TUM\Lectures\Statics"), nb(r"C:\TUM\Lectures\Lab"), nb(r"C:\TUM\Lectures\Mechanics")],
+                    id: Some("L".into()),
+                    zone: Some("left".into()),
+                    collapsed: false,
+                    pair: Some("E".into()),
+                    gaps: Some(left_gaps),
+                },
+                HomeItem::Group {
+                    name: "Exercises".into(),
+                    items: vec![nb(r"C:\TUM\Exercises\Statics – Exercise")],
+                    id: Some("E".into()),
+                    zone: Some("right".into()),
+                    collapsed: false,
+                    pair: Some("L".into()),
+                    gaps: Some(right_gaps),
+                },
+            ]
+        };
+        // Lectures: Statics, Lab, Mechanics. Exercises: Statics – Exercise only.
+        let mut items = pairs(vec![], vec![]);
+        super::place_with_folder_mates(&mut items, nb(r"C:\TUM\Exercises\Mechanics – Exercise"));
+        let HomeItem::Group { items: right, gaps, .. } = &items[1] else { panic!() };
+        // Opposite Mechanics (place 2), with place 1 left empty.
+        assert_eq!(right.len(), 2);
+        assert_eq!(gaps.as_deref(), Some(&[1u32][..]));
+        // A course with no partner goes after both halves.
+        super::place_with_folder_mates(&mut items, nb(r"C:\TUM\Exercises\Tutorial Only"));
+        let HomeItem::Group { items: right, gaps, .. } = &items[1] else { panic!() };
+        assert_eq!(right.len(), 3);
+        assert_eq!(gaps.as_deref(), Some(&[1u32][..]));
+        let HomeItem::Group { items: left, .. } = &items[0] else { panic!() };
+        assert_eq!(left.len(), 3);
+    }
+
+    #[test]
+    fn an_emptied_cluster_goes_and_its_partner_is_unpaired() {
+        let mut a = group("Lectures", "a", false, &[]);
+        let mut b = group("Exercises", "b", false, &[r"C:\x"]);
+        if let (HomeItem::Group { pair: pa, .. }, HomeItem::Group { pair: pb, .. }) = (&mut a, &mut b) {
+            *pa = Some("b".into());
+            *pb = Some("a".into());
+        }
+        let mut items = vec![a, b];
+        super::drop_empty_groups(&mut items);
+        assert_eq!(items.len(), 1);
+        assert!(matches!(&items[0], HomeItem::Group { pair: None, .. }));
+    }
+
+    #[test]
+    fn removing_from_a_paired_group_leaves_its_place_empty() {
+        let mut items: Vec<HomeItem> = ["a", "b", "c"].iter().map(|p| HomeItem::Notebook { path: (*p).into() }).collect();
+        // Places: a, (empty), b, c.
+        let mut gaps = Some(vec![1]);
+        super::remove_member(&mut items, &mut gaps, "b");
+        assert_eq!(items.len(), 2);
+        assert_eq!(gaps, Some(vec![1, 2]));
+        // An unpaired group just closes up.
+        let mut none = None;
+        super::remove_member(&mut items, &mut none, "a");
+        assert_eq!((items.len(), none), (1, None));
+    }
+
+    #[test]
+    fn recent_notes_are_newest_first_by_file_time() {
+        let dir = std::env::temp_dir().join(format!("pl-recent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, name) in ["Week 1", "Week 2", "Week 3", "Week 4"].iter().enumerate() {
+            let p = dir.join(format!("{name}.note"));
+            std::fs::write(&p, b"x").unwrap();
+            let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + i as u64 * 60);
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+        }
+        std::fs::write(dir.join("other.txt"), b"x").unwrap();
+        let list = super::recent_notes(&dir, 3);
+        let titles: Vec<&str> = list.iter().map(|n| n.title.as_str()).collect();
+        assert_eq!(titles, ["Week 4", "Week 3", "Week 2"]);
+        // A standalone note is its own recent note.
+        assert_eq!(super::recent_notes(&dir.join("Week 1.note"), 3)[0].title, "Week 1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn notes_before_1_2_0_are_not_part_of_the_opening() {
@@ -3407,6 +3811,7 @@ mod tests {
         assert!(!super::is_before_opening("1.2.1"));
     }
 
+    #[test]
     fn welcome_note_waits_until_that_version_is_running() {
         assert!(matches!(pending_note_action("0.1.19", "0.1.20"), super::PendingNote::Wait));
         assert!(matches!(pending_note_action("0.1.20", "0.1.20"), super::PendingNote::Show));
@@ -3418,23 +3823,11 @@ mod tests {
 
 /* ── Analyze: render an area from note data ───────────────────────────── */
 
-/// Media bytes the area renderer already received, by key and base64 length. Keys are
-/// random per file and never reused for other content, so a PDF crosses the bridge once.
-static AREA_MEDIA: std::sync::Mutex<Vec<(String, usize, std::sync::Arc<Vec<u8>>)>> =
-    std::sync::Mutex::new(Vec::new());
-const AREA_MEDIA_CAP: usize = 512 * 1024 * 1024;
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RenderAreaArgs {
     /// Canvas objects in the area, as the editor holds them.
     pub objects: Vec<serde_json::Value>,
-    /// Base64 media the renderer asked for (see `missing`).
-    #[serde(default)]
-    pub media: std::collections::HashMap<String, String>,
-    /// Every media key the objects use, with its base64 length.
-    #[serde(default)]
-    pub media_lens: std::collections::HashMap<String, usize>,
     pub x: f64,
     pub y: f64,
     pub w: f64,
@@ -3443,6 +3836,8 @@ pub struct RenderAreaArgs {
     pub dpi: Option<f64>,
     /// The note the area is in (stored in the map for later use).
     pub note_key: Option<String>,
+    /// Draw with the browser engine only; fail instead of using the built-in renderer.
+    pub engine_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3461,48 +3856,42 @@ pub struct AreaShotOut {
 
 #[derive(Debug, Serialize)]
 pub struct RenderAreaOut {
-    /// Media keys to send again with their bytes; nothing was rendered.
-    pub missing: Vec<String>,
     pub shots: Vec<AreaShotOut>,
     /// JSON beside the PNGs: note area and, per image, pixel ↔ note mapping.
     pub map_path: Option<String>,
 }
 
+/// Width and height from a PNG's header.
+fn png_size(png: &[u8]) -> Option<(u32, u32)> {
+    if png.len() < 24 || !png.starts_with(b"\x89PNG") {
+        return None;
+    }
+    let be = |i: usize| u32::from_be_bytes([png[i], png[i + 1], png[i + 2], png[i + 3]]);
+    Some((be(16), be(20)))
+}
+
 fn render_area_sync(args: RenderAreaArgs) -> Result<RenderAreaOut, String> {
-    use std::sync::Arc;
-    let mut media: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
-    let mut missing = Vec::new();
-    {
-        let mut cache = AREA_MEDIA.lock().unwrap_or_else(|p| p.into_inner());
-        for (key, b64) in &args.media {
-            let bytes = Arc::new(base64_decode(b64)?);
-            cache.retain(|(k, _, _)| k != key);
-            cache.push((key.clone(), b64.len(), bytes));
-        }
-        let mut total: usize = cache.iter().map(|(_, _, b)| b.len()).sum();
-        while total > AREA_MEDIA_CAP && cache.len() > 1 {
-            total -= cache.remove(0).2.len();
-        }
-        for (key, len) in &args.media_lens {
-            match cache.iter().find(|(k, l, _)| k == key && l == len) {
-                Some((_, _, bytes)) => {
-                    media.insert(key.clone(), bytes.as_ref().clone());
-                }
-                None => missing.push(key.clone()),
-            }
-        }
-    }
-    if !missing.is_empty() {
-        return Ok(RenderAreaOut { missing, shots: Vec::new(), map_path: None });
-    }
     let objects: Vec<note::CanvasObject> = args
         .objects
         .into_iter()
         .filter_map(|v| serde_json::from_value(v).ok())
         .collect();
+    let mut media = std::collections::HashMap::new();
+    for obj in &objects {
+        let key = match obj {
+            note::CanvasObject::Image(o) => &o.media,
+            note::CanvasObject::Pdf(o) => &o.media,
+            _ => continue,
+        };
+        if !media.contains_key(key) {
+            if let Ok(bytes) = media::read_all(key) {
+                media.insert(key.clone(), bytes);
+            }
+        }
+    }
     let k = args.dpi.unwrap_or(175.0).clamp(72.0, 400.0) / 96.0;
     let plan = export::plan_area_shots(args.x, args.y, args.w, args.h, k);
-    let dir = notes_folder().join("briefs").join("attachments");
+    let dir = state::cache_dir("chat");
     std::fs::create_dir_all(&dir).map_err(err_str)?;
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let stem = format!(
@@ -3511,9 +3900,10 @@ fn render_area_sync(args: RenderAreaArgs) -> Result<RenderAreaOut, String> {
         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
     let mut shots = Vec::new();
+    // The page the PDF export prints draws each shot (math, ink and blending as on screen); the
+    // built-in renderer takes over when there is no browser to do it.
+    let mut headless = true;
     for (i, s) in plan.iter().enumerate() {
-        let (png, px_w, px_h) =
-            export::render_area_png(&objects, &media, s.x, s.y, s.w, s.h, s.k).map_err(err_str)?;
         let name = if plan.len() == 1 {
             format!("{stem}.png")
         } else if s.overview {
@@ -3522,6 +3912,27 @@ fn render_area_sync(args: RenderAreaArgs) -> Result<RenderAreaOut, String> {
             format!("{stem}-tile{i}.png")
         };
         let path = dir.join(name);
+        let drawn = if headless {
+            match crate::render_export::try_render_area(&objects, s.x, s.y, s.w, s.h, s.k * 96.0, &path) {
+                Ok(()) => std::fs::read(&path).ok().and_then(|png| png_size(&png).map(|(w, h)| (png, w, h))),
+                Err(e) => {
+                    eprintln!("area render: {e:#}; using the built-in renderer");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let (png, px_w, px_h) = match drawn {
+            Some(d) => d,
+            None => {
+                if args.engine_only == Some(true) {
+                    return Err("The page renderer is not available.".into());
+                }
+                headless = false;
+                export::render_area_png(&objects, &media, s.x, s.y, s.w, s.h, s.k).map_err(err_str)?
+            }
+        };
         std::fs::write(&path, &png).map_err(err_str)?;
         shots.push(AreaShotOut {
             path: plain_path(&path),
@@ -3548,7 +3959,7 @@ fn render_area_sync(args: RenderAreaArgs) -> Result<RenderAreaOut, String> {
     });
     let map_path = dir.join(format!("{stem}.map.json"));
     std::fs::write(&map_path, serde_json::to_vec_pretty(&map).map_err(err_str)?).map_err(err_str)?;
-    Ok(RenderAreaOut { missing: Vec::new(), shots, map_path: Some(plain_path(&map_path)) })
+    Ok(RenderAreaOut { shots, map_path: Some(plain_path(&map_path)) })
 }
 
 /// Render a note area to PNG(s) from the note's objects instead of the screen.

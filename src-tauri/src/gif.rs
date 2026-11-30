@@ -7,7 +7,6 @@
 
 use std::io::Read;
 
-use base64::Engine;
 use serde::Serialize;
 
 const SEARCH_LIMIT: &str = "24";
@@ -201,8 +200,13 @@ fn urlencoding_query(q: &str) -> String {
 }
 
 #[tauri::command]
-pub fn gif_fetch(url: String) -> Result<GifBytes, String> {
-    let clean = https_gif(&url)?;
+/// Downloads a GIF into the media store for the open note.
+pub async fn gif_fetch(url: String) -> Result<crate::attachments::Imported, String> {
+    tauri::async_runtime::spawn_blocking(move || fetch(&url)).await.map_err(|e| e.to_string())?
+}
+
+fn fetch(url: &str) -> Result<crate::attachments::Imported, String> {
+    let clean = https_gif(url)?;
     let resp = agent()
         .get(&clean)
         .call()
@@ -212,20 +216,14 @@ pub fn gif_fetch(url: String) -> Result<GifBytes, String> {
         .take(12 * 1024 * 1024)
         .read_to_end(&mut bytes)
         .map_err(|_| "The download stopped.".to_string())?;
-    if image_kind(&bytes).is_none() {
+    let Some(ext) = image_kind(&bytes) else {
         return Err("That file isn't a GIF.".into());
-    }
+    };
     if bytes.len() >= 12 * 1024 * 1024 {
         return Err("That GIF is too large.".into());
     }
-    Ok(GifBytes {
-        b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
-    })
-}
-
-#[derive(Serialize)]
-pub struct GifBytes {
-    pub b64: String,
+    let (key, info) = crate::media::put_bytes(&bytes, ext).map_err(|e| e.to_string())?;
+    Ok(crate::attachments::Imported { key, mime: info.mime, size: info.size, name: String::new() })
 }
 
 #[cfg(test)]
