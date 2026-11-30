@@ -6,6 +6,7 @@ import { AreaMap } from "./noteRender";
 import { CHAT_NAME, ChatHost, defaultHost, setDefaultHost } from "./chat";
 import { messages } from "./copy/messages";
 import { HostLogo, IcAsk, IcClose, IcExplain, IcScan, IcSolve, IcVerify } from "./icons";
+import { IS_MAC, isMod } from "./platform";
 
 export type AnalyzeAction = "explain" | "solve" | "factcheck";
 
@@ -175,11 +176,17 @@ async function captureScreen(rect: AnalyzeRect, hide: (HTMLElement | null | unde
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     // CSS pixels → physical via devicePixelRatio.
     const dpr = window.devicePixelRatio || 1;
-    const sx = Math.round((window.screenX + rect.x) * dpr);
-    const sy = Math.round((window.screenY + rect.y) * dpr);
-    const sw = Math.max(1, Math.round(rect.w * dpr));
-    const sh = Math.max(1, Math.round(rect.h * dpr));
-    pngB64 = await api.captureScreenRegion(sx, sy, sw, sh);
+    if (IS_MAC) {
+      // macOS: no desktop capture (that needs Screen Recording access). WebKit paints this
+      // part of the window's page instead, at the screen's resolution.
+      pngB64 = await api.captureViewRegion(rect.x, rect.y, rect.w, rect.h, dpr);
+    } else {
+      const sx = Math.round((window.screenX + rect.x) * dpr);
+      const sy = Math.round((window.screenY + rect.y) * dpr);
+      const sw = Math.max(1, Math.round(rect.w * dpr));
+      const sh = Math.max(1, Math.round(rect.h * dpr));
+      pngB64 = await api.captureScreenRegion(sx, sy, sw, sh);
+    }
   } finally {
     els.forEach((el, i) => (el.style.visibility = prev[i] ?? ""));
   }
@@ -251,7 +258,7 @@ export function AnalyzeOverlay({
     const el = overlayRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
-      if ((e.target as Element | null)?.closest?.(".analyze-actions") && !e.ctrlKey) return;
+      if ((e.target as Element | null)?.closest?.(".analyze-actions") && !isMod(e)) return;
       e.preventDefault();
       const t = under(e.clientX, e.clientY);
       if (!t) return;
@@ -273,7 +280,7 @@ export function AnalyzeOverlay({
         metaKey: e.metaKey,
         buttons: e.buttons,
       });
-      if (!t.dispatchEvent(fwd) || e.ctrlKey) return;
+      if (!t.dispatchEvent(fwd) || isMod(e)) return;
       // Nothing took it (a page view, a list): scroll what is under the pointer, as the wheel would.
       for (let s: Element | null = t; s && s !== document.body; s = s.parentElement) {
         const o = getComputedStyle(s).overflowY;

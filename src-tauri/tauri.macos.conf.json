@@ -1,11 +1,24 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "mainBinaryName": "paperlike-app",
   "build": {
     "beforeBuildCommand": "npm run build"
   },
   "bundle": {
     "targets": ["app", "dmg"],
     "resources": [],
+    "fileAssociations": [
+      {
+        "ext": ["note"],
+        "name": "Paperlike Note",
+        "role": "Editor",
+        "rank": "Owner",
+        "exportedType": {
+          "identifier": "com.adama.paperlike.note",
+          "conformsTo": ["public.data"]
+        }
+      }
+    ],
     "macOS": {
       "minimumSystemVersion": "13.0",
       "signingIdentity": "-"

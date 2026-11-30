@@ -28,6 +28,7 @@ import { Modal } from "./ui";
 import { CUSTOMER, FeedbackDock, LicenseStatus, SettingsDialog, TrialCorner, WelcomeTour } from "./customer";
 import { messages } from "./copy/messages";
 import { IcClose } from "./icons";
+import { quitCancel, quitStep } from "./quitSteps";
 import { StudySetup } from "./StudySetup";
 import { GitSyncDock, syncBeforeExit } from "./GitSync";
 import "./styles.css";
@@ -579,9 +580,13 @@ export default function App() {
       // the installer and the process is simply gone.
       event.preventDefault();
       const quitting = await invoke<boolean>("is_force_quit").catch(() => false);
+      quitStep(quitting ? "page: quitting" : "page: closing the window");
       if (promptingRef.current) return;
       await new Promise<void>((r) => window.setTimeout(r, 0));
-      if ((window as Window & { __plCloseForDirty?: boolean }).__plCloseForDirty) return;
+      if ((window as Window & { __plCloseForDirty?: boolean }).__plCloseForDirty) {
+        quitStep("page: the note saves first");
+        return;
+      }
       // Hide at once; show the tray while sync / update finish, then quit — or stay
       // in the tray when that setting is on and there is no update.
       await win.hide().catch(() => {});
@@ -589,6 +594,7 @@ export default function App() {
       const stayInTray = trayRef.current && !quitting;
       let update: FetchedUpdate | null = null;
       if (updateOnExitRef.current) {
+        quitStep("page: checking for an update");
         update = pendingUpdate.current;
         if (!update && prefetchRef.current) update = await prefetchRef.current;
         if (!update) {
@@ -596,9 +602,14 @@ export default function App() {
           update = await beginUpdateFetch();
         }
       }
+      quitStep(update ? `page: update ${update.version} found; syncing` : "page: no update; syncing");
       await syncBeforeExit(async () => {});
       if (!update) {
-        if (stayInTray) return;
+        if (stayInTray) {
+          quitCancel("Keep running in the tray is on");
+          return;
+        }
+        quitStep("page: done");
         await invoke("exit_app").catch(() => {});
         await win.destroy().catch(() => {});
         return;
@@ -613,6 +624,7 @@ export default function App() {
           date: update.date ?? new Date().toISOString(),
         }).catch(() => {});
         pendingUpdate.current = null;
+        quitStep("page: installing the update");
         await update.install({ restartAfterInstall: false });
       } catch {
         /* still leave; a failed install must not sit in the tray */
@@ -679,6 +691,7 @@ export default function App() {
     };
     const onToggleFullscreen = () => applyFullscreen(!fullscreenRef.current);
     const onKey = (e: KeyboardEvent) => {
+      // On a Mac ⌃⌘F belongs to View → Enter Full Screen; F11 works on both.
       if (e.key === "F11" && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
         if (typing()) return;
         e.preventDefault();
@@ -753,11 +766,22 @@ export default function App() {
         goForward();
       }
     };
+    // The green button, View → Enter Full Screen and ⌃⌘F change it natively on a Mac.
+    const syncFullscreen = () => {
+      void getCurrentWindow()
+        .isFullscreen()
+        .then((v) => {
+          fullscreenRef.current = v;
+        })
+        .catch(() => {});
+    };
     window.addEventListener("keydown", onKey);
     window.addEventListener("paperlike-toggle-fullscreen", onToggleFullscreen);
+    window.addEventListener("resize", syncFullscreen);
     return () => {
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("paperlike-toggle-fullscreen", onToggleFullscreen);
+      window.removeEventListener("resize", syncFullscreen);
     };
   }, [goBack, goForward, toggleStudy]);
 

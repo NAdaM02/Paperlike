@@ -1,0 +1,111 @@
+<!doctype html>
+<!--
+  A stand-in chat site for scripts/e2e-mac.py: a message box, a hidden file input, paste and
+  drop handlers, a send button and replies in the shapes Paperlike's chat code looks for.
+  It records every attach and key event (and whether WebKit marked it as the user's own) in
+  window.__fx, and echoes the question and the files' names, sizes and first bytes back.
+
+  Query options:
+    only=input,paste,drop   which ways of attaching it takes (default: all)
+    trusted=1               take only events the browser marks as the user's own (isTrusted)
+    nosend=1                no send button: Return in the message box sends
+    login=1                 a login wall instead of the chat
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Test chat</title>
+<style>
+  body { font: 14px -apple-system, sans-serif; margin: 12px; background: #fff; color: #111; }
+  .ProseMirror { min-height: 48px; width: 340px; border: 1px solid #999; padding: 6px; white-space: pre-wrap; }
+  .file-chip { display: inline-block; margin: 2px; padding: 2px 6px; background: #eef; border-radius: 4px; }
+  [data-message-author-role] { margin: 6px 0; padding: 4px; border-left: 3px solid #ccc; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+const q = new URLSearchParams(location.search);
+const only = (q.get("only") || "input,paste,drop").split(",");
+const needTrusted = q.get("trusted") === "1";
+window.__fx = { events: [], files: [], sent: [] };
+const app = document.getElementById("app");
+
+if (q.get("login") === "1") {
+  app.innerHTML = '<h1>Welcome back</h1><button type="button">Log in</button>';
+} else {
+  app.innerHTML = `
+    <main id="thread"></main>
+    <form id="composer" onsubmit="return false">
+      <div id="chips"></div>
+      <div class="ProseMirror" contenteditable="true" role="textbox"></div>
+      <input type="file" id="upload" multiple accept=".pdf,.md,image/*" style="display:none">
+      ${q.get("nosend") === "1" ? "" : '<button type="button" aria-label="Send message" id="send">Send</button>'}
+    </form>`;
+  const box = app.querySelector(".ProseMirror");
+  const chips = app.querySelector("#chips");
+  const thread = app.querySelector("#thread");
+
+  const take = async (way, ev, list) => {
+    const files = [...(list || [])];
+    const entry = { way, trusted: ev.isTrusted, names: files.map((f) => f.name), taken: false };
+    window.__fx.events.push(entry);
+    if (!files.length || !only.includes(way) || (needTrusted && !ev.isTrusted)) return;
+    entry.taken = true;
+    for (const f of files) {
+      const head = new Uint8Array(await f.slice(0, 4).arrayBuffer());
+      const info = { name: f.name, size: f.size, type: f.type, head: [...head].map((b) => b.toString(16).padStart(2, "0")).join("") };
+      window.__fx.files.push(info);
+      const chip = document.createElement("div");
+      chip.className = "file-chip";
+      chip.textContent = f.name;
+      chips.appendChild(chip);
+    }
+  };
+
+  app.querySelector("#upload").addEventListener("change", (e) => take("input", e, e.target.files));
+  box.addEventListener("paste", (e) => {
+    const files = e.clipboardData ? e.clipboardData.files : null;
+    if (files && files.length) {
+      e.preventDefault();
+      take("paste", e, files);
+    }
+  });
+  box.addEventListener("dragover", (e) => e.preventDefault());
+  box.addEventListener("drop", (e) => {
+    e.preventDefault();
+    take("drop", e, e.dataTransfer ? e.dataTransfer.files : null);
+  });
+
+  const send = (how, trusted) => {
+    const text = box.innerText.trim();
+    const names = window.__fx.files.map((f) => f.name);
+    window.__fx.sent.push({ how, trusted, text, files: names });
+    const mine = document.createElement("div");
+    mine.setAttribute("data-message-author-role", "user");
+    mine.textContent = text;
+    thread.appendChild(mine);
+    box.textContent = "";
+    chips.textContent = "";
+    setTimeout(() => {
+      const reply = document.createElement("div");
+      reply.setAttribute("data-message-author-role", "assistant");
+      const files = window.__fx.files.map((f) => `${f.name} (${f.size} bytes, ${f.head})`).join("; ") || "none";
+      reply.innerHTML = `<p>Echo: ${text.replace(/</g, "&lt;")}</p><p>Files: ${files}</p><p>Sent by ${how}, trusted=${trusted}</p>`;
+      thread.appendChild(reply);
+      window.__fx.files = [];
+    }, 300);
+  };
+  const button = app.querySelector("#send");
+  if (button) button.addEventListener("click", (e) => send("button", e.isTrusted));
+  box.addEventListener("keydown", (e) => {
+    window.__fx.events.push({ way: "key", key: e.key, trusted: e.isTrusted });
+    if (e.key === "Enter" && !e.shiftKey && (!needTrusted || e.isTrusted)) {
+      e.preventDefault();
+      send("enter", e.isTrusted);
+    }
+  });
+}
+</script>
+</body>
+</html>

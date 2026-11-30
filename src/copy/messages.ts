@@ -1,3 +1,7 @@
+import { IS_MAC, keyLabel } from "../platform";
+
+/** The system file manager, by name. */
+const FILES_APP = IS_MAC ? "Finder" : "File Explorer";
 /** Every sentence a person sees in the tour, license card, feedback, and settings.
  *  Rewrite these in your own voice. The components only read this file. */
 
@@ -5,7 +9,7 @@ const FILE_ERRORS: Record<string, string> = {
   "file-missing": "That file isn't there anymore.",
   "file-folder": "Folders can't be added. Add the files inside it.",
   "file-too-large": "Files over 100 MB can't be added to a note.",
-  "file-unreadable": "Windows didn't let Paperlike read that file. It may be open in another app.",
+  "file-unreadable": `${IS_MAC ? "macOS" : "Windows"} didn't let Paperlike read that file. It may be open in another app.`,
   "file-open-failed": "Couldn't open the file.",
   "file-save-failed": "Couldn't save the file there.",
 };
@@ -20,7 +24,7 @@ export const messages = {
   fileSaveAs: "Save as…",
   fileSaved: "Saved.",
   fileMissing: "This file isn't in the note anymore.",
-  fileShownNotRun: "Programs and scripts don't run from a note. It's selected in File Explorer instead.",
+  fileShownNotRun: `Programs and scripts don't run from a note. It's selected in ${FILES_APP} instead.`,
   fileOpenNoteFirst: "Open a note to add files.",
   fileInsertHint: "Add any file. Double-click it on the page to open it.",
   fileInsertTitle: "Add files to this note",
@@ -103,13 +107,13 @@ export const messages = {
   updateChecking: "Checking for updates…",
   updateLatest: "You're on the latest version.",
   updateInstalling: (v: string) => `Updating to ${v}…`,
-  autostart: "Start with Windows",
+  autostart: IS_MAC ? "Open at login" : "Start with Windows",
   autostartHint: "Opens Paperlike when you sign in.",
   tray: "Keep running in the tray",
   trayHint: "Closing keeps Paperlike in the notification area. Quit from the tray icon. Sync and updates always finish first.",
   noteAssoc: "Open .note files with Paperlike",
-  noteAssocHint: "Double-clicking a .note file in File Explorer opens it here.",
-  noteAssocDone: "Paperlike will open .note files from File Explorer.",
+  noteAssocHint: `Double-clicking a .note file in ${FILES_APP} opens it here.`,
+  noteAssocDone: `Paperlike will open .note files from ${FILES_APP}.`,
   settingsSync: "Sync",
   gitSync: "Sync with GitHub",
   gitSyncHint: "Keeps your notes in sync with a git repository.",
@@ -125,7 +129,9 @@ export const messages = {
   gitSyncing: "Syncing…",
   gitSyncConflictLine: (n: number) => (n === 1 ? "1 file waits for you to pick a version." : `${n} files wait for you to pick a version.`),
   gitSyncErrors: {
-    "no-git": "Git isn't installed. Install Git for Windows, then restart Paperlike.",
+    "no-git": IS_MAC
+      ? "Git isn't installed. Install the Xcode Command Line Tools (xcode-select --install), then restart Paperlike."
+      : "Git isn't installed. Install Git for Windows, then restart Paperlike.",
     "folder-missing": "The sync folder isn't there anymore. Choose it again.",
     "not-repo": "This folder isn't a git repository. Pick the folder you cloned.",
     "no-remote": "This repository has no remote to sync with.",
@@ -211,7 +217,10 @@ export const messages = {
     "If you turn this on, Paperlike deletes the notebooks on your Home, the Paperlike documents folder, and its settings and activation. This can't be undone.",
   uninstallGo: "Uninstall",
   uninstallCancel: "Cancel",
-  personalUninstallNote: "This copy is the Paperlike.exe you launched. Delete that file when you're done.",
+  personalUninstallNote: IS_MAC
+    ? "This copy of Paperlike isn't in an app bundle. Delete the program file when you're done."
+    : "This copy is the Paperlike.exe you launched. Delete that file when you're done.",
+  macUninstalled: "Paperlike was moved to the Trash. Empty the Trash to remove it for good.",
 
   feedbackButton: "Feedback",
   feedbackGuide:
@@ -419,7 +428,7 @@ export const tourSteps: TourStep[] = [
   },
   {
     title: "Quick question",
-    text: "Type a question here and press Enter for a short answer in a small card. Ctrl+K jumps here from anywhere, and the clock on the right lists this session's questions.",
+    text: keyLabel("Type a question here and press Enter for a short answer in a small card. Ctrl+K jumps here from anywhere, and the clock on the right lists this session's questions."),
     at: "quick-ask",
     clearSpot: true,
   },
@@ -431,7 +440,7 @@ export const tourSteps: TourStep[] = [
   },
   {
     title: "Study",
-    text: "Study (Ctrl+J, or right-click the page) holds the AI tools: a chat beside the note, Quiz me, study sheets from several notes, your quiz results, and which AI to use.",
+    text: keyLabel("Study (Ctrl+J, or right-click the page) holds the AI tools: a chat beside the note, Quiz me, study sheets from several notes, your quiz results, and which AI to use."),
     at: "nb-ask",
     clearSpot: true,
   },

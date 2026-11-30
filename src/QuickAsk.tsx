@@ -12,6 +12,7 @@ import { toggleCalendar, useCalendarAvailable } from "./CalendarPane";
 import { messages } from "./copy/messages";
 import { bindings, CONTROLS_EVENT, formatChord } from "./controls";
 import { HostLogo, IcAnalyzeMarker, IcCalc, IcCalendar, IcCheck, IcChevron, IcChevronUp, IcClose, IcCopy, IcHistory, IcImage, IcIncognito, IcPin, IcScan, IcSend, IcSpark, IcStop, IcWide } from "./icons";
+import { IS_MAC, isMod, keyLabel } from "./platform";
 
 /** Added to the first message of a conversation; the chat sites have no other place for it. */
 const BRIEFLY =
@@ -348,7 +349,7 @@ export function QuickAskField({
     const order = ["claude", "chatgpt", "gemini"] as const;
     let acc = 0;
     const onWheel = (e: WheelEvent) => {
-      if (e.ctrlKey) return;
+      if (isMod(e)) return;
       e.preventDefault();
       e.stopPropagation();
       if (disabledRef.current) return;
@@ -448,7 +449,7 @@ export function QuickAskField({
       <form data-tour="quick-ask"
         ref={fieldRef}
         className={`qa-field ${fieldWide || modelsOpen ? "open" : ""}`}
-        title={disabled ? "Ask stays off after the trial. You can still view and export notes." : "Quick answer in a card (Ctrl+K). Text selected in the note goes along."}
+        title={disabled ? "Ask stays off after the trial. You can still view and export notes." : keyLabel("Quick answer in a card (Ctrl+K). Text selected in the note goes along.")}
         onFocus={keepFieldWide}
         onBlur={releaseFieldWide}
         onSubmit={(e) => {
@@ -524,7 +525,7 @@ export function QuickAskField({
             }
           }}
         />
-        <kbd>Ctrl K</kbd>
+        <kbd>{IS_MAC ? "⌘K" : "Ctrl K"}</kbd>
       </form>
       {modelsOpen && (
         <div
@@ -1178,8 +1179,8 @@ export const QuickAskCard = memo(function QuickAskCard({
     const card = cardRef.current;
     if (!card) return;
     const onWheel = (e: WheelEvent) => {
-      if (!e.ctrlKey && (e.buttons & 4) === 0) return;
-      if (e.ctrlKey) {
+      if (!isMod(e) && (e.buttons & 4) === 0) return;
+      if (isMod(e)) {
         card.style.pointerEvents = "none";
         const hit = document.elementFromPoint(e.clientX, e.clientY);
         card.style.pointerEvents = "";
@@ -1833,7 +1834,7 @@ export const QuickAskCard = memo(function QuickAskCard({
     if (!el) return;
     const order = ["claude", "chatgpt", "gemini"] as const;
     const onWheel = (e: WheelEvent) => {
-      if (e.ctrlKey || (e.buttons & 4) !== 0) return;
+      if (isMod(e) || (e.buttons & 4) !== 0) return;
       e.preventDefault();
       e.stopPropagation();
       if (busyRef.current) return;

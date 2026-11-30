@@ -346,6 +346,31 @@ fn write_simple_ico(img: &image::DynamicImage, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// macOS: the cover becomes the folder's custom icon in Finder (an `Icon\r` file inside
+/// the folder plus the custom-icon flag, which is how Finder stores one). NSImage reads
+/// the same PNG-in-ICO file Windows uses.
+#[cfg(target_os = "macos")]
+fn apply_folder_icon(folder: &Path, ico: &Path) -> Result<()> {
+    use objc2::AllocAnyThread;
+    use objc2_app_kit::{NSImage, NSWorkspace, NSWorkspaceIconCreationOptions};
+    use objc2_foundation::{NSData, NSString};
+
+    let bytes = fs::read(ico).context("read cover icon")?;
+    let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&bytes))
+        .context("cover icon is not an image")?;
+    let path = NSString::from_str(&folder.to_string_lossy());
+    let ok = NSWorkspace::sharedWorkspace().setIcon_forFile_options(
+        Some(&image),
+        &path,
+        NSWorkspaceIconCreationOptions(0),
+    );
+    if !ok {
+        anyhow::bail!("Finder didn't accept the folder icon");
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
 fn apply_folder_icon(folder: &Path, ico: &Path) -> Result<()> {
     let desktop_ini = folder.join("desktop.ini");
     let content = format!(

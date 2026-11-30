@@ -5,6 +5,7 @@ import { ATTACHED_LINE, QUICK_ASKS } from "./brief";
 import { savableNotePath } from "./chat";
 import { setSignIn as setSignInState } from "./chatStatus";
 import { IcAttach, IcBack, IcChevron, IcClose, IcNewChat, IcReload, IcSend, IcWide } from "./icons";
+import { keyLabel } from "./platform";
 
 export type AskHost = "claude" | "gemini" | "chatgpt";
 export type AskNote = { path: string; title: string };
@@ -190,7 +191,7 @@ export function AskPane({
         return;
       }
       const res = (await api.assistantAttach(host, paths, compose(base))) as AttachReply;
-      const paste = `The files are on the clipboard: click ${name}'s message box and press Ctrl+V.`;
+      const paste = keyLabel(`The files are on the clipboard: click ${name}'s message box and press Ctrl+V.`);
       const noteBit = res.notice ? ` ${res.notice}` : "";
       if (!res.found_box) {
         setStatus({ tone: "warn", text: `${name}'s message box didn't appear. Sign in if asked, then send again. ${paste}${noteBit}` });
@@ -296,7 +297,7 @@ export function AskPane({
           <button className={`btn icon ${wide ? "active" : ""}`} type="button" title={wide ? "Narrow pane" : "Half the window"} onClick={toggleWide}>
             <IcWide size={15} />
           </button>
-          <button className="btn icon" type="button" title="Close (Ctrl+J, then A)" onClick={onClose}>
+          <button className="btn icon" type="button" title={keyLabel("Close (Ctrl+J, then A)")} onClick={onClose}>
             <IcClose size={15} />
           </button>
         </div>

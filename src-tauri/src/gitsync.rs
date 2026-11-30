@@ -72,6 +72,15 @@ fn key(path: &str) -> String {
     path.replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
 
+/// git prints paths with forward slashes. Windows wants backslashes; macOS keeps them.
+fn native_sep(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('/', "\\")
+    } else {
+        path.to_string()
+    }
+}
+
 /// The folder to sync, when the setting is on.
 fn folder() -> Option<PathBuf> {
     let settings = state::load_settings(&AppPaths::resolve()).ok()?;
@@ -208,7 +217,40 @@ impl Repo {
             return Err(fail("not-repo", out.text()));
         }
         let top = out.stdout.trim();
-        Ok(Repo { root: PathBuf::from(top.replace('/', "\\")) })
+        let repo = Repo { root: PathBuf::from(native_sep(top)) };
+        #[cfg(target_os = "macos")]
+        repo.exclude_finder_files();
+        Ok(repo)
+    }
+    /// Finder drops `.DS_Store` into folders it shows, and a notebook cover becomes an
+    /// `Icon\r` file. Both are kept out of commits through the clone's own exclude file,
+    /// which is never pushed, so a repository shared with Windows stays clean.
+    #[cfg(target_os = "macos")]
+    fn exclude_finder_files(&self) {
+        /// `[\r]`: a bare carriage return at the end of a line could be read as a line ending.
+        const PATTERNS: [&str; 2] = [".DS_Store", "Icon[\r]"];
+        let rel = self.first(&["rev-parse", "--git-path", "info/exclude"]);
+        if rel.is_empty() {
+            return;
+        }
+        let file = self.root.join(rel);
+        let current = std::fs::read_to_string(&file).unwrap_or_default();
+        let missing: Vec<&str> = PATTERNS.into_iter().filter(|p| !current.lines().any(|l| l == *p)).collect();
+        if missing.is_empty() {
+            return;
+        }
+        let mut next = current;
+        if !next.is_empty() && !next.ends_with('\n') {
+            next.push('\n');
+        }
+        for p in missing {
+            next.push_str(p);
+            next.push('\n');
+        }
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&file, next);
     }
     fn run(&self, args: &[&str]) -> Result<Out, Fail> {
         git(&self.root, args)
@@ -227,7 +269,7 @@ impl Repo {
         remotes.into_iter().next().ok_or_else(|| fail("no-remote", ""))
     }
     fn abs(&self, name: &str) -> String {
-        self.root.join(name.replace('/', "\\")).to_string_lossy().into_owned()
+        self.root.join(native_sep(name)).to_string_lossy().into_owned()
     }
     fn unmerged(&self) -> Vec<String> {
         self.run(&["diff", "--name-only", "--diff-filter=U"]).map(|o| o.lines()).unwrap_or_default()
@@ -671,6 +713,39 @@ fn keep_copy(file: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// macOS: Finder's `.DS_Store` and a folder's `Icon\r` never reach a commit; notes do.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finder_files_stay_out_of_commits() {
+        let base = std::env::temp_dir().join(format!("pl-gitsync-finder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let sh = |dir: &Path, args: &[&str]| {
+            let out = git(dir, args).ok().unwrap();
+            assert!(out.ok, "git {args:?}: {}", out.text());
+            out
+        };
+        let remote = base.join("remote.git");
+        sh(&base, &["init", "--bare", "-q", remote.to_str().unwrap()]);
+        let a = base.join("a");
+        sh(&base, &["clone", "-q", remote.to_str().unwrap(), a.to_str().unwrap()]);
+        sh(&a, &["config", "user.name", "Test"]);
+        sh(&a, &["config", "user.email", "test@example.com"]);
+        std::fs::create_dir_all(a.join("Math")).unwrap();
+        std::fs::write(a.join("Math").join("a.note"), b"note").unwrap();
+        std::fs::write(a.join(".DS_Store"), b"finder").unwrap();
+        std::fs::write(a.join("Math").join(".DS_Store"), b"finder").unwrap();
+        std::fs::write(a.join("Math").join("Icon\r"), b"").unwrap();
+        assert!(matches!(sync_once(&a), Ok(Outcome::Done)));
+        let tracked = sh(&a, &["ls-files"]).lines();
+        assert_eq!(tracked, vec!["Math/a.note".to_string()], "only the note is committed");
+        // Running again doesn't repeat the exclude lines.
+        assert!(matches!(sync_once(&a), Ok(Outcome::Done)));
+        let exclude = std::fs::read_to_string(a.join(".git/info/exclude")).unwrap();
+        assert_eq!(exclude.lines().filter(|l| *l == ".DS_Store").count(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn inside_folder() {

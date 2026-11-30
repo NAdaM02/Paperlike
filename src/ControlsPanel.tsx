@@ -13,6 +13,7 @@ import {
   resetControls,
   setCapturing,
 } from "./controls";
+import { keyLabel } from "./platform";
 
 const GROUPS = [...new Set(ACTIONS.map((a) => a.group))];
 let captureGen = 0;
@@ -57,7 +58,7 @@ export function ControlsOverview() {
             {g.rows.map((r) => (
               <li key={r.keys}>
                 <span className="shortcuts-keys">
-                  <kbd>{r.keys}</kbd>
+                  <kbd>{keyLabel(r.keys)}</kbd>
                 </span>
                 <span className="shortcuts-action">{r.action}</span>
               </li>

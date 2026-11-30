@@ -262,11 +262,31 @@ impl AppPaths {
     }
 }
 
-fn dirs_appdata() -> PathBuf {
+/// Per-user app data: `%APPDATA%` on Windows, `~/Library/Application Support` on macOS.
+/// A Mac app starts with `/` as its working folder, so "." is never a usable fallback there.
+pub fn dirs_appdata() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = home_dir() {
+            return home.join("Library").join("Application Support");
+        }
+    }
     if let Ok(p) = std::env::var("APPDATA") {
         return PathBuf::from(p);
     }
     PathBuf::from(".")
+}
+
+/// The user's home folder: `%USERPROFILE%` on Windows, `$HOME` elsewhere.
+pub fn home_dir() -> Option<PathBuf> {
+    let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let raw = std::env::var(key).ok()?;
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
 }
 
 fn load_or_default<T: for<'de> Deserialize<'de> + Default + Serialize>(
@@ -333,4 +353,18 @@ pub fn load_ui_state(paths: &AppPaths) -> Result<UiState> {
 }
 pub fn save_ui_state(paths: &AppPaths, u: &UiState) -> Result<()> {
     save_json(&paths.ui_state, u)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests {
+    use super::*;
+
+    /// A Mac app starts in `/`; app data must land in Application Support, never there.
+    #[test]
+    fn app_data_lives_in_application_support() {
+        let home = home_dir().expect("HOME");
+        let paths = AppPaths::resolve();
+        assert_eq!(paths.root, home.join("Library/Application Support/Paperlike"));
+        assert!(paths.settings.starts_with(&home));
+    }
 }

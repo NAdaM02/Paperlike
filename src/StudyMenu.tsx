@@ -4,6 +4,7 @@ import { checkSignIn, SIGNIN_LABEL, SignIn, useSignIn } from "./chatStatus";
 import { loadQuizPrefs, QUIZ_COUNTS, QUIZ_KINDS, QuizPrefs, QuizScope, saveQuizPrefs } from "./quiz";
 import { openQuizNote, useOpenQuizNote } from "./quizHistory";
 import { MenuItem, Modal } from "./ui";
+import { keyLabel } from "./platform";
 
 /* One Study menu for the AI tools: the toolbar button, Ctrl+J and the canvas right-click all
    show the same entries. The App registers what each entry does. */
@@ -227,7 +228,7 @@ export function StudyMenu() {
       onKeyDown={onKey}
     >
       <div className="study-head">
-        Study <span className="muted">Ctrl+J</span>
+        Study <span className="muted">{keyLabel("Ctrl+J")}</span>
       </div>
       {group(["ask"])}
       <hr />

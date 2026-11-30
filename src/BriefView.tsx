@@ -36,6 +36,7 @@ import {
 } from "./quiz";
 import { recordQuiz } from "./quizHistory";
 import { ProviderSwitch, useDefaultHost } from "./StudyMenu";
+import { keyLabel } from "./platform";
 
 /** A quiz started from the Study menu: what to ask, and for the marked-area scope, the pictures. */
 export type QuizStart = {
@@ -791,7 +792,7 @@ export function BriefView({ notebookPath, notebookName, initialPaths, onClose, o
                   className="btn primary"
                   type="button"
                   disabled={!promptDraft.trim() || !!busy}
-                  title="Places the prompt and notes in the chat beside the note. Press Enter there to send. Ctrl+Enter."
+                  title={keyLabel("Places the prompt and notes in the chat beside the note. Press Enter there to send. Ctrl+Enter.")}
                   onClick={() => openWeb(lane)}
                 >
                   <IcSend size={14} /> Prepare in {CHAT_NAME[lane]}

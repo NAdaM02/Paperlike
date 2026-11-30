@@ -4,6 +4,7 @@ import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, Settings } from "./api";
 import { messages } from "./copy/messages";
 import { IcClose } from "./icons";
+import { keyLabel } from "./platform";
 
 /** One row: a task with a checkbox, or a plain note line. */
 type Item = { id: string; text: string; done: boolean; note?: boolean };
@@ -419,7 +420,7 @@ export function ChecklistPanel({ onClose }: { onClose: () => void }) {
             <button
               type="button"
               className="checklist-grip"
-              title="Drag to reorder (Alt+↑/↓ while editing)"
+              title={keyLabel("Drag to reorder (Alt+↑/↓ while editing)")}
               aria-label="Reorder"
               onPointerDown={(e) => startDrag(it.id, e)}
             >

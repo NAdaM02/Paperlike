@@ -1,10 +1,11 @@
 //! File chips: any file embedded whole in a note — specs/editor.md §2.6.
 //!
 //! The bytes live in the note's `media/` like pictures and PDFs. Opening one
-//! writes a copy to a temp folder and hands it to Windows; that folder is
+//! writes a copy to a temp folder and hands it to the system; that folder is
 //! emptied the next time the app starts.
 
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -14,10 +15,16 @@ use sha2::{Digest, Sha256};
 /// Largest file a note embeds. An open note is held in memory as a whole.
 pub const MAX_FILE: u64 = 100 * 1024 * 1024;
 
-/// File types that would run code when opened. These are shown in Explorer instead.
+/// File types that would run code when opened. These are shown in Explorer / Finder instead.
+/// The second group is macOS: Terminal runs `.command`/`.tool`/`.terminal` on open, Script
+/// Editor and Automator run their documents, Python Launcher runs `.py`, and the location
+/// files open whatever they point at.
 const RUNNABLE: &[&str] = &[
     "exe", "msi", "msix", "appx", "bat", "cmd", "com", "scr", "pif", "ps1", "psm1", "vbs", "vbe", "js",
     "jse", "wsf", "wsh", "hta", "lnk", "url", "reg", "cpl", "msc", "jar", "inf", "application", "gadget",
+    "command", "tool", "terminal", "sh", "bash", "zsh", "csh", "tcsh", "ksh", "py", "pyw", "pl", "rb",
+    "app", "pkg", "mpkg", "scpt", "scptd", "applescript", "workflow", "action", "prefpane", "saver",
+    "webloc", "inetloc", "fileloc",
 ];
 
 #[derive(Debug, Serialize)]
@@ -121,13 +128,18 @@ fn open(name: &str, b64: &str) -> Result<Opened, String> {
     let bytes = B64.decode(b64).map_err(|_| "file-open-failed".to_string())?;
     let file = write_copy(&open_root(), name, &bytes)?;
     let runnable = RUNNABLE.contains(&ext_of(name).as_str());
-    let mut cmd = Command::new("explorer");
-    if runnable {
-        cmd.arg(format!("/select,{}", file.display()));
-    } else {
-        cmd.arg(&file);
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("explorer");
+        if runnable {
+            cmd.arg(format!("/select,{}", file.display()));
+        } else {
+            cmd.arg(&file);
+        }
+        cmd.spawn().map_err(|_| "file-open-failed".to_string())?;
     }
-    cmd.spawn().map_err(|_| "file-open-failed".to_string())?;
+    #[cfg(not(windows))]
+    crate::commands::finder_open(&file, runnable).map_err(|_| "file-open-failed".to_string())?;
     Ok(Opened { how: if runnable { "shown".into() } else { "opened".into() } })
 }
 

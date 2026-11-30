@@ -1,0 +1,62 @@
+/*
+ * macOS only (main.tsx injects this when platform.ts says IS_MAC).
+ *
+ * Notes name Windows fonts: "Segoe UI" is the default text font, and the font menu offers
+ * Calibri, Cambria, Consolas and Garamond. macOS ships none of them, so text fell back to
+ * a serif. These rules point each name at a similar font macOS does ship. The note keeps
+ * the original name, so it looks right again on Windows.
+ *
+ * Never load this on Windows: a @font-face whose local() sources are all missing hides
+ * the installed font of the same name.
+ */
+
+@font-face { font-family: "Segoe UI"; font-weight: 400; font-style: normal; src: local("HelveticaNeue"); }
+@font-face { font-family: "Segoe UI"; font-weight: 400; font-style: italic; src: local("HelveticaNeue-Italic"); }
+@font-face { font-family: "Segoe UI"; font-weight: 500; font-style: normal; src: local("HelveticaNeue-Medium"); }
+@font-face { font-family: "Segoe UI"; font-weight: 500; font-style: italic; src: local("HelveticaNeue-MediumItalic"); }
+@font-face { font-family: "Segoe UI"; font-weight: 700; font-style: normal; src: local("HelveticaNeue-Bold"); }
+@font-face { font-family: "Segoe UI"; font-weight: 700; font-style: italic; src: local("HelveticaNeue-BoldItalic"); }
+
+@font-face { font-family: "Calibri"; font-weight: 400; font-style: normal; src: local("AvenirNext-Regular"); }
+@font-face { font-family: "Calibri"; font-weight: 400; font-style: italic; src: local("AvenirNext-Italic"); }
+@font-face { font-family: "Calibri"; font-weight: 500; font-style: normal; src: local("AvenirNext-Medium"); }
+@font-face { font-family: "Calibri"; font-weight: 500; font-style: italic; src: local("AvenirNext-MediumItalic"); }
+@font-face { font-family: "Calibri"; font-weight: 600; font-style: normal; src: local("AvenirNext-DemiBold"); }
+@font-face { font-family: "Calibri"; font-weight: 600; font-style: italic; src: local("AvenirNext-DemiBoldItalic"); }
+@font-face { font-family: "Calibri"; font-weight: 700; font-style: normal; src: local("AvenirNext-Bold"); }
+@font-face { font-family: "Calibri"; font-weight: 700; font-style: italic; src: local("AvenirNext-BoldItalic"); }
+
+@font-face { font-family: "Cambria"; font-weight: 400; font-style: normal; src: local("Charter-Roman"); }
+@font-face { font-family: "Cambria"; font-weight: 400; font-style: italic; src: local("Charter-Italic"); }
+@font-face { font-family: "Cambria"; font-weight: 700; font-style: normal; src: local("Charter-Bold"); }
+@font-face { font-family: "Cambria"; font-weight: 700; font-style: italic; src: local("Charter-BoldItalic"); }
+
+@font-face { font-family: "Consolas"; font-weight: 400; font-style: normal; src: local("Menlo-Regular"); }
+@font-face { font-family: "Consolas"; font-weight: 400; font-style: italic; src: local("Menlo-Italic"); }
+@font-face { font-family: "Consolas"; font-weight: 700; font-style: normal; src: local("Menlo-Bold"); }
+@font-face { font-family: "Consolas"; font-weight: 700; font-style: italic; src: local("Menlo-BoldItalic"); }
+
+@font-face { font-family: "Garamond"; font-weight: 400; font-style: normal; src: local("HoeflerText-Regular"); }
+@font-face { font-family: "Garamond"; font-weight: 400; font-style: italic; src: local("HoeflerText-Italic"); }
+@font-face { font-family: "Garamond"; font-weight: 700; font-style: normal; src: local("HoeflerText-Black"); }
+@font-face { font-family: "Garamond"; font-weight: 700; font-style: italic; src: local("HoeflerText-BlackItalic"); }
+
+/* The app's own chrome: the Mac system font rather than the Segoe UI stand-in. */
+:root:root {
+  --font: system-ui, -apple-system, sans-serif;
+  --font-display: system-ui, -apple-system, sans-serif;
+}
+
+/*
+ * Full screen: macOS fades its title bar in over the top of the screen when the pointer reaches
+ * the top edge. While it shows, src-tauri/src/mac_fullscreen.rs sets --mac-titlebar to its height
+ * and the page gets shorter from the top, its bottom staying put. WebKit lays out each frame of
+ * this itself, so the resize stays smooth.
+ */
+#root {
+  padding-top: var(--mac-titlebar, 0px);
+  transition: padding-top 0.14s cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  #root { transition: none; }
+}

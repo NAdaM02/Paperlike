@@ -27,6 +27,32 @@ Then open this folder, and run:
 
 The first time takes several minutes. It downloads what the build needs, then compiles the app. When it finishes, this folder contains **Paperlike.lnk**. Double-click that shortcut to open your build.
 
+## macOS
+
+Paperlike also builds for macOS 13 or later (Apple Silicon and Intel). You need the Xcode Command Line Tools, Node.js and Rust. Then, in this folder:
+
+```bash
+npm ci
+npm run tauri build -- --bundles app,dmg
+```
+
+The app is `src-tauri/target/release/bundle/macos/Paperlike.app` and the disk image is in `bundle/dmg`. Add `CI=true` in front of the build command if you don't want the disk-image step to script Finder for its window layout. For day-to-day work, use `npm run tauri dev`.
+
+To check a build end to end (drawing, shortcuts, PDF export, opening notes from Finder, quitting, and the chat features against a local stand-in chat page), build the test variant and run the script. It opens Paperlike on your screen and puts your settings back when it is done:
+
+```bash
+npm run tauri build -- --bundles app --features e2e
+python3 scripts/e2e-mac.py
+```
+
+Never ship the `e2e` build: it accepts test commands from your own user account on a local port.
+
+The command-line tool is inside the app: `/Applications/Paperlike.app/Contents/MacOS/paperlike`. To type just `paperlike`, link it into a folder on your PATH, for example `ln -s /Applications/Paperlike.app/Contents/MacOS/paperlike /usr/local/bin/paperlike`. `paperlike completion zsh` prints Tab completion for zsh.
+
+The chat features work on macOS too: Quick ask, and sending notes or an Analyze capture to the chat. Windows drives the chat page through WebView2's DevTools Protocol; a Mac uses WebKit's own calls instead: page script, WebKit's paste (⌘V) for the files, a Return key press, and WebKit snapshots for Analyze. On a Mac the Claude pane gives WebKit's own browser name, because claude.ai's security check stops a WebKit page that calls itself Chrome. The Google sign-in capture uses the same page script but hasn't been tried with a real Google sign-in on a Mac yet.
+
+Not on macOS yet: Moodle and saved Moodle sign-ins. They depend on WebView2 and Windows encryption. Builds are ad-hoc signed, so another Mac shows a Gatekeeper warning until the app is signed with a Developer ID and notarized. Automatic updates need macOS packages on the update server.
+
 ## Free up disk space
 
 A build leaves a few gigabytes of temporary files. To remove them:

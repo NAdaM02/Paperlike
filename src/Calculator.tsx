@@ -4,6 +4,7 @@ import type { Val } from "./calc/engine";
 import { MathView } from "./calc/MathView";
 import { IcClose } from "./icons";
 import { CalcBody } from "./calc/Body";
+import { isMod } from "./platform";
 
 /*
  * fx-991EX ClassWiz, drawn entirely in vector: the body (calc/Body), the
@@ -643,7 +644,7 @@ export function Calculator({ onClose }: { onClose: () => void }) {
         className="calc-screen-zoom"
         style={{ display: "contents" }}
         onWheel={(e) => {
-          if (!e.ctrlKey) return;
+          if (!isMod(e)) return;
           e.preventDefault();
           bumpText(e.deltaY < 0 ? 0.04 : -0.04);
         }}

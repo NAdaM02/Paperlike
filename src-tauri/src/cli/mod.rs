@@ -25,7 +25,7 @@ Examples:
 Names are matched against Home: first by how they start, then anywhere in the name,
 ignoring case. A full path to a .note file or a notebook folder works everywhere too.
 
-Tab completion in PowerShell: run  paperlike completion --help";
+Tab completion in PowerShell or zsh: run  paperlike completion --help";
 
 #[derive(Parser)]
 #[command(
@@ -61,7 +61,14 @@ impl Format {
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum Shell {
     Powershell,
+    /// The default shell on macOS
+    Zsh,
 }
+
+#[cfg(windows)]
+const DEFAULT_SHELL: Shell = Shell::Powershell;
+#[cfg(not(windows))]
+const DEFAULT_SHELL: Shell = Shell::Zsh;
 
 #[derive(Subcommand)]
 enum Cmd {
@@ -93,9 +100,9 @@ enum Cmd {
         format: Format,
     },
     /// Print the script that adds Tab completion to your shell
-    #[command(after_help = "Add this line to your PowerShell profile (notepad $PROFILE):\n\n  paperlike completion powershell | Out-String | Invoke-Expression\n\nThen  paperlike open Adv<Tab>  completes to names on Home.")]
+    #[command(after_help = "PowerShell: add this line to your profile (notepad $PROFILE):\n\n  paperlike completion powershell | Out-String | Invoke-Expression\n\nzsh (macOS): add this line to ~/.zshrc, after compinit:\n\n  source <(paperlike completion zsh)\n\nThen  paperlike open Adv<Tab>  completes to names on Home.")]
     Completion {
-        #[arg(value_enum, default_value_t = Shell::Powershell)]
+        #[arg(value_enum, default_value_t = DEFAULT_SHELL)]
         shell: Shell,
     },
     /// Names for Tab completion (used by the completion script)
@@ -119,9 +126,30 @@ pub fn run() -> Result<()> {
             print!("{POWERSHELL_COMPLETION}");
             Ok(())
         }
+        Some(Cmd::Completion { shell: Shell::Zsh }) => {
+            print!("{ZSH_COMPLETION}");
+            Ok(())
+        }
         Some(Cmd::Complete { command, prefix }) => cmd_complete(&command, prefix.as_deref()),
     }
 }
+
+/// Same behaviour as the PowerShell completer: commands first, then names on Home.
+/// `paperlike complete` quotes names with spaces; zsh quotes them itself, so strip those.
+const ZSH_COMPLETION: &str = r#"_paperlike() {
+  local -a items
+  if (( CURRENT == 2 )); then
+    items=(open list export completion)
+  elif [[ ${words[2]} == (open|list|export) ]]; then
+    items=("${(@f)$(paperlike complete ${words[2]} ${(Q)words[CURRENT]} 2>/dev/null)}")
+    items=("${(@)items//\"/}")
+  else
+    return 1
+  fi
+  compadd -- "${items[@]}"
+}
+compdef _paperlike paperlike
+"#;
 
 const POWERSHELL_COMPLETION: &str = r#"Register-ArgumentCompleter -Native -CommandName paperlike, paperlike.exe -ScriptBlock {
     param($word, $ast, $cursor)
@@ -143,6 +171,38 @@ const POWERSHELL_COMPLETION: &str = r#"Register-ArgumentCompleter -Native -Comma
 // ── Commands ──────────────────────────────────────────────────────────────────
 
 /// Start or focus the GUI, optionally pre-opening a path.
+///
+/// macOS: the tool lives in `Paperlike.app/Contents/Resources`, so the app is the bundle
+/// around it, started through Launch Services (`open -a`). A running Paperlike receives the
+/// path as an open-file event, the way Finder hands it over. A development build has no
+/// bundle and starts the `paperlike-app` binary beside it.
+#[cfg(target_os = "macos")]
+fn launch_gui(path: Option<&str>) -> Result<()> {
+    let exe = std::env::current_exe().context("cannot determine current exe path")?;
+    // Through a symlink such as /usr/local/bin/paperlike, find the real file first.
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let target = path.map(|p| std::path::absolute(p).unwrap_or_else(|_| PathBuf::from(p)));
+    let bundle = exe.ancestors().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")));
+    let mut cmd = match bundle {
+        Some(app) => {
+            let mut c = Command::new("/usr/bin/open");
+            c.arg("-a").arg(app);
+            c
+        }
+        None => Command::new(sibling_exe("paperlike-app")?),
+    };
+    if let Some(p) = &target {
+        cmd.arg(p);
+    }
+    let status = cmd.status().context("Could not start Paperlike")?;
+    if !status.success() {
+        bail!("Paperlike didn't open ({status})");
+    }
+    Ok(())
+}
+
+/// Start or focus the GUI, optionally pre-opening a path.
+#[cfg(not(target_os = "macos"))]
 fn launch_gui(path: Option<&str>) -> Result<()> {
     let gui = sibling_exe("Paperlike")?;
     let mut cmd = Command::new(&gui);
@@ -335,9 +395,11 @@ fn cmd_complete(command: &str, prefix: Option<&str>) -> Result<()> {
 fn sibling_exe(name: &str) -> Result<PathBuf> {
     let exe = std::env::current_exe().context("cannot determine current exe path")?;
     let dir = exe.parent().context("exe has no parent directory")?;
-    let path = dir.join(format!("{name}.exe"));
-    if !path.exists() {
-        bail!("{name}.exe not found next to {}", exe.display());
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let path = dir.join(&file);
+    // A case-insensitive disk (the macOS default) would find this tool itself as "Paperlike".
+    if !path.exists() || path.canonicalize().ok() == exe.canonicalize().ok() {
+        bail!("{file} not found next to {}", exe.display());
     }
     Ok(path)
 }

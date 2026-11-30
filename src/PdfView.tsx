@@ -6,6 +6,7 @@ import { openPdf, pageTextRuns, recordedImageBoxes } from "./pdfDoc";
 import { PDF_LAYOUTS, pdfInsertIndex, pdfSlots, PdfSlot } from "./pdfLayout";
 import { detectPageNumberMasks } from "./pdfNumbers";
 import { ContextMenu, MenuItem } from "./ui";
+import { keyLabel } from "./platform";
 
 const LAYOUT_ICON = {
   stack: IcPdfStack,
@@ -602,7 +603,7 @@ export function PdfView({
                   key={key}
                   type="button"
                   className={`pdf-img ${picked?.key === key ? "on" : ""}`}
-                  title={shiftHeld ? "Select image — Ctrl+C copies it" : "Shift+click to select image"}
+                  title={shiftHeld ? keyLabel("Select image — Ctrl+C copies it") : keyLabel("Shift+click to select image")}
                   style={{ left: img.x, top: img.y, width: img.w, height: img.h, pointerEvents: shiftHeld ? undefined : "none" }}
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={() => {
@@ -664,12 +665,12 @@ export function PdfView({
               const pages = menu.pages;
               const items: MenuItem[] = [];
               if (!editable) {
-                if (onCopy) items.push({ label: "Copy", hint: "Ctrl+C", onClick: onCopy });
+                if (onCopy) items.push({ label: "Copy", hint: keyLabel("Ctrl+C"), onClick: onCopy });
                 return items;
               }
-              if (onCut) items.push({ label: "Cut", hint: "Ctrl+X", onClick: onCut });
-              if (onCopy) items.push({ label: "Copy", hint: "Ctrl+C", onClick: onCopy });
-              if (onPaste) items.push({ label: "Paste", hint: "Ctrl+V", onClick: onPaste });
+              if (onCut) items.push({ label: "Cut", hint: keyLabel("Ctrl+X"), onClick: onCut });
+              if (onCopy) items.push({ label: "Copy", hint: keyLabel("Ctrl+C"), onClick: onCopy });
+              if (onPaste) items.push({ label: "Paste", hint: keyLabel("Ctrl+V"), onClick: onPaste });
               items.push(
                 "sep",
                 { label: "Bring to front", onClick: () => onFront?.() },

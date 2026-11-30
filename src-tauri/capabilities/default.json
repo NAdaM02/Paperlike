@@ -5,8 +5,11 @@
   "windows": ["main"],
   "permissions": [
     "core:default",
+    "core:window:allow-close",
     "core:window:allow-destroy",
     "core:window:allow-set-fullscreen",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
     "dialog:default",
     "autostart:default",
     "process:default",
