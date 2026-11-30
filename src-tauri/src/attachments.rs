@@ -16,10 +16,18 @@ use crate::media;
 /// Largest file a note embeds.
 pub const MAX_FILE: u64 = 100 * 1024 * 1024;
 
-/// File types that would run code when opened. These are shown in Explorer / Finder instead.
+/// File types that would run code when opened. These are shown in Explorer instead.
+#[cfg(windows)]
+const RUNNABLE: &[&str] = &[
+    "exe", "msi", "msix", "appx", "bat", "cmd", "com", "scr", "pif", "ps1", "psm1", "vbs", "vbe", "js",
+    "jse", "wsf", "wsh", "hta", "lnk", "url", "reg", "cpl", "msc", "jar", "inf", "application", "gadget",
+];
+
+/// File types that would run code when opened. These are shown in Finder instead.
 /// The second group is macOS: Terminal runs `.command`/`.tool`/`.terminal` on open, Script
 /// Editor and Automator run their documents, Python Launcher runs `.py`, and the location
 /// files open whatever they point at.
+#[cfg(not(windows))]
 const RUNNABLE: &[&str] = &[
     "exe", "msi", "msix", "appx", "bat", "cmd", "com", "scr", "pif", "ps1", "psm1", "vbs", "vbe", "js",
     "jse", "wsf", "wsh", "hta", "lnk", "url", "reg", "cpl", "msc", "jar", "inf", "application", "gadget",
