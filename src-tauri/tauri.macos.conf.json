@@ -4,9 +4,14 @@
   "build": {
     "beforeBuildCommand": "npm run build"
   },
+  "app": {
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https://paperlike.duckdns.org https: http://plmedia.localhost plmedia:; img-src 'self' data: blob: asset: http://asset.localhost https://asset.localhost http://plmedia.localhost plmedia: https://media.gifsnap.com https://static.klipy.com https://media.tenor.com https://media.giphy.com https://i.giphy.com https://media0.giphy.com https://media1.giphy.com https://media2.giphy.com https://media3.giphy.com https://media4.giphy.com; media-src 'self' blob: http://plmedia.localhost plmedia:; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
+    }
+  },
   "bundle": {
     "targets": ["app", "dmg"],
-    "resources": [],
+    "resources": ["resources/print/"],
     "fileAssociations": [
       {
         "ext": ["note"],

@@ -317,7 +317,17 @@ impl AppPaths {
 
 /// App-made working files, such as chat attachments and Analyze shots:
 /// `%LOCALAPPDATA%\Paperlike\cache\<sub>`. Not synced, never inside a notebook.
+/// On macOS: `~/Library/Caches/Paperlike/cache/<sub>`, except `media`, which stays in Application
+/// Support (see below).
 pub fn cache_dir(sub: &str) -> PathBuf {
+    // macOS: ~/Library/Caches/Paperlike/cache/<sub>; `media` (files of notes not saved yet, which a
+    // recovery copy may still need) stays in Application Support, which macOS never empties.
+    #[cfg(target_os = "macos")]
+    let base = match (sub, home_dir()) {
+        ("media", _) | (_, None) => dirs_appdata(),
+        (_, Some(home)) => home.join("Library").join("Caches"),
+    };
+    #[cfg(not(target_os = "macos"))]
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join("Paperlike").join("cache").join(sub)
 }
@@ -451,6 +461,14 @@ mod mac_tests {
         let paths = AppPaths::resolve();
         assert_eq!(paths.root, home.join("Library/Application Support/Paperlike"));
         assert!(paths.settings.starts_with(&home));
+    }
+
+    /// Working files go to Library/Caches; staged media stays in Application Support.
+    #[test]
+    fn cache_dir_is_library_caches_except_staged_media() {
+        let home = home_dir().expect("HOME");
+        assert_eq!(cache_dir("chat"), home.join("Library/Caches/Paperlike/cache/chat"));
+        assert_eq!(cache_dir("media"), home.join("Library/Application Support/Paperlike/cache/media"));
     }
 }
 

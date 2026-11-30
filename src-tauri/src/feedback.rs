@@ -100,8 +100,9 @@ pub fn details(paths: &AppPaths, app_version: &str, webview: &str) -> String {
     let log = std::fs::read_to_string(crate::state::cache_dir("gnb").join("log.txt")).unwrap_or_default();
     let lines: Vec<&str> = log.lines().collect();
     let tail = lines[lines.len().saturating_sub(100)..].join("\n");
+    let (system, engine) = if cfg!(target_os = "macos") { ("macOS", "WebKit") } else { ("Windows", "WebView2") };
     format!(
-        "Paperlike {app_version}\nWindows ({}), WebView2 {webview}\n\nSettings (folders and accounts left out):\n{settings}\n\nStudy log, last lines:\n{}",
+        "Paperlike {app_version}\n{system} ({}), {engine} {webview}\n\nSettings (folders and accounts left out):\n{settings}\n\nStudy log, last lines:\n{}",
         std::env::consts::ARCH,
         if tail.is_empty() { "(none)".to_string() } else { tail }
     )

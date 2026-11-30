@@ -74,6 +74,10 @@ fn exit_app(app: tauri::AppHandle) {
 }
 
 fn leave(app: &tauri::AppHandle) {
+    // macOS: process::exit below ends Paperlike before RunEvent::Exit, so close the browser kept warm
+    // for PDF export here, or it keeps running on its own.
+    #[cfg(target_os = "macos")]
+    render_export::shutdown();
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_visible(false);
     }

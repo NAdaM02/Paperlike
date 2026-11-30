@@ -51,7 +51,17 @@ The command-line tool is inside the app: `/Applications/Paperlike.app/Contents/M
 
 The chat features work on macOS too: Quick ask, and sending notes or an Analyze capture to the chat. Windows drives the chat page through WebView2's DevTools Protocol; a Mac uses WebKit's own calls instead: page script, WebKit's paste (⌘V) for the files, a Return key press, and WebKit snapshots for Analyze. On a Mac the Claude pane gives WebKit's own browser name, because claude.ai's security check stops a WebKit page that calls itself Chrome. The Google sign-in capture uses the same page script but hasn't been tried with a real Google sign-in on a Mac yet.
 
-Not on macOS yet: Moodle and saved Moodle sign-ins. They depend on WebView2 and Windows encryption. Builds are ad-hoc signed, so another Mac shows a Gatekeeper warning until the app is signed with a Developer ID and notarized. Automatic updates need macOS packages on the update server.
+PDF export on a Mac prints with Google Chrome, Microsoft Edge or Chromium (headless, as on Windows) when one is in Applications. Paperlike doesn't download its own copy of the browser on a Mac; without one, export uses the built-in writer, and sending a note with lecture slides to Gemini Notebook asks you to install Chrome or Edge first.
+
+The Study pane (Gemini Notebook) and the model choices for quick questions work the same way as the chat features: WebKit's own mouse clicks and key presses instead of the DevTools Protocol. They haven't been tried against the real sites on a Mac yet.
+
+Sync github merges two versions of a note with the `paperlike` tool inside the app, as on Windows.
+
+Working files (chat attachments, Analyze shots, the export browser's profile) go to ~/Library/Caches/Paperlike; files of notes that aren't saved yet wait in ~/Library/Application Support/Paperlike/cache/media.
+
+`tauri.macos.conf.json` repeats the content security policy of `tauri.conf.json` with `plmedia:` added (WebKit loads note media from plmedia://localhost). When the policy changes there, change it here too.
+
+Not on macOS yet: Moodle and saved Moodle sign-ins (they depend on WebView2 and Windows encryption), downloading Audio Overviews from the Study pane, and remembering the Study pane's Google account between launches. Builds are ad-hoc signed, so another Mac shows a Gatekeeper warning until the app is signed with a Developer ID and notarized. Automatic updates need macOS packages on the update server.
 
 ## Free up disk space
 

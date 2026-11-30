@@ -424,12 +424,18 @@ fn keep_repo_clean(repo: &Repo) {
     }
 }
 
-/// The command line program that merges notes: `paperlike.exe` beside the app. Without it (a test
+/// The command line program that merges notes: `paperlike.exe` beside the app (on macOS, the
+/// `paperlike` tool beside the app's binary in Paperlike.app/Contents/MacOS). Without it (a test
 /// binary, a build that has no command line program) no merge driver is registered.
 fn merge_exe() -> Option<PathBuf> {
+    #[cfg(windows)]
     let cli = std::env::current_exe().ok()?.with_file_name("paperlike.exe");
+    // macOS: the `paperlike` tool sits beside the app's binary in Paperlike.app/Contents/MacOS.
+    #[cfg(not(windows))]
+    let cli = std::env::current_exe().ok()?.with_file_name("paperlike");
+    let deps = if cfg!(windows) { "\\deps\\" } else { "/deps/" };
     // Not the stale copies cargo leaves in `deps`.
-    (cli.is_file() && !cli.to_string_lossy().contains("\\deps\\")).then_some(cli)
+    (cli.is_file() && !cli.to_string_lossy().contains(deps)).then_some(cli)
 }
 
 fn sync_once(dir: &Path) -> Result<Outcome, Fail> {

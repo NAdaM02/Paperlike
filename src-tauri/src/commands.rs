@@ -1503,7 +1503,10 @@ pub fn open_exported(path: String) -> Result<(), String> {
     if !matches!(ext.as_str(), "pdf" | "md") || !p.is_file() {
         return Err("Not an exported file.".into());
     }
+    #[cfg(windows)]
     std::process::Command::new("explorer").arg(p).spawn().map_err(err_str)?;
+    #[cfg(not(windows))]
+    finder_open(p, false).map_err(err_str)?;
     Ok(())
 }
 
@@ -1999,6 +2002,9 @@ fn stage_attachments_work(note_paths: &[String], chat: bool) -> Result<StagedFil
         if !browser_made {
             // A Study source without its lecture pages would look empty in Gemini: better not send it.
             if !chat && left_out {
+                #[cfg(target_os = "macos")]
+                return Err(format!("{title}: its lecture PDFs need Google Chrome or Microsoft Edge to print them. Install one, then try again."));
+                #[cfg(not(target_os = "macos"))]
                 return Err(format!(
                     "{title}: its lecture PDFs need the PDF renderer, which is not ready yet (it downloads once). Try again in a minute."
                 ));
@@ -3472,6 +3478,10 @@ pub fn uninstall_app(app: tauri::AppHandle, state: State<AppState>, wipe: bool) 
         }
         let _ = std::fs::remove_dir_all(notes_folder());
         let _ = std::fs::remove_dir_all(&state.paths.root);
+        #[cfg(target_os = "macos")]
+        if let Some(home) = crate::state::home_dir() {
+            let _ = std::fs::remove_dir_all(home.join("Library/Caches/Paperlike"));
+        }
     }
     // macOS has no uninstaller: the app is its bundle. Drop the login item, then move
     // Paperlike.app to the Trash, where it can still be put back.
@@ -3692,6 +3702,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     fn members(it: &HomeItem) -> usize {
         match it {
             HomeItem::Group { items, .. } => items.len(),
@@ -3699,6 +3710,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_new_notebook_joins_the_open_cluster_of_its_folder() {
         let mut items = vec![
@@ -3714,6 +3726,7 @@ mod tests {
         assert!(matches!(&items[3], HomeItem::Notebook { path } if path.ends_with("Thing")));
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_new_course_lands_opposite_its_partner_in_a_pair() {
         let nb = |p: &str| HomeItem::Notebook { path: p.into() };
