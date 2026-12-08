@@ -725,6 +725,10 @@ pub struct SavedNoteInfo {
 /// Saves the note; its media is copied as stored bytes, never sent from the editor.
 #[tauri::command]
 pub async fn save_note_info(payload: NotePayload) -> Result<SavedNoteInfo, String> {
+    // A write that lost a race with a rename or delete must not bring the old file back.
+    if !Path::new(&payload.path).exists() {
+        return Err("This note was renamed or deleted.".into());
+    }
     tauri::async_runtime::spawn_blocking(move || save_note(payload))
         .await
         .map_err(err_str)?

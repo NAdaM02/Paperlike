@@ -62,7 +62,7 @@ import { dotPoints, EraserMode, eraseSweep, lassoHits, smoothPoints, strokePath 
 import { drawingTouchesRect, lassoLoop, pushLassoPoint, refineSmartStroke } from "./inkGesture";
 import { markerOutlinePath, outlinePath, pressureHitWidth, pushPenSample, smoothInk, strokeOutline, strokeRuns } from "./ink";
 import { StillImage } from "./stillImage";
-import { imageSizeOf, isMotion, mediaBytes, mediaUrl, MediaInfo, openMedia, putMedia, saveMediaAs } from "./media";
+import { clipboardImage, imageSizeOf, isMotion, mediaBytes, mediaUrl, MediaInfo, openMedia, putMedia, saveMediaAs } from "./media";
 import { ArrowInk } from "./ArrowInk";
 import { FileChip, IMAGE_EXTS, audioMaxHeight, fileChipBox, fileExt, isAudioName } from "./fileChip";
 import { messages } from "./copy/messages";
@@ -941,6 +941,7 @@ export function CanvasEditor({
   const spawnedTextRef = useRef({ t: 0, x: 0, y: 0 });
   /** Bumps when a paste event is handled, so a keydown fallback does not paste twice. */
   const pasteGenRef = useRef(0);
+  const placePastedImageRef = useRef<(stored: { key: string; mime: string; size: number }) => Promise<void>>(async () => {});
   /** Last pointer-down on this canvas, in note units: object pastes land there (and in its
    *  fold, or on the open canvas), whatever the copy came from. `n` counts pastes since. */
   const pasteAtRef = useRef<{ x: number; y: number; n: number } | null>(null);
@@ -1949,10 +1950,20 @@ export function CanvasEditor({
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === "v" || e.key === "V") && !inEditable()) {
         const gen = ++pasteGenRef.current;
         window.setTimeout(() => {
-          if (pasteGenRef.current !== gen || !objectClip) return;
+          if (pasteGenRef.current !== gen || !canEdit || pasteBusy) return;
           const ae = document.activeElement as HTMLElement | null;
           if (ae && (ae.isContentEditable || ae.tagName === "INPUT" || ae.tagName === "TEXTAREA")) return;
-          pasteObjects();
+          pasteBusy = true;
+          void clipboardImage()
+            .catch(() => null)
+            .then(async (stored) => {
+              if (pasteGenRef.current !== gen) return;
+              if (stored) await placePastedImageRef.current(stored);
+              else if (objectClip) pasteObjects();
+            })
+            .finally(() => {
+              pasteBusy = false;
+            });
         }, 60);
       }
       if ((e.key === "Delete" || e.key === "Backspace") && selected.length) {
@@ -3934,6 +3945,40 @@ export function CanvasEditor({
     onWindowSelect?.(id);
   };
 
+  /** A stored picture, placed at the last click (and in its fold), like pasted objects; else mid-view. */
+  const placePastedImage = async (stored: { key: string; mime: string; size: number }) => {
+    const media = stored.key;
+    const natural = await imageSizeOf(mediaUrl(media));
+    const { width, height } = fitImage(natural.width, natural.height);
+    const at = pasteAtRef.current;
+    const r = wrapRef.current!.getBoundingClientRect();
+    const mid = toCanvas(r.left + r.width / 2, r.top + r.height / 2);
+    const step = at ? 24 * at.n++ : 0;
+    const corner = at ? { x: at.x + step, y: at.y + step } : { x: mid.x - width / 2, y: mid.y - height / 2 };
+    const img: ImageObject = {
+      type: "image",
+      id: newId("i"),
+      x: corner.x,
+      y: corner.y,
+      z: maxZ() + 1,
+      media,
+      width,
+      height,
+    };
+    snapshot("paste-image");
+    onUpdate((n) => ({
+      ...n,
+      media: { ...n.media, [media]: { mime: stored.mime, size: stored.size } },
+      doc: {
+        ...n.doc,
+        canvas: { ...n.doc.canvas, objects: placeNew(n.doc.canvas.objects, img, at ? at.x : img.x + img.width / 2, at ? at.y : img.y + img.height / 2, boxOf) },
+      },
+    }));
+    setSelected([img.id]);
+  };
+
+  placePastedImageRef.current = placePastedImage;
+
   /* ── paste image or copied objects ── */
   const onPaste = async (e: ClipboardEvent | React.ClipboardEvent) => {
     if (!canEdit) return;
@@ -3959,7 +4004,8 @@ export function CanvasEditor({
       const imageOnly =
         !!data &&
         !(data.getData("text/plain") ?? "").trim() &&
-        Array.from(data.items).some((it) => it.kind === "file" && it.type.startsWith("image/"));
+        (Array.from(data.items).some((it) => it.kind === "file" && it.type.startsWith("image/")) ||
+          (!data.items.length && !(data.getData("text/html") ?? "").trim()));
       if (!inTextBox || !imageOnly) return;
       ae.blur();
       window.getSelection()?.removeAllRanges();
@@ -3991,36 +4037,17 @@ export function CanvasEditor({
           e.preventDefault();
           e.stopPropagation();
           const ext = item.type.split("/")[1] || "png";
-          const stored = await putMedia(new Uint8Array(await file.arrayBuffer()), ext);
-          const media = stored.key;
-          const natural = await imageSizeOf(mediaUrl(media));
-          const { width, height } = fitImage(natural.width, natural.height);
-          // At the last click (and in its fold), like pasted objects; else mid-view.
-          const at = pasteAtRef.current;
-          const r = wrapRef.current!.getBoundingClientRect();
-          const mid = toCanvas(r.left + r.width / 2, r.top + r.height / 2);
-          const step = at ? 24 * at.n++ : 0;
-          const corner = at ? { x: at.x + step, y: at.y + step } : { x: mid.x - width / 2, y: mid.y - height / 2 };
-          const img: ImageObject = {
-            type: "image",
-            id: newId("i"),
-            x: corner.x,
-            y: corner.y,
-            z: maxZ() + 1,
-            media,
-            width,
-            height,
-          };
-          snapshot("paste-image");
-          onUpdate((n) => ({
-            ...n,
-            media: { ...n.media, [media]: { mime: stored.mime, size: stored.size } },
-            doc: {
-              ...n.doc,
-              canvas: { ...n.doc.canvas, objects: placeNew(n.doc.canvas.objects, img, at ? at.x : img.x + img.width / 2, at ? at.y : img.y + img.height / 2, boxOf) },
-            },
-          }));
-          setSelected([img.id]);
+          await placePastedImage(await putMedia(new Uint8Array(await file.arrayBuffer()), ext));
+          return;
+        }
+      }
+      // No picture came with the event (some apps only offer formats the webview skips).
+      if (text !== OBJECT_CLIP_MARKER && !text.trim() && !Array.from(items ?? []).some((it) => it.kind === "file")) {
+        const stored = await clipboardImage().catch(() => null);
+        if (stored) {
+          e.preventDefault();
+          e.stopPropagation();
+          await placePastedImage(stored);
           return;
         }
       }

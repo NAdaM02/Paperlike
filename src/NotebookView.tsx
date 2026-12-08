@@ -109,6 +109,13 @@ import {
   IcAttach,
   IcEllipse,
   IcLine,
+  IcArrowFree,
+  IcArrowStraight,
+  IcTipDrawn,
+  IcTipOpen,
+  IcTipFull,
+  IcBodySingle,
+  IcBodyDouble,
   IcRect,
   IcAsk,
   IcBook,
@@ -292,7 +299,7 @@ function savedCam(ui: { cams?: Record<string, [number, number, number]> } | unde
 /** Button label for a stroke width (0.5 reads as a half). */
 const widthLabel = (w: number) => (w === 0.5 ? "½" : String(w));
 /** null = theme ink (dark on light paper, light on dark paper). */
-const PEN_QUICK_COLORS: (string | null)[] = [null, "#d64545", "#3f7fd6", "#2f9e5a", "#e8853d"];
+const PEN_QUICK_COLORS: (string | null)[] = [null, "#d64545", "#3f7fd6", "#4caf6d", "#e8853d"];
 
 const HL_WIDTHS = [8, 14, 22];
 const HL_COLORS = ["#ffe066", "#9be38f", "#8ccfff", "#ffadd6", "#ffc078"];
@@ -330,6 +337,39 @@ type DrawPrefs = {
   arrowHead: "drawn" | "open" | "full";
   arrowBody: "single" | "double";
 };
+
+type ArrowPrefs = Pick<DrawPrefs, "arrowMode" | "arrowHead" | "arrowBody">;
+const ARROW_CHOICES: { [K in keyof ArrowPrefs]: [ArrowPrefs[K], ReactNode, string][] } = {
+  arrowMode: [
+    ["free", <IcArrowFree key="f" />, "Free: follows your stroke"],
+    ["straight", <IcArrowStraight key="s" />, "Straight: a dragged line"],
+  ],
+  arrowHead: [
+    ["drawn", <IcTipDrawn key="d" />, "Hand-drawn tip"],
+    ["open", <IcTipOpen key="o" />, "Open tip"],
+    ["full", <IcTipFull key="f" />, "Filled tip"],
+  ],
+  arrowBody: [
+    ["single", <IcBodySingle key="s" />, "Single line"],
+    ["double", <IcBodyDouble key="d" />, "Double line, like ⇒"],
+  ],
+};
+
+function ArrowOptions({ prefs, pick }: { prefs: ArrowPrefs; pick: (patch: Partial<ArrowPrefs>) => void }) {
+  return (
+    <>
+      {(Object.keys(ARROW_CHOICES) as (keyof ArrowPrefs)[]).map((k) => (
+        <div key={k} className="seg">
+          {ARROW_CHOICES[k].map(([v, icon, hint]) => (
+            <button key={v} className={`btn icon-opt ${prefs[k] === v ? "active" : ""}`} title={hint} aria-label={hint} onClick={() => pick({ [k]: v })}>
+              {icon}
+            </button>
+          ))}
+        </div>
+      ))}
+    </>
+  );
+}
 
 function loadDrawPrefs(): DrawPrefs {
   const base: DrawPrefs = {
@@ -793,6 +833,8 @@ export function NotebookView({
   expiredRef.current = expired;
   const savingRef = useRef(false);
   const saveAgainRef = useRef(false);
+  /** Set while the open note's file is renamed or deleted: a save then would write the old path. */
+  const holdSaveRef = useRef(false);
 
   const patchSettings = (partial: Partial<Settings>) => {
     const next = { ...settingsRef.current, ...partial };
@@ -1261,7 +1303,7 @@ export function NotebookView({
 
   /** Immediate autosave with in-flight coalescing (no 5s wait). */
   const flushSave = useCallback(async () => {
-    if (savingRef.current) {
+    if (savingRef.current || holdSaveRef.current) {
       saveAgainRef.current = true;
       return;
     }
@@ -1270,11 +1312,23 @@ export function NotebookView({
       do {
         saveAgainRef.current = false;
         await save();
-      } while (saveAgainRef.current);
+      } while (saveAgainRef.current && !holdSaveRef.current);
     } finally {
       savingRef.current = false;
     }
   }, [save]);
+
+  /** Holds autosave and waits out a write in flight, so the file can move. */
+  const holdSaves = async () => {
+    holdSaveRef.current = true;
+    while (savingRef.current) await new Promise((r) => setTimeout(r, 25));
+  };
+  const releaseSaves = () => {
+    holdSaveRef.current = false;
+    const again = saveAgainRef.current;
+    saveAgainRef.current = false;
+    if ((again || dirtyRef.current) && settingsRef.current.autosave && !expiredRef.current) void flushSave();
+  };
 
   useEffect(() => {
     onRegisterSave?.(async () => {
@@ -1716,19 +1770,56 @@ export function NotebookView({
       setTimeout(() => document.querySelector<HTMLInputElement>(".note-title-row input.title")?.focus(), 60);
     });
 
-  const commitRename = async (notePath: string, title: string) => {
+  const renameBusyRef = useRef<{ path: string; next: string | null } | null>(null);
+  const commitRename = async (notePath: string, title: string): Promise<void> => {
     setRenaming(null);
+    const label = title || "Untitled";
+    if (renameBusyRef.current?.path === notePath) {
+      renameBusyRef.current.next = label;
+      return;
+    }
+    renameBusyRef.current = { path: notePath, next: null };
+    const open = noteRef.current?.path === notePath;
+    setInfo((prev) => prev && { ...prev, notes: prev.notes.map((x) => (x.path === notePath ? { ...x, display_title: label } : x)) });
+    if (open) await holdSaves();
     try {
-      const newPath = await api.renameNote(notePath, title || "Untitled");
+      const newPath = await api.renameNote(notePath, label);
+      const cur = noteRef.current;
+      if (cur?.path === notePath) {
+        // Point the open note at its new file before any save can run.
+        const moved = { ...cur, path: newPath };
+        noteRef.current = moved;
+        setNote(moved);
+      }
+      if (open) releaseSaves();
+      const queued = renameBusyRef.current?.next;
+      renameBusyRef.current = null;
+      if (queued != null && queued !== label) return commitRename(newPath, queued);
       await refreshInfo();
-      if (noteRef.current?.path === notePath) {
+      if (noteRef.current?.path === newPath) {
         const n = await api.loadNote(newPath);
-        setNote((cur) => (cur ? { ...n, doc: cur.doc, media: cur.media } : n));
+        setNote((c) =>
+          c?.path === newPath ? { ...c, title: n.title, display_title: n.display_title, empty_named: n.empty_named, modified: n.modified } : c,
+        );
         setTitleDraft(n.display_title);
       }
     } catch (e) {
+      renameBusyRef.current = null;
+      if (open) releaseSaves();
       onToast(String(e));
+      void refreshInfo().catch(() => {});
     }
+  };
+
+  /** Enter, Escape and the blur that follows all end one sidebar rename: only the first counts. */
+  const sidebarRenameRef = useRef<string | null>(null);
+  sidebarRenameRef.current = renaming;
+  const finishSidebarRename = (item: NoteListItem, keep: boolean) => {
+    if (sidebarRenameRef.current !== item.path) return;
+    sidebarRenameRef.current = null;
+    const t = renameDraft.trim();
+    if (keep && t !== (item.display_title || "").trim()) void commitRename(item.path, t);
+    else setRenaming(null);
   };
 
   const deleteNote = (item: NoteListItem) => {
@@ -1738,19 +1829,26 @@ export function NotebookView({
       okLabel: "Delete",
       danger: true,
       onOk: async () => {
+        const order = sortedNotes.map((x) => x.path);
+        const idx = order.indexOf(item.path);
+        const neighbour = order[idx + 1] ?? order[idx - 1];
+        const open = noteRef.current?.path === item.path;
+        setInfo((prev) => prev && { ...prev, notes: prev.notes.filter((x) => x.path !== item.path) });
+        if (open) {
+          await holdSaves();
+          // Edits to a note being deleted are dropped, never written back over the delete.
+          saveAgainRef.current = false;
+          dirtyRef.current = false;
+          setDirty(false);
+        }
         try {
-          const order = sortedNotes.map((x) => x.path);
-          const idx = order.indexOf(item.path);
-          const neighbour = order[idx + 1] ?? order[idx - 1];
-          await api.deleteNote(item.path);
-          const nb = await refreshInfo();
-          if (noteRef.current?.path === item.path) {
-            const next = nb?.notes.some((x) => x.path === neighbour) ? neighbour : nb?.notes[0]?.path;
-            if (next) await loadNoteAt(next);
-            else setNote(null);
-          }
+          await Promise.all([api.deleteNote(item.path), open ? (neighbour ? loadNoteAt(neighbour) : Promise.resolve(setNote(null))) : null]);
+          void api.clearRecovery(item.path).catch(() => {});
         } catch (e) {
           onToast(String(e));
+        } finally {
+          if (open) releaseSaves();
+          void refreshInfo().catch(() => {});
         }
       },
     });
@@ -4156,36 +4254,7 @@ export function NotebookView({
             {tool === "arrow" && (
               <>
                 <div className="sep" />
-                <span className="lbl">Mode</span>
-                <div className="seg" title="Free follows your stroke. Straight is a dragged line.">
-                  <button className={`btn ${drawPrefs.arrowMode === "free" ? "active" : ""}`} onClick={() => pickArrow({ arrowMode: "free" })}>
-                    <span className="small">Free</span>
-                  </button>
-                  <button className={`btn ${drawPrefs.arrowMode === "straight" ? "active" : ""}`} onClick={() => pickArrow({ arrowMode: "straight" })}>
-                    <span className="small">Straight</span>
-                  </button>
-                </div>
-                <span className="lbl">Tip</span>
-                <div className="seg">
-                  <button className={`btn ${drawPrefs.arrowHead === "drawn" ? "active" : ""}`} title="Hand-drawn tip" onClick={() => pickArrow({ arrowHead: "drawn" })}>
-                    <span className="small">Drawn</span>
-                  </button>
-                  <button className={`btn ${drawPrefs.arrowHead === "open" ? "active" : ""}`} title="Open tip" onClick={() => pickArrow({ arrowHead: "open" })}>
-                    <span className="small">Open</span>
-                  </button>
-                  <button className={`btn ${drawPrefs.arrowHead === "full" ? "active" : ""}`} title="Filled tip" onClick={() => pickArrow({ arrowHead: "full" })}>
-                    <span className="small">Full</span>
-                  </button>
-                </div>
-                <span className="lbl">Line</span>
-                <div className="seg">
-                  <button className={`btn ${drawPrefs.arrowBody === "single" ? "active" : ""}`} onClick={() => pickArrow({ arrowBody: "single" })}>
-                    <span className="small">Single</span>
-                  </button>
-                  <button className={`btn ${drawPrefs.arrowBody === "double" ? "active" : ""}`} title="Double line, like ⇒" onClick={() => pickArrow({ arrowBody: "double" })}>
-                    <span className="small">Double</span>
-                  </button>
-                </div>
+                <ArrowOptions prefs={drawPrefs} pick={pickArrow} />
               </>
             )}
             <div className="sep" />
@@ -4662,10 +4731,10 @@ export function NotebookView({
                             value={renameDraft}
                             onChange={(e) => setRenameDraft(e.target.value)}
                             onKeyDown={(e) => {
-                              if (e.key === "Enter") commitRename(item.n.path, renameDraft);
-                              if (e.key === "Escape") setRenaming(null);
+                              if (e.key === "Enter") finishSidebarRename(item.n, true);
+                              if (e.key === "Escape") finishSidebarRename(item.n, false);
                             }}
-                            onBlur={() => commitRename(item.n.path, renameDraft)}
+                            onBlur={() => finishSidebarRename(item.n, true)}
                             onClick={(e) => e.stopPropagation()}
                           />
                         ) : (
@@ -5229,30 +5298,9 @@ export function NotebookView({
           ) : (
             <>
               {tool === "arrow" && (
-                <>
-                  <div className="draw-pop-row">
-                    <span className="lbl">Path</span>
-                    <div className="seg">
-                      <button className={`btn ${drawPrefs.arrowMode === "free" ? "active" : ""}`} onClick={() => pickArrow({ arrowMode: "free" })}>Free</button>
-                      <button className={`btn ${drawPrefs.arrowMode === "straight" ? "active" : ""}`} onClick={() => pickArrow({ arrowMode: "straight" })}>Straight</button>
-                    </div>
-                  </div>
-                  <div className="draw-pop-row">
-                    <span className="lbl">Tip</span>
-                    <div className="seg">
-                      <button className={`btn ${drawPrefs.arrowHead === "drawn" ? "active" : ""}`} onClick={() => pickArrow({ arrowHead: "drawn" })}>Drawn</button>
-                      <button className={`btn ${drawPrefs.arrowHead === "open" ? "active" : ""}`} onClick={() => pickArrow({ arrowHead: "open" })}>Open</button>
-                      <button className={`btn ${drawPrefs.arrowHead === "full" ? "active" : ""}`} onClick={() => pickArrow({ arrowHead: "full" })}>Full</button>
-                    </div>
-                  </div>
-                  <div className="draw-pop-row">
-                    <span className="lbl">Line</span>
-                    <div className="seg">
-                      <button className={`btn ${drawPrefs.arrowBody === "single" ? "active" : ""}`} onClick={() => pickArrow({ arrowBody: "single" })}>Single</button>
-                      <button className={`btn ${drawPrefs.arrowBody === "double" ? "active" : ""}`} onClick={() => pickArrow({ arrowBody: "double" })}>Double</button>
-                    </div>
-                  </div>
-                </>
+                <div className="draw-pop-row">
+                  <ArrowOptions prefs={drawPrefs} pick={pickArrow} />
+                </div>
               )}
               <div className="draw-pop-row">
                 <span className="lbl">Colour</span>
@@ -6083,7 +6131,7 @@ function TablePicker({
 const PALETTE = [
   "#1d1d1f", "#5f5f66", "#9a9aa2", "#ffffff",
   "#d64545", "#e8853d", "#e3b341", "#ffe066",
-  "#4caf6d", "#2aa198", "#3f7fd6", "#5c6bc0",
+  "#2f9e5a", "#2aa198", "#3f7fd6", "#5c6bc0",
   "#8e5cd9", "#d465a5", "#8d6748", "#f6c9c9",
 ];
 

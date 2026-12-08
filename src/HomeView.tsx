@@ -469,17 +469,18 @@ export function HomeView({
             title: "Rename note",
             initial: tile.name,
             onOk: async (name) => {
-              if (!name.trim()) return;
-              const newPath = await api.renameNote(tile.path, name.trim());
-              const items2 = await loadItems();
-              const rewrite = (arr: HomeItemJson[]) => {
-                for (const it of arr) {
-                  if (it.kind === "group") rewrite(it.items);
-                  else if (it.path === tile.path) it.path = newPath;
-                }
-              };
-              rewrite(items2);
-              await saveItems(items2);
+              const next = name.trim();
+              if (!next) return;
+              const named = (t: HomeTile): HomeTile =>
+                t.path === tile.path ? { ...t, name: next } : t.group_items ? { ...t, group_items: t.group_items.map(named) } : t;
+              setTiles((prev) => prev.map(named));
+              try {
+                // Rust rewrites Home's reference to the moved file.
+                await api.renameNote(tile.path, next);
+              } catch (e) {
+                onToast(String(e));
+              }
+              await refresh();
             },
           }),
       });

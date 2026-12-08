@@ -183,6 +183,7 @@ pub fn run() {
             gitsync::git_sync_resolve,
             attachments::media_import,
             attachments::media_put,
+            attachments::clipboard_image,
             attachments::media_open,
             attachments::media_save_as,
             commands::save_settings,

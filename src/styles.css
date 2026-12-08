@@ -6907,3 +6907,4 @@ body.analyzing .analyze-mark { visibility: hidden !important; }
 .nb-sheet .nb-src { display: flex; align-items: center; gap: 8px; width: 100%; }
 .nb-sheet .nb-src-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nb-sheet .nb-src-done { font-size: 12px; opacity: 0.75; white-space: nowrap; }
+.seg .btn.icon-opt { padding: 4px 7px; }

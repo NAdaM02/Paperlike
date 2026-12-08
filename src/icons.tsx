@@ -257,3 +257,50 @@ export function HostLogo({ host, size = 16 }: { host: "claude" | "chatgpt" | "ge
 export const IcSizeUp = (p: P) => <I {...p} d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM12 8v8M8 12h8" />;
 /** A circle with a minus: make it thinner. */
 export const IcSizeDown = (p: P) => <I {...p} d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM8 12h8" />;
+
+const ArrowIc = ({ size = 16, children }: P & { children: ReactNode }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    {children}
+  </svg>
+);
+export const IcArrowFree = (p: P) => (
+  <ArrowIc {...p}>
+    <path d="M3 18c3-9 7 1 11-5 2-3 3.5-4.5 6-6m0 0-5 .3m5-.3-1 4.9" />
+  </ArrowIc>
+);
+export const IcArrowStraight = (p: P) => (
+  <ArrowIc {...p}>
+    <path d="M4 20 20 4m0 0h-6.5M20 4v6.5" />
+  </ArrowIc>
+);
+export const IcTipDrawn = (p: P) => (
+  <ArrowIc {...p}>
+    <path d="M2.5 12h13.5" />
+    <path
+      d="M21 11.35 16.93 9.14 13.85 7.38 10.88 6.64 10.44 8.4 13.41 10.06 15.72 11.35 16.38 12.37 14.29 13.2 11.65 14.31 11.32 15.7 12.2 15.88 15.17 15.14 19.02 13.76 21 12.37Z"
+      fill="currentColor"
+      strokeWidth="0.5"
+    />
+  </ArrowIc>
+);
+export const IcTipOpen = (p: P) => (
+  <ArrowIc {...p}>
+    <path d="M3 12h17.5M13 7.5l7.5 4.5-7.5 4.5" />
+  </ArrowIc>
+);
+export const IcTipFull = (p: P) => (
+  <ArrowIc {...p}>
+    <path d="M3 12h11" />
+    <path d="M21 12 13 16.5v-9Z" fill="currentColor" strokeWidth="1.2" />
+  </ArrowIc>
+);
+export const IcBodySingle = (p: P) => (
+  <ArrowIc {...p}>
+    <path d="M3 12h17M14.5 6.5 20 12l-5.5 5.5" />
+  </ArrowIc>
+);
+export const IcBodyDouble = (p: P) => (
+  <ArrowIc {...p}>
+    <path d="M3 9.5h13.5M3 14.5h13.5M14 5.5 20.5 12 14 18.5" />
+  </ArrowIc>
+);
