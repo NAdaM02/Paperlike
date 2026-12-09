@@ -4030,24 +4030,26 @@ export function CanvasEditor({
           onPasteFiles(files);
           return;
         }
-        for (const item of Array.from(items)) {
-          if (!item.type.startsWith("image/")) continue;
-          const file = item.getAsFile();
-          if (!file) continue;
-          e.preventDefault();
-          e.stopPropagation();
-          const ext = item.type.split("/")[1] || "png";
-          await placePastedImage(await putMedia(new Uint8Array(await file.arrayBuffer()), ext));
-          return;
-        }
       }
-      // No picture came with the event (some apps only offer formats the webview skips).
-      if (text !== OBJECT_CLIP_MARKER && !text.trim() && !Array.from(items ?? []).some((it) => it.kind === "file")) {
-        const stored = await clipboardImage().catch(() => null);
-        if (stored) {
-          e.preventDefault();
-          e.stopPropagation();
-          await placePastedImage(stored);
+      // A picture: Rust reads it off the system clipboard first (the webview's copy of it is
+      // missing for some apps); the pasted bytes are the fallback.
+      const imageItem = items ? Array.from(items).find((it) => it.type.startsWith("image/")) : undefined;
+      const noFiles = !items || !Array.from(items).some((it) => it.kind === "file");
+      if (text !== OBJECT_CLIP_MARKER && (imageItem || (!text.trim() && noFiles))) {
+        e.preventDefault();
+        e.stopPropagation();
+        try {
+          let stored = await clipboardImage().catch(() => null);
+          if (!stored && imageItem) {
+            const file = imageItem.getAsFile();
+            if (file) stored = await putMedia(new Uint8Array(await file.arrayBuffer()), imageItem.type.split("/")[1] || "png");
+          }
+          if (stored) {
+            await placePastedImage(stored);
+            return;
+          }
+        } catch (err) {
+          onToast?.(`Couldn't paste the picture: ${String(err)}`);
           return;
         }
       }
