@@ -141,7 +141,7 @@ pub fn ensure_index(paths: &AppPaths, notebook_path: &Path, extract: bool, max_p
         for entry in fs::read_dir(notebook_path)? {
             let entry = entry?;
             let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("note") {
+            if !note::is_note_path(&p) || crate::state::is_scratch(&p) {
                 continue;
             }
             let fname = p
@@ -184,7 +184,10 @@ pub fn ensure_index(paths: &AppPaths, notebook_path: &Path, extract: bool, max_p
                 );
             }
         }
-    } else if notebook_path.extension().and_then(|e| e.to_str()) == Some("note") {
+    } else if note::is_note_path(notebook_path) {
+        if crate::state::is_scratch(notebook_path) {
+            return Ok(idx);
+        }
         // standalone
         let fname = notebook_path
             .file_name()

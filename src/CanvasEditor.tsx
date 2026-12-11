@@ -17,6 +17,7 @@ import {
   GroupObject,
   ImageObject,
   newId,
+  NoteDocument,
   NotePayload,
   PaperStyle,
   PdfLayout,
@@ -56,7 +57,7 @@ import {
   toggleBorders,
   type CellCoord,
 } from "./tableOps";
-import { ContextMenu, MenuItem, fitImage } from "./ui";
+import { ConfirmDialog, ConfirmState, ContextMenu, MenuItem, fitImage } from "./ui";
 import { studyMenuItems } from "./StudyMenu";
 import { dotPoints, EraserMode, eraseSweep, lassoHits, smoothPoints, strokePath } from "./eraser";
 import { drawingTouchesRect, lassoLoop, pushLassoPoint, refineSmartStroke } from "./inkGesture";
@@ -70,6 +71,23 @@ import { IcExpand } from "./icons";
 import { installTextClipboard } from "./textClipboard";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { arrowHeadOf, arrowHeadPoints, scaleDrawing, shaftIsStraight, smoothFreeShaft, type Pt } from "./drawGeom";
+import {
+  appendPages,
+  clampObjectToPage,
+  deletePage,
+  duplicatePage,
+  hasObjectsOnPage,
+  insertPage,
+  nearestPage,
+  objectCenter,
+  pageAt,
+  pagedOf,
+  pageRect,
+  pagesBounds,
+  pagesClipPath,
+  pageSize,
+  type Paged,
+} from "./paged";
 
 /** How long a lifted pen still counts as "in use" for palm rejection. */
 const PEN_PALM_MS = 500;
@@ -627,6 +645,8 @@ export function CanvasEditor({
   const [shiftHeld, setShiftHeld] = useState(false);
   const shiftRef = useRef(false);
   const [hoverLocked, setHoverLocked] = useState<string | null>(null);
+  const [hoverBlocked, setHoverBlocked] = useState(false);
+  const [pageConfirm, setPageConfirm] = useState<ConfirmState>(null);
   /** Last piece dropped out of each joined PDF this session, so the next drop lands below it. */
   const lastDrop = useRef<Map<string, { x: number; y: number; w: number; h: number }>>(new Map());
   useEffect(() => {
@@ -689,6 +709,16 @@ export function CanvasEditor({
   onLiveCamRef.current = onLiveCam;
   const lockedRef = useRef(lockedView);
   lockedRef.current = lockedView;
+  const paged = pagedOf(note.doc.canvas);
+  const pagedRef = useRef<Paged | null>(paged);
+  pagedRef.current = paged;
+  const pagedClipStyle = useMemo(() => {
+    if (!paged) return undefined;
+    const b = pagesBounds(paged);
+    return { width: b.w, height: b.h, clipPath: `path('${pagesClipPath(paged)}')` };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on paged geometry fields
+  }, [paged?.count, paged?.orientation, paged?.gap]);
+  const didInitPagedCam = useRef(false);
   const camRef = useRef(cam);
   const camCullKey = useRef("");
   /** Note-unit box whose strokes are mounted (see nearView). */
@@ -697,17 +727,46 @@ export function CanvasEditor({
   const wheelCamFlush = useRef(0);
   const textSelWheelAcc = useRef(0);
   const textSelWheelTimer = useRef(0);
+  const resetViewCam = (): Camera => {
+    const p = pagedRef.current;
+    const wb = wrapBoxRef.current;
+    if (!p || !(wb.w > 0)) return { x: 60, y: 40, z: 1 };
+    const ps = pageSize(p);
+    const z = Math.max(0.15, Math.min(2, (wb.w * 0.9) / ps.w));
+    return { z, x: (wb.w - ps.w * z) / 2, y: 24 };
+  };
+  const clampCam = (c: Camera): Camera => {
+    const p = pagedRef.current;
+    const wb = wrapBoxRef.current;
+    if (!p || lockedRef.current || !(wb.w > 0) || !(c.z > 0)) return c;
+    const ps = pageSize(p);
+    const bounds = pagesBounds(p);
+    const vcx = (wb.w / 2 - c.x) / c.z;
+    const vcy = (wb.h / 2 - c.y) / c.z;
+    const cx = Math.max(-ps.w, Math.min(2 * ps.w, vcx));
+    const cy = Math.max(-ps.h / 2, Math.min(bounds.h + ps.h / 2, vcy));
+    return { x: wb.w / 2 - cx * c.z, y: wb.h / 2 - cy * c.z, z: c.z };
+  };
   /** Apply camera to the world/paper/chrome without React. Pan and zoom stay smooth on big notes. */
   const paintCam = (c: Camera) => {
     camRef.current = c;
     const world = worldRef.current;
-    if (world) world.style.transform = `translate(${c.x}px, ${c.y}px) scale(${c.z})`;
+    if (world) {
+      world.style.transform = `translate(${c.x}px, ${c.y}px) scale(${c.z})`;
+      world.style.setProperty("--inv-z", String(1 / Math.max(1, c.z)));
+    }
     const wrap = wrapRef.current;
     if (wrap) {
-      const bg = paperBackground(paperRef.current, c);
-      wrap.style.backgroundImage = typeof bg.backgroundImage === "string" ? bg.backgroundImage : "";
-      wrap.style.backgroundSize = typeof bg.backgroundSize === "string" ? bg.backgroundSize : "";
-      wrap.style.backgroundPosition = typeof bg.backgroundPosition === "string" ? bg.backgroundPosition : "";
+      if (pagedRef.current) {
+        wrap.style.backgroundImage = "";
+        wrap.style.backgroundSize = "";
+        wrap.style.backgroundPosition = "";
+      } else {
+        const bg = paperBackground(paperRef.current, c);
+        wrap.style.backgroundImage = typeof bg.backgroundImage === "string" ? bg.backgroundImage : "";
+        wrap.style.backgroundSize = typeof bg.backgroundSize === "string" ? bg.backgroundSize : "";
+        wrap.style.backgroundPosition = typeof bg.backgroundPosition === "string" ? bg.backgroundPosition : "";
+      }
     }
     if (zoomChipRef.current) zoomChipRef.current.textContent = `${Math.round(c.z * 100)}%`;
     const mm = mmLayoutRef.current;
@@ -741,7 +800,7 @@ export function CanvasEditor({
    * repainting the note; it is drawn sharp again at the new zoom once it stops.
    */
   const nudgeCam = (next: Camera | ((c: Camera) => Camera)) => {
-    const c = typeof next === "function" ? next(camRef.current) : next;
+    const c = clampCam(typeof next === "function" ? next(camRef.current) : next);
     paintCam(c);
     publishLiveCam(c);
     canvasMoved();
@@ -770,7 +829,11 @@ export function CanvasEditor({
   };
   /** Commit camera to React (fit, reset, pan end, cull). */
   const flushCam = (next?: Camera | ((c: Camera) => Camera)) => {
-    const c = next === undefined ? camRef.current : typeof next === "function" ? next(camRef.current) : next;
+    const c = clampCam(
+      next === undefined ? camRef.current : typeof next === "function" ? next(camRef.current) : next,
+    );
+    window.clearTimeout(camSettle.current);
+    worldRef.current?.classList.remove("moving");
     paintCam(c);
     camCullKey.current = cullKeyOf(c);
     publishLiveCam(c);
@@ -794,6 +857,16 @@ export function CanvasEditor({
     window.clearTimeout(textSelWheelTimer.current);
   }, []);
   const notePathForAnchor = note.path;
+  useEffect(() => {
+    didInitPagedCam.current = false;
+  }, [notePathForAnchor]);
+  useLayoutEffect(() => {
+    if (!didInitPagedCam.current && paged && !lockedView && !initialCam && wrapBox.w > 0) {
+      didInitPagedCam.current = true;
+      flushCam(resetViewCam());
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- fit paged note width once when container opens
+  }, [notePathForAnchor, paged, lockedView, initialCam, wrapBox.w]);
   useEffect(() => {
     const wrap = wrapRef.current;
     if (!wrap) return;
@@ -949,7 +1022,7 @@ export function CanvasEditor({
   const createTextAtRef = useRef<(x: number, y: number, initial?: string) => void>(() => {});
   /** Suppress the browser context menu after a right-button pan. */
   const suppressCtxMenu = useRef(false);
-  const [objMenu, setObjMenu] = useState<{ x: number; y: number; ids: string[] } | null>(null);
+  const [objMenu, setObjMenu] = useState<{ x: number; y: number; ids: string[]; pageIdx?: number } | null>(null);
   const openObjMenu = useRef<(e: MouseEvent) => void>(() => {});
   const [panning, setPanning] = useState(false);
 
@@ -1152,6 +1225,36 @@ export function CanvasEditor({
       }
       return moved;
     });
+    const pagedCur = pagedRef.current;
+    if (pagedCur && clones.length) {
+      let cMinX = Infinity, cMinY = Infinity, cMaxX = -Infinity, cMaxY = -Infinity;
+      for (const o of clones) {
+        const b = objectBBox(o, heightsRef.current);
+        cMinX = Math.min(cMinX, b.x);
+        cMinY = Math.min(cMinY, b.y);
+        cMaxX = Math.max(cMaxX, b.x + b.w);
+        cMaxY = Math.max(cMaxY, b.y + b.h);
+      }
+      if (Number.isFinite(cMinX)) {
+        const cx = (cMinX + cMaxX) / 2;
+        const cy = (cMinY + cMaxY) / 2;
+        if (pageAt(pagedCur, cx, cy) === -1) {
+          const { rect: pr } = nearestPage(pagedCur, cx, cy);
+          const sdx = Math.max(pr.x - cMinX, Math.min(pr.x + pr.w - cMaxX, 0));
+          const sdy = Math.max(pr.y - cMinY, Math.min(pr.y + pr.h - cMaxY, 0));
+          const sx = cMaxX + sdx < pr.x + 16 ? pr.x - cMinX : cMinX + sdx > pr.x + pr.w - 16 ? pr.x + pr.w - cMaxX : sdx;
+          const sy = cMaxY + sdy < pr.y + 16 ? pr.y - cMinY : cMinY + sdy > pr.y + pr.h - 16 ? pr.y + pr.h - cMaxY : sdy;
+          for (const m of clones) {
+            m.x += sx;
+            m.y += sy;
+            if (m.type === "group") {
+              if (m.marker_x != null) m.marker_x += sx;
+              if (m.marker_y != null) m.marker_y += sy;
+            }
+          }
+        }
+      }
+    }
     snapshot("paste");
     const tops = clones.filter((o) => !clones.some((g) => g.type === "group" && g.children.includes(o.id))).map((o) => o.id);
     onUpdate((n) => {
@@ -1227,8 +1330,16 @@ export function CanvasEditor({
     const cur = selectedRef.current;
     const ids = id ? (cur.includes(id) ? cur : [id]) : [];
     if (id && !cur.includes(id)) setSelected([id]);
+    const pageIdx =
+      !id && pagedRef.current
+        ? (() => {
+            const pt = toCanvas(e.clientX, e.clientY);
+            const idx = pageAt(pagedRef.current!, pt.x, pt.y);
+            return idx >= 0 ? idx : undefined;
+          })()
+        : undefined;
     // Always a menu: the Study entries are there even on empty paper.
-    setObjMenu({ x: e.clientX, y: e.clientY, ids: id && !cur.includes(id) ? [id] : ids });
+    setObjMenu({ x: e.clientX, y: e.clientY, ids: id && !cur.includes(id) ? [id] : ids, pageIdx });
   };
 
   const toCanvas = useCallback((clientX: number, clientY: number) => {
@@ -1259,7 +1370,8 @@ export function CanvasEditor({
     }
     const w = Math.abs(d.cx - d.sx);
     const h = Math.abs(d.cy - d.sy);
-    if (w < 2 && h < 2) {
+    const z = camRef.current.z || 1;
+    if (w * z < 2 && h * z < 2) {
       el.style.display = "none";
       return;
     }
@@ -1936,7 +2048,7 @@ export function CanvasEditor({
         pendingTypeAt.current = null;
       }
       if (e.ctrlKey && e.key === "0" && !lockedRef.current) {
-        flushCam({ x: 60, y: 40, z: 1 });
+        flushCam(resetViewCam());
       }
       // Ctrl+A: when not editing text, select every object on the canvas
       if (e.ctrlKey && (e.key === "a" || e.key === "A") && !inEditable()) {
@@ -1997,7 +2109,8 @@ export function CanvasEditor({
         (selected.length > 1 || !!highlightedTextId || !inEditable())
       ) {
         e.preventDefault();
-        const d = e.shiftKey ? 10 : 1;
+        const z = Math.max(1, camRef.current.z);
+        const d = Math.round(((e.shiftKey ? 10 : 1) / z) * 1000) / 1000;
         const dx = e.key === "ArrowLeft" ? -d : e.key === "ArrowRight" ? d : 0;
         const dy = e.key === "ArrowUp" ? -d : e.key === "ArrowDown" ? d : 0;
         const free = new Set(
@@ -2107,6 +2220,7 @@ export function CanvasEditor({
     if (!r) return;
     const c = camRef.current;
     const pt = { x: (e.clientX - r.left - c.x) / c.z, y: (e.clientY - r.top - c.y) / c.z };
+    if (pagedRef.current && pageAt(pagedRef.current, pt.x, pt.y) === -1) return;
     const hl = lastInk.current.hl;
     const recordPressure = penSettingsRef.current.pen_pressure && !hl;
     // The stroke paints on its own canvas. Rebuilding the page now would only
@@ -2172,6 +2286,17 @@ export function CanvasEditor({
         /* already gone */
       }
     }
+
+    const isCreateTool =
+      tool === "pen" ||
+      tool === "highlighter" ||
+      tool === "smart" ||
+      (penSettingsRef.current.pen_enabled && e.pointerType === "pen" && penSettingsRef.current.pen_always_draws) ||
+      tool === "rect" ||
+      tool === "ellipse" ||
+      tool === "line" ||
+      tool === "arrow";
+    if (pagedRef.current && isCreateTool && pageAt(pagedRef.current, pt.x, pt.y) === -1) return;
 
     if (tool === "pen" || tool === "highlighter" || tool === "smart" || (penSettingsRef.current.pen_enabled && e.pointerType === "pen" && penSettingsRef.current.pen_always_draws)) {
       const open = dragRef.current;
@@ -2276,7 +2401,8 @@ export function CanvasEditor({
     // stays 1 and a double-click never opened a box. Time the two presses.
     const now = performance.now();
     const prevClick = lastEmptyClick.current;
-    const repeated = now - prevClick.t < 500 && Math.hypot(pt.x - prevClick.x, pt.y - prevClick.y) < 14;
+    const dblTol = 14 / Math.max(1, camRef.current.z);
+    const repeated = now - prevClick.t < 500 && Math.hypot(pt.x - prevClick.x, pt.y - prevClick.y) < dblTol;
     if (!additive) lastEmptyClick.current = { t: now, x: pt.x, y: pt.y };
     const spawned =
       now - spawnedTextRef.current.t < 600 &&
@@ -2303,6 +2429,14 @@ export function CanvasEditor({
   onPointerDownRef.current = onPointerDown;
 
   const createTextAt = (x: number, y: number, initial = "", history = true) => {
+    const p = pagedRef.current;
+    if (p) {
+      const idx = pageAt(p, x, y);
+      if (idx === -1) return;
+      const pr = pageRect(p, idx);
+      const maxX = pr.x + pr.w - 136;
+      if (x > maxX) x = Math.max(pr.x + 16, maxX);
+    }
     pendingTypeAt.current = null;
     spawnedTextRef.current = { t: performance.now(), x, y };
     const id = newId("t");
@@ -2369,7 +2503,8 @@ export function CanvasEditor({
       } else if (o.type === "drawing") {
         // Hit the ink, not the padded selection frame. Overlapping frames made
         // a click land on a neighbour when many small strokes were selected.
-        hit = drawingTouchesRect(o, x - 2, y - 2, x + 2, y + 2);
+        const pad = 2 / Math.max(1, camRef.current.z);
+        hit = drawingTouchesRect(o, x - pad, y - pad, x + pad, y + pad);
       } else {
         const b = objectBBox(o, heightsRef.current);
         hit = x >= b.x && y >= b.y && x <= b.x + b.w && y <= b.y + b.h;
@@ -2614,17 +2749,49 @@ export function CanvasEditor({
     if (!d) {
       // Padlock badge on a locked object under the pointer (select tool only).
       let hit: string | null = null;
-      if (tool === "select" && !shiftRef.current && objects.some((o) => o.locked)) {
+      let blocked = false;
+      const needCanvasPt =
+        (tool === "select" && !shiftRef.current && objects.some((o) => o.locked)) ||
+        (!!pagedRef.current &&
+          canEdit &&
+          !spaceRef.current &&
+          (tool === "pen" ||
+            tool === "highlighter" ||
+            tool === "smart" ||
+            tool === "rect" ||
+            tool === "ellipse" ||
+            tool === "line" ||
+            tool === "arrow"));
+      if (needCanvasPt) {
         const p = toCanvas(e.clientX, e.clientY);
-        for (const o of sorted) {
-          if (!o.locked) continue;
-          const b = boxOf(o);
-          if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) hit = o.id;
+        if (tool === "select" && !shiftRef.current) {
+          for (const o of sorted) {
+            if (!o.locked) continue;
+            const b = boxOf(o);
+            if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) hit = o.id;
+          }
+        }
+        if (
+          pagedRef.current &&
+          canEdit &&
+          !spaceRef.current &&
+          (tool === "pen" ||
+            tool === "highlighter" ||
+            tool === "smart" ||
+            tool === "rect" ||
+            tool === "ellipse" ||
+            tool === "line" ||
+            tool === "arrow") &&
+          pageAt(pagedRef.current, p.x, p.y) === -1
+        ) {
+          blocked = true;
         }
       }
       setHoverLocked((cur) => (cur === hit ? cur : hit));
+      setHoverBlocked((cur) => (cur === blocked ? cur : blocked));
       return;
-    }    if (d.mode === "pan") {
+    }
+    setHoverBlocked(false);    if (d.mode === "pan") {
       const dx = e.clientX - d.sx;
       const dy = e.clientY - d.sy;
       d.moved += Math.hypot(dx, dy);
@@ -2658,7 +2825,7 @@ export function CanvasEditor({
       const dx = pt.x - d.sx;
       const dy = pt.y - d.sy;
       if (!d.snapped) {
-        if (Math.hypot(dx, dy) < 1.5) return;
+        if (Math.hypot(dx, dy) * camRef.current.z < 1.5) return;
         snapshot("move");
         d.snapped = true;
       }
@@ -2929,6 +3096,43 @@ export function CanvasEditor({
   };
   onPointerMoveRef.current = onPointerMove;
 
+  const maybeAutoGrowDoc = (doc: NoteDocument, yBottom: number): NoteDocument => {
+    const p = pagedOf(doc.canvas);
+    if (!p || !p.autoGrow) return doc;
+    const last = pageRect(p, p.count - 1);
+    if (yBottom >= last.y + last.h * 0.9 && yBottom <= last.y + last.h + p.gap) {
+      return appendPages(doc, 1);
+    }
+    return doc;
+  };
+
+  const snapMovedObjectsToPage = (ids: string[], grow = false) => {
+    const p = pagedRef.current;
+    if (!p || !ids.length) return;
+    const set = new Set(ids);
+    onUpdate((n) => {
+      let changed = false;
+      let maxBottom = 0;
+      const next = n.doc.canvas.objects.map((o) => {
+        if (!set.has(o.id)) return o;
+        const b = boxOf(o);
+        const c = objectCenter(o, heightsRef.current);
+        if (pageAt(p, c.x, c.y) !== -1) {
+          maxBottom = Math.max(maxBottom, b.y + b.h);
+          return o;
+        }
+        changed = true;
+        const clamped = clampObjectToPage(o, b, p, nearestPage(p, c.x, c.y).index);
+        const cb = boxOf(clamped);
+        maxBottom = Math.max(maxBottom, cb.y + cb.h);
+        return clamped;
+      });
+      let doc = changed ? { ...n.doc, canvas: { ...n.doc.canvas, objects: pruneGroups(next) } } : n.doc;
+      if (grow && maxBottom > 0) doc = maybeAutoGrowDoc(doc, maxBottom);
+      return doc === n.doc ? n : { ...n, doc };
+    });
+  };
+
   const onPointerUp = (e: React.PointerEvent) => {
     const dismissMenu = menuDismissRef.current;
     menuDismissRef.current = false;
@@ -2971,6 +3175,7 @@ export function CanvasEditor({
     }
     if (d.mode === "move") {
       setMovingIds([]);
+      if (d.snapped) snapMovedObjectsToPage(d.ids, true);
       if (!d.snapped && d.toggleGroup) {
         const id = d.toggleGroup;
         snapshot("fold");
@@ -2987,6 +3192,7 @@ export function CanvasEditor({
     }
     if (d.mode === "resize-text") {
       setResizingId(null);
+      snapMovedObjectsToPage([d.id]);
       return;
     }
     if (d.mode === "marquee") {
@@ -3087,7 +3293,12 @@ export function CanvasEditor({
           },
         };
         snapshot("stroke");
-        updateObjects((objs) => [...(d.groupId ? withChild(objs, obj.id, d.groupId) : objs), obj]);
+        const yBot = obj.y + refined.points.reduce((m, p) => Math.max(m, p[1] - minY), 0);
+        onUpdate((n) => {
+          const objs = [...(d.groupId ? withChild(n.doc.canvas.objects, obj.id, d.groupId) : n.doc.canvas.objects), obj];
+          const doc = maybeAutoGrowDoc({ ...n.doc, canvas: { ...n.doc.canvas, objects: pruneGroups(objs) } }, yBot);
+          return { ...n, doc };
+        });
         onLiveDrawRef.current?.(obj.id);
         forceRender((n) => n + 1);
         return;
@@ -3128,7 +3339,12 @@ export function CanvasEditor({
         },
       };
       snapshot("stroke");
-      updateObjects((objs) => [...(d.groupId ? withChild(objs, obj.id, d.groupId) : objs), obj]);
+      const yBot = obj.y + pts.reduce((m, p) => Math.max(m, p[1]), 0);
+      onUpdate((n) => {
+        const objs = [...(d.groupId ? withChild(n.doc.canvas.objects, obj.id, d.groupId) : n.doc.canvas.objects), obj];
+        const doc = maybeAutoGrowDoc({ ...n.doc, canvas: { ...n.doc.canvas, objects: pruneGroups(objs) } }, yBot);
+        return { ...n, doc };
+      });
       onLiveDrawRef.current?.(obj.id);
       forceRender((n) => n + 1);
       return;
@@ -3208,6 +3424,19 @@ export function CanvasEditor({
       }
       forceRender((n) => n + 1);
       return;
+    }
+    if (pagedRef.current) {
+      if (d.mode === "resize-draw") snapMovedObjectsToPage(d.orig.map((o) => o.id));
+      else if (
+        d.mode === "resize-img" ||
+        d.mode === "resize-group" ||
+        d.mode === "resize-pdf" ||
+        d.mode === "resize-audio" ||
+        d.mode === "resize-shape" ||
+        d.mode === "ctrl-pt"
+      ) {
+        snapMovedObjectsToPage([d.id]);
+      }
     }
   };
   onPointerUpRef.current = onPointerUp;
@@ -3788,17 +4017,26 @@ export function CanvasEditor({
       onCollapsed={isAudioName(o.name) ? (collapsed) => setAudioCollapsed(o, collapsed) : undefined}
     />
   );
-  /** Overview: zoom out (never in past 100%) until every object fits, centered. */
+  /** Overview: zoom out (never in past 100%) until every object (or all pages) fits, centered. */
   const fitAll = () => {
     const el = wrapRef.current;
-    if (!el || !objects.length) return;
+    const p = pagedRef.current;
+    if (!el || (!objects.length && !p)) return;
     let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
-    for (const o of objects) {
-      const b = objectBBox(o, heightsRef.current);
-      x1 = Math.min(x1, b.x);
-      y1 = Math.min(y1, b.y);
-      x2 = Math.max(x2, b.x + b.w);
-      y2 = Math.max(y2, b.y + b.h);
+    if (p) {
+      const b = pagesBounds(p);
+      x1 = b.x;
+      y1 = b.y;
+      x2 = b.x + b.w;
+      y2 = b.y + b.h;
+    } else {
+      for (const o of objects) {
+        const b = objectBBox(o, heightsRef.current);
+        x1 = Math.min(x1, b.x);
+        y1 = Math.min(y1, b.y);
+        x2 = Math.max(x2, b.x + b.w);
+        y2 = Math.max(y2, b.y + b.h);
+      }
     }
     const pad = 40;
     const W = el.clientWidth, H = el.clientHeight;
@@ -3955,6 +4193,7 @@ export function CanvasEditor({
     const mid = toCanvas(r.left + r.width / 2, r.top + r.height / 2);
     const step = at ? 24 * at.n++ : 0;
     const corner = at ? { x: at.x + step, y: at.y + step } : { x: mid.x - width / 2, y: mid.y - height / 2 };
+    const p = pagedRef.current;
     const img: ImageObject = {
       type: "image",
       id: newId("i"),
@@ -3965,13 +4204,30 @@ export function CanvasEditor({
       width,
       height,
     };
+    const placed = p
+      ? clampObjectToPage(
+          img,
+          { x: img.x, y: img.y, w: img.width, h: img.height },
+          p,
+          nearestPage(p, img.x + img.width / 2, img.y + img.height / 2).index,
+        )
+      : img;
     snapshot("paste-image");
     onUpdate((n) => ({
       ...n,
       media: { ...n.media, [media]: { mime: stored.mime, size: stored.size } },
       doc: {
         ...n.doc,
-        canvas: { ...n.doc.canvas, objects: placeNew(n.doc.canvas.objects, img, at ? at.x : img.x + img.width / 2, at ? at.y : img.y + img.height / 2, boxOf) },
+        canvas: {
+          ...n.doc.canvas,
+          objects: placeNew(
+            n.doc.canvas.objects,
+            placed,
+            at && !p ? at.x : placed.x + placed.width / 2,
+            at && !p ? at.y : placed.y + placed.height / 2,
+            boxOf,
+          ),
+        },
       },
     }));
     setSelected([img.id]);
@@ -4088,15 +4344,23 @@ export function CanvasEditor({
         tableMin = Math.max(tableMin, tableOuterWidth(t as HTMLTableElement) + TABLE_BOX_PAD);
       });
       snapshot(`text:${id}`, 1200);
-      updateObjects((objs) =>
-        objs.map((o) => {
+      const liveH = el.parentElement?.offsetHeight ?? el.offsetHeight ?? 0;
+      const measuredH = Math.max(heightsRef.current[id] ?? 0, liveH);
+      onUpdate((n) => {
+        let bottom = 0;
+        const nextObjs = n.doc.canvas.objects.map((o) => {
           if (o.id !== id || o.type !== "text") return o;
           const width = tableMin > o.width ? Math.ceil(tableMin) : o.width;
+          if (measuredH > 0) bottom = o.y + measuredH;
           return { ...o, blocks, width };
-        }),
-      );
+        });
+        let doc: NoteDocument = { ...n.doc, canvas: { ...n.doc.canvas, objects: pruneGroups(nextObjs) } };
+        if (bottom > 0) doc = maybeAutoGrowDoc(doc, bottom);
+        return { ...n, doc };
+      });
     },
-    [updateObjects, snapshot],
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- onUpdate/snapshot are stable helpers
+    [onUpdate, snapshot],
   );
 
   const growTextWidth = useCallback(
@@ -4104,9 +4368,14 @@ export function CanvasEditor({
       updateObjects((objs) =>
         objs.map((o) => {
           if (o.id !== id || o.type !== "text") return o;
+          const p = pagedRef.current;
+          const cap = p ? pageSize(p).w - 80 : Infinity;
           const typing = source === "type" && !!o.fit_width;
-          const width = Math.ceil(typing ? Math.min(552, Math.max(96, needed)) : Math.max(o.width, needed));
-          const fit = typing && width < 548;
+          const typeCap = Math.min(552, cap);
+          const width = Math.ceil(
+            typing ? Math.min(typeCap, Math.max(96, needed)) : Math.min(cap, Math.max(o.width, needed)),
+          );
+          const fit = typing && width < typeCap - 4;
           if (width === o.width && !!o.fit_width === fit) return o;
           return { ...o, width, fit_width: fit || undefined };
         }),
@@ -4138,15 +4407,17 @@ export function CanvasEditor({
     ? "grabbing"
     : spaceDown
       ? "grab"
-      : tool === "eraser" || tempErasing
-        ? "none"
-        : tool === "select"
-          ? "default"
-          : "crosshair";
+      : hoverBlocked
+        ? "not-allowed"
+        : tool === "eraser" || tempErasing
+          ? "none"
+          : tool === "select"
+            ? "default"
+            : "crosshair";
 
   return (
     <div
-      className={`canvas-wrap${lockedView ? " locked" : ""}${shiftHeld ? " shift-held" : ""}`}
+      className={`canvas-wrap${lockedView ? " locked" : ""}${shiftHeld ? " shift-held" : ""}${paged ? " paged" : ""}${hoverBlocked ? " paged-blocked" : ""}`}
       ref={wrapRef}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
@@ -4154,13 +4425,14 @@ export function CanvasEditor({
       onDragStart={(e) => e.preventDefault()}
       onPointerLeave={() => {
         setHoverLocked(null);
+        setHoverBlocked(false);
         if (dragRef.current?.mode !== "erase") moveRing(0, 0, false);
       }}
       tabIndex={-1}
       style={{ cursor }}
     >
       <div ref={ringRef} className={`eraser-ring ${eraserMode}`} style={{ display: "none" }} />
-      {!lockedView && objects.length > 0 && (
+      {!lockedView && (objects.length > 0 || !!paged) && (
         <button
           type="button"
           className="zoom-chip zoom-fit"
@@ -4178,7 +4450,7 @@ export function CanvasEditor({
         className="zoom-chip"
         title="Zoom (Ctrl+scroll) — click to reset to 100% (Ctrl+0)"
         onPointerDown={(e) => e.stopPropagation()}
-        onClick={() => flushCam({ x: 60, y: 40, z: 1 })}
+        onClick={() => flushCam(resetViewCam())}
       >
         {Math.round(cam.z * 100)}%
       </button>}
@@ -4239,6 +4511,44 @@ export function CanvasEditor({
         ref={worldRef}
         className={`canvas-world ${tool === "select" ? "" : "drawing"} ${tool === "lasso" ? "lasso" : ""} ${selected.length > 1 ? "multi" : ""}`}
       >
+        {paged && (() => {
+          const ps = pageSize(paged);
+          const bounds = pagesBounds(paged);
+          const sheetPaper = !lockedView && paper !== "blank" ? paperBackground(paper, { x: 0, y: 0, z: 1 }) : undefined;
+          return (
+            <>
+              <div className="paged-sheets">
+                {Array.from({ length: paged.count }, (_, i) => {
+                  const r = pageRect(paged, i);
+                  return (
+                    <div
+                      key={i}
+                      className="paged-sheet"
+                      style={{ left: r.x, top: r.y, width: r.w, height: r.h, ...sheetPaper }}
+                    >
+                      {!lockedView && <div className="paged-sheet-label">{`${i + 1} / ${paged.count}`}</div>}
+                    </div>
+                  );
+                })}
+              </div>
+              {!lockedView && canEdit && (
+                <button
+                  type="button"
+                  className="paged-add-btn"
+                  style={{ left: ps.w / 2, top: bounds.h + 20 }}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={() => {
+                    snapshot("pages");
+                    onUpdate((n) => ({ ...n, doc: appendPages(n.doc, 1) }));
+                  }}
+                >
+                  + Page
+                </button>
+              )}
+            </>
+          );
+        })()}
+        <div className={paged ? "paged-objects" : undefined} style={pagedClipStyle}>
         {dragGhost && (
           <div className="pdf-drag-ghost" style={{ left: dragGhost.x, top: dragGhost.y, width: dragGhost.pageWidth }}>
             {dragGhost.aspects.map((aspect, i) => {
@@ -4264,6 +4574,7 @@ export function CanvasEditor({
               <RichTextWindow
                 key={o.id}
                 obj={o}
+                nearPageTop={!!paged && (() => { const idx = pageAt(paged, o.x + o.width / 2, o.y + 8); return idx >= 0 && o.y - pageRect(paged, idx).y < 18; })()}
                 selected={sel}
                 canvasHighlight={highlightedTextId === o.id}
                 editable={canEdit && selected.length <= 1 && highlightedTextId !== o.id}
@@ -4357,6 +4668,7 @@ export function CanvasEditor({
                       <RichTextWindow
                         key={o.id}
                         obj={o}
+                        nearPageTop={!!paged && (() => { const idx = pageAt(paged, o.x + o.width / 2, o.y + 8); return idx >= 0 && o.y - pageRect(paged, idx).y < 18; })()}
                         selected={sel}
                         canvasHighlight={highlightedTextId === o.id}
                         editable={canEdit && selected.length <= 1 && highlightedTextId !== o.id}
@@ -4482,6 +4794,7 @@ export function CanvasEditor({
             </div>
           );
         })}
+        </div>
 
         {hoverLocked && !shiftHeld && (() => {
           const lo = objects.find((o) => o.id === hoverLocked);
@@ -4522,12 +4835,13 @@ export function CanvasEditor({
               maxY = Math.max(maxY, b.y + b.h);
             }
             if (!Number.isFinite(minX)) return null;
-            const w = Math.max(36, maxX - minX);
-            const bar = Math.max(48, Math.min(160, w / 3));
+            const invZ = 1 / Math.max(1, cam.z);
+            const w = Math.max(36 * invZ, maxX - minX);
+            const bar = Math.max(48 * invZ, Math.min(160 * invZ, w / 3));
             return (
               <div
                 className="sel-move"
-                style={{ left: minX + (w - bar) / 2, top: minY - 18, width: bar }}
+                style={{ left: minX + (maxX - minX - bar) / 2, top: minY - 18 * invZ, width: bar }}
                 onPointerDown={(e) => startMove(e, selected[0])}
               />
             );
@@ -4744,10 +5058,54 @@ export function CanvasEditor({
                 },
               });
             }
+            if (!ids.length && paged && objMenu.pageIdx != null) {
+              const idx = objMenu.pageIdx;
+              const mutatePages = (fn: (d: NoteDocument) => NoteDocument) => {
+                snapshot("pages");
+                onUpdate((n) => ({ ...n, doc: fn(n.doc) }));
+              };
+              if (items.length) items.push("sep");
+              items.push(
+                { label: "Insert page above", onClick: () => mutatePages((d) => insertPage(d, idx, heightsRef.current)) },
+                { label: "Insert page below", onClick: () => mutatePages((d) => insertPage(d, idx + 1, heightsRef.current)) },
+                { label: "Duplicate page", onClick: () => mutatePages((d) => duplicatePage(d, idx, heightsRef.current)) },
+                {
+                  label: "Delete page",
+                  danger: true,
+                  disabled: paged.count <= 1,
+                  onClick: () => {
+                    if (hasObjectsOnPage(note.doc, idx, heightsRef.current)) {
+                      setPageConfirm({
+                        title: "Delete page?",
+                        message: `Page ${idx + 1} contains objects that will be removed.`,
+                        okLabel: "Delete page",
+                        danger: true,
+                        onOk: () => {
+                          setSelected([]);
+                          mutatePages((d) => deletePage(d, idx, heightsRef.current));
+                        },
+                      });
+                    } else {
+                      mutatePages((d) => deletePage(d, idx, heightsRef.current));
+                    }
+                  },
+                },
+                "sep",
+                {
+                  label: `${paged.autoGrow ? "✓ " : ""}Auto-add page near bottom`,
+                  onClick: () =>
+                    mutatePages((d) => {
+                      const p = pagedOf(d.canvas);
+                      return p ? { ...d, canvas: { ...d.canvas, paged: { ...p, autoGrow: !p.autoGrow } } } : d;
+                    }),
+                },
+              );
+            }
             return withStudy(items);
           })()}
         />
       )}
+      <ConfirmDialog state={pageConfirm} onClose={() => setPageConfirm(null)} />
     </div>
   );
 }
@@ -4756,6 +5114,7 @@ export function CanvasEditor({
 
 const RichTextWindow = memo(function RichTextWindow({
   obj,
+  nearPageTop,
   selected,
   canvasHighlight,
   editable,
@@ -4774,6 +5133,7 @@ const RichTextWindow = memo(function RichTextWindow({
   snapshot,
 }: {
   obj: TextObject;
+  nearPageTop?: boolean;
   selected: boolean;
   canvasHighlight: boolean;
   editable: boolean;
@@ -5267,7 +5627,7 @@ const RichTextWindow = memo(function RichTextWindow({
     // A 16 px / 45% strip covered half of a small single line, so a press on the text
     // dragged the box instead of starting a selection.
     const padTop = (parseFloat(getComputedStyle(e.currentTarget).paddingTop) || 0) * scale;
-    if (!alreadyTyping && y < Math.min(16 * scale, padTop)) {
+    if (!alreadyTyping && y < Math.min(12, padTop)) {
       if (e.button !== 0) return;
       e.preventDefault();
       onDragBar(e);
@@ -5399,6 +5759,7 @@ const RichTextWindow = memo(function RichTextWindow({
   return (
     <div
       data-oid={obj.id}
+      data-near-top={nearPageTop ? "1" : undefined}
       className={`text-window ${selected ? "selected" : ""} ${canvasHighlight ? "canvas-highlight" : ""} ${showResize ? "resizable" : ""} ${moving ? "moving" : ""} ${empty ? "empty" : ""} ${obj.fit_width ? "fit-width" : ""}`}
       style={{
         left: obj.x,

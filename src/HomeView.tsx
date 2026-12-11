@@ -23,6 +23,7 @@ import {
 } from "./ui";
 import {
   IcAsk,
+  IcBolt,
   IcBook,
   IcChevron,
   IcDoc,
@@ -52,7 +53,8 @@ type Props = {
   onOpenNote?: (notebookPath: string, notePath: string) => void;
   onToast: (msg: string) => void;
   onOpenSearch: () => void;
-  onBlankNote: () => void;
+  onBlankNote: (paged?: boolean) => void;
+  onQuickNote: () => void;
   onQuickAsk: (seed: QuickSeed) => void;
   onCalc?: () => void;
   onAnalyze?: () => void;
@@ -81,6 +83,7 @@ export function HomeView({
   onToast,
   onOpenSearch,
   onBlankNote,
+  onQuickNote,
   onQuickAsk,
   onCalc,
   onAnalyze,
@@ -167,7 +170,7 @@ export function HomeView({
     const sel = await openDialog({
       multiple: true,
       title: "Select notes",
-      filters: [{ name: "Paperlike notes", extensions: ["note"] }],
+      filters: [{ name: "Paperlike notes", extensions: ["note", "notp"] }],
     });
     if (!sel) return;
     const paths = Array.isArray(sel) ? sel : [sel];
@@ -263,7 +266,7 @@ export function HomeView({
       if (hit) return hit.name;
     }
     // Not on screen yet (just added): the folder or file name, as Home will show it.
-    return path.split(/[\\/]/).pop()?.replace(/\.note$/i, "") || "Note";
+    return path.split(/[\\/]/).pop()?.replace(/\.(note|notp)$/i, "") || "Note";
   };
 
   /** Loads home.json, applies one change (homeEdit.ts) and saves it if anything changed. */
@@ -374,7 +377,7 @@ export function HomeView({
           const sel = await openDialog(
             tile.kind === "notebook"
               ? { directory: true, title: "Locate notebook" }
-              : { title: "Locate note", filters: [{ name: "Paperlike note", extensions: ["note"] }] },
+              : { title: "Locate note", filters: [{ name: "Paperlike note", extensions: ["note", "notp"] }] },
           );
           if (!sel || Array.isArray(sel)) return;
           const items2 = await loadItems();
@@ -519,15 +522,46 @@ export function HomeView({
             Paperlike
             {trialDays != null && onOpenLicense && <TrialMeter days={trialDays} onOpen={onOpenLicense} />}
           </div>
-          <button
-            className="btn primary"
-            data-tour="home-blank"
-            onClick={onBlankNote}
-            disabled={expired}
-            title={expired ? messages.expiredBanner : "Start a new note"}
-          >
-            <IcPlus size={15} /> <span className="tb-label">New note</span>
-          </button>
+          <span className="split-btn" data-tour="home-blank">
+            <button
+              className="btn primary"
+              onClick={() => onBlankNote(false)}
+              disabled={expired}
+              title={expired ? messages.expiredBanner : "Start a new note"}
+            >
+              <IcPlus size={15} /> <span className="tb-label">New note</span>
+            </button>
+            <button
+              className="btn outline"
+              onClick={onQuickNote}
+              disabled={expired}
+              title={expired ? messages.expiredBanner : "A scratch note. Deleted when Paperlike closes unless you keep it."}
+            >
+              <IcBolt size={15} /> <span className="tb-label">Quick note</span>
+            </button>
+            <button
+              className="btn outline"
+              aria-label="More note types"
+              title={expired ? messages.expiredBanner : "More note types"}
+              disabled={expired}
+              style={{ padding: "0 7px" }}
+              onClick={(e) => {
+                if (expired) return;
+                const r = e.currentTarget.getBoundingClientRect();
+                setCtx({
+                  x: r.left,
+                  y: r.bottom + 4,
+                  items: [
+                    { label: "New note", icon: <IcPlus size={14} />, onClick: () => onBlankNote(false) },
+                    { label: "Paged note", icon: <IcDoc size={14} />, onClick: () => onBlankNote(true) },
+                    { label: "Quick note", icon: <IcBolt size={14} />, onClick: onQuickNote },
+                  ],
+                });
+              }}
+            >
+              <IcChevron size={12} />
+            </button>
+          </span>
           <button
             className="btn outline"
             data-tour="home-add"
@@ -598,8 +632,19 @@ export function HomeView({
               {messages.homeDragHint}
             </div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <button className="btn primary" onClick={onBlankNote} disabled={expired}>
+              <button className="btn primary" onClick={() => onBlankNote(false)} disabled={expired}>
                 <IcPlus size={15} /> New note
+              </button>
+              <button className="btn outline" onClick={() => onBlankNote(true)} disabled={expired}>
+                <IcDoc size={15} /> Paged note
+              </button>
+              <button
+                className="btn outline"
+                onClick={onQuickNote}
+                disabled={expired}
+                title="A scratch note. Deleted when Paperlike closes unless you keep it."
+              >
+                <IcBolt size={15} /> Quick note
               </button>
               <button className="btn outline" onClick={newNotebook} disabled={expired}>
                 <IcPlus size={15} /> New notebook
@@ -620,10 +665,12 @@ export function HomeView({
           onClose={() => setAddMenu(null)}
           items={[
             { label: "New notebook…", icon: <IcPlus size={14} />, onClick: newNotebook },
-            { label: "New note", icon: <IcPlus size={14} />, onClick: onBlankNote },
+            { label: "New note", icon: <IcPlus size={14} />, onClick: () => onBlankNote(false) },
+            { label: "Paged note", icon: <IcDoc size={14} />, onClick: () => onBlankNote(true) },
+            { label: "Quick note", icon: <IcBolt size={14} />, onClick: onQuickNote },
             "sep",
             { label: "Add notebook folders…", icon: <IcFolder size={14} />, onClick: addNotebooks },
-            { label: "Add .note files…", icon: <IcDoc size={14} />, onClick: addNotes },
+            { label: "Add note files…", icon: <IcDoc size={14} />, onClick: addNotes },
             "sep",
             { label: "Detect notes and notebooks…", icon: <IcRadar size={14} />, onClick: runDetect },
           ]}

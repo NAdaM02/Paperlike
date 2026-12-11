@@ -12,9 +12,6 @@ use sha2::{Digest, Sha256};
 
 use crate::media;
 
-/// Largest file a note embeds.
-pub const MAX_FILE: u64 = 100 * 1024 * 1024;
-
 /// File types that would run code when opened. These are shown in Explorer instead.
 const RUNNABLE: &[&str] = &[
     "exe", "msi", "msix", "appx", "bat", "cmd", "com", "scr", "pif", "ps1", "psm1", "vbs", "vbe", "js",
@@ -88,10 +85,7 @@ fn import(path: &str) -> Result<Imported, String> {
     if meta.is_dir() {
         return Err("file-folder".into());
     }
-    if meta.len() > MAX_FILE {
-        return Err("file-too-large".into());
-    }
-    let (key, info) = media::import_path(p, MAX_FILE).map_err(|_| "file-unreadable".to_string())?;
+    let (key, info) = media::import_path(p).map_err(|_| "file-unreadable".to_string())?;
     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
     Ok(Imported { key, mime: info.mime, size: info.size, name })
 }
@@ -112,9 +106,6 @@ pub async fn media_put(request: tauri::ipc::Request<'_>) -> Result<Imported, Str
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
         return Err("expected bytes".into());
     };
-    if bytes.len() as u64 > MAX_FILE {
-        return Err("file-too-large".into());
-    }
     let ext = request.headers().get("x-ext").and_then(|v| v.to_str().ok()).unwrap_or("bin").to_string();
     let bytes = bytes.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -215,6 +206,7 @@ fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Writes the embedded copy to disk (once per content) and returns its path.
+#[cfg(test)]
 fn write_copy(root: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     let hash = crate::atomic::hex(&Sha256::digest(bytes));
     let dir = root.join(&hash[..16]);
@@ -227,9 +219,30 @@ fn write_copy(root: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> 
     Ok(file)
 }
 
+/// Streams an embedded file to a temp copy (once per content key) and returns its path.
+fn write_media_copy(root: &Path, name: &str, key: &str) -> Result<PathBuf, String> {
+    let info = media::info(key).ok_or_else(|| "file-open-failed".to_string())?;
+    let tag = if media::is_key(key) {
+        key.trim_start_matches("media/").split('.').next().unwrap_or("file").to_string()
+    } else {
+        let hash = crate::atomic::hex(&Sha256::digest(key.as_bytes()));
+        hash[..16].to_string()
+    };
+    let dir = root.join(tag);
+    std::fs::create_dir_all(&dir).map_err(|_| "file-open-failed".to_string())?;
+    let file = dir.join(safe_name(name));
+    let same = std::fs::metadata(&file).map(|m| m.is_file() && m.len() == info.size).unwrap_or(false);
+    if !same {
+        let written = crate::atomic::atomic_write_with(&file, false, |w| media::copy_to_writer(key, w));
+        if written.is_err() && !file.exists() {
+            return Err("file-open-failed".into());
+        }
+    }
+    Ok(file)
+}
+
 fn open(name: &str, key: &str) -> Result<Opened, String> {
-    let bytes = media::read_all(key).map_err(|_| "file-open-failed".to_string())?;
-    let file = write_copy(&open_root(), name, &bytes)?;
+    let file = write_media_copy(&open_root(), name, key)?;
     let runnable = RUNNABLE.contains(&ext_of(name).as_str());
     let mut cmd = Command::new("explorer");
     if runnable {
@@ -253,8 +266,8 @@ pub async fn media_open(key: String, name: String) -> Result<Opened, String> {
 #[tauri::command]
 pub async fn media_save_as(key: String, dest: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let bytes = media::read_all(&key).map_err(|_| "file-save-failed".to_string())?;
-        crate::atomic::atomic_write(Path::new(&dest), &bytes, false).map_err(|_| "file-save-failed".to_string())
+        crate::atomic::atomic_write_with(Path::new(&dest), false, |w| media::copy_to_writer(&key, w))
+            .map_err(|_| "file-save-failed".to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -291,6 +304,18 @@ mod tests {
     fn runnable_types_are_not_run() {
         assert!(RUNNABLE.contains(&ext_of("setup.EXE").as_str()));
         assert!(!RUNNABLE.contains(&ext_of("thesis.docx").as_str()));
+    }
+
+    #[test]
+    fn streams_media_copy_and_reuses_existing() {
+        let root = std::env::temp_dir().join(format!("pl-stream-copy-{}", uuid::Uuid::new_v4()));
+        let bytes = format!("streamed attachment {}", uuid::Uuid::new_v4()).into_bytes();
+        let (key, _) = media::put_bytes(&bytes, "bin").unwrap();
+        let a = write_media_copy(&root, "big.bin", &key).unwrap();
+        let b = write_media_copy(&root, "big.bin", &key).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(std::fs::read(&a).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

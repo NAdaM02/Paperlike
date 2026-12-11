@@ -333,7 +333,7 @@ fn notes_in(dir: &Path) -> Vec<String> {
 }
 
 fn is_note_path(p: &Path) -> bool {
-    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("note"))
+    crate::note::is_note_path(p)
 }
 
 /// A path to an existing file, or a note name (see `all_notes`).

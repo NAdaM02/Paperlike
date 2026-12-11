@@ -22,6 +22,7 @@ export const IcHome = (p: P) => (
   <I {...p} d="M3 10.5 12 3l9 7.5M5 9.5V21h5v-6h4v6h5V9.5" />
 );
 export const IcPlus = (p: P) => <I {...p} d="M12 5v14M5 12h14" />;
+export const IcBolt = (p: P) => <I {...p} d="M13 3 5 14h6l-1 7 9-11h-6V3Z" />;
 export const IcBrief = (p: P) => <I {...p} d="M6 3.5h8.2L19 8.2V20.5H6v-17zM14 3.8V8h4.2M8.2 12.5h7.6M8.2 16h5" />;
 export const IcAsk = (p: P) => (
   <I {...p} d="M20 11.5a7.5 7.5 0 0 1-11.2 6.5L4 19.5l1.5-4.3A7.5 7.5 0 1 1 20 11.5ZM12.5 8.2l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2Z" />

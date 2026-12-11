@@ -62,6 +62,7 @@ fn show_exit_tray(app: tauri::AppHandle) {
 /// alive behind the icon, or the next launch is the same instance.
 #[tauri::command]
 fn exit_app(app: tauri::AppHandle) {
+    state::clear_scratch_dir();
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_visible(false);
     }
@@ -148,6 +149,8 @@ pub fn run() {
             gitsync::install(app.handle());
             render_export::install(app.handle());
             attachments::clean_open_copies();
+            let started = std::time::SystemTime::now();
+            std::thread::spawn(move || state::clean_scratch_before(started));
             commands::clean_chat_cache();
             // Lecture PDFs into the search index, a while after start so the app opens first.
             let handle = app.handle().clone();
@@ -225,6 +228,10 @@ pub fn run() {
             commands::recover_note,
             commands::discard_recovery,
             commands::create_blank_note,
+            commands::convert_note_kind,
+            commands::create_scratch_note,
+            commands::keep_scratch_note,
+            commands::discard_scratch_note,
             commands::record_update_note,
             commands::take_update_announcement,
             commands::update_note_history,
@@ -331,6 +338,7 @@ pub fn run() {
         .run(|_app, event| {
             // A browser kept warm for PDF export must not outlive the app.
             if matches!(event, tauri::RunEvent::Exit) {
+                state::clear_scratch_dir();
                 render_export::shutdown();
             }
         });

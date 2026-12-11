@@ -392,8 +392,10 @@ export type NoteDocument = {
     quickCards?: SavedQuickCard[];
     /** Finished quizzes on this note, oldest first. */
     quizHistory?: import("./quiz").QuizRecord[];
-    /** PDF export and preview pages. Unset = portrait A4. */
-    page_orientation?: "landscape";
+    /** PDF export and preview pages. Unset = auto (landscape for slides, else portrait A4). */
+    page_orientation?: "landscape" | "portrait";
+    /** Present on `.notp` paged notes. */
+    paged?: import("./paged").Paged;
   };
 };
 
@@ -423,6 +425,8 @@ export type NotePayload = {
   read_only?: boolean;
   /** Objects this version cannot show; passed back untouched on save. */
   unknown_objects?: unknown[];
+  /** True when this note lives in the throwaway scratch folder. */
+  scratch?: boolean;
 };
 
 export type DetectedItem = {
@@ -495,11 +499,13 @@ export const api = {
   applyDetect: (add: DetectedItem[], ignore: string[]) =>
     invoke("apply_detect", { add, ignore }),
   openNotebook: (path: string) => invoke<NotebookInfo>("open_notebook", { path }),
-  createNote: (notebookPath: string) =>
-    invoke<NoteListItem>("create_note", { notebookPath }),
+  createNote: (notebookPath: string, paged?: boolean) =>
+    invoke<NoteListItem>("create_note", { notebookPath, paged }),
   renameNote: (path: string, newTitle: string) =>
     invoke<string>("rename_note", { path, newTitle }),
   deleteNote: (path: string) => invoke("delete_note", { path }),
+  convertNoteKind: (path: string, paged: boolean) =>
+    invoke<string>("convert_note_kind", { path, paged }),
   loadNote: (path: string) => invoke<NotePayload>("load_note", { path }),
   /** Saves the note (media is copied from where the store has it) and returns the file facts. */
   saveNote: (payload: NotePayload) =>
@@ -550,7 +556,11 @@ export const api = {
   discardRecovery: (key: string) => invoke("discard_recovery", { key }),
   classifyPaths: (paths: string[]) =>
     invoke<{ path: string; kind: string }[]>("classify_paths", { paths }),
-  createBlankNote: () => invoke<string>("create_blank_note"),
+  createBlankNote: (paged?: boolean) => invoke<string>("create_blank_note", { paged }),
+  createScratchNote: () => invoke<string>("create_scratch_note"),
+  keepScratchNote: (path: string, destDir?: string | null) =>
+    invoke<string>("keep_scratch_note", { path, destDir: destDir ?? null }),
+  discardScratchNote: (path: string) => invoke<void>("discard_scratch_note", { path }),
   revealPath: (path: string) => invoke("reveal_path", { path }),
   /** Opens an exported PDF or Markdown file in its app. */
   openExported: (path: string) => invoke<void>("open_exported", { path }),

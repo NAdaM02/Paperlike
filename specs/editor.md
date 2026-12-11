@@ -221,7 +221,7 @@ over only the styles that were actually set, never the plain default font or col
   Explorer land where they're dropped (a dashed frame shows while dragging), and
   pasted files land at the view center. Pictures and PDFs still become images and
   joined PDF pages; everything else becomes a file chip. Several chips stack
-  downwards. Files over 100 MB and folders are refused with a toast.
+  downwards. Folders are refused with a toast.
 - A chip shows a page icon with the extension, the file name (ellipsis when long)
   and the size. It moves, selects, locks, copies and deletes like an image; it
   can't be resized. An audio file (mp3, m4a, wav, ogg, aac, flac, opus) is a

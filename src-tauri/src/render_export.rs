@@ -424,19 +424,20 @@ fn build_job(notes: &[(PathBuf, String, Option<String>)], opts: &ExportOptions, 
         let mut doc = note::load_note_document(path).with_context(|| format!("read {}", path.display()))?;
         note::rename_media(&mut doc, &indexed.renames);
         let file = note::NoteFile { doc: doc.clone(), media: HashMap::new() };
-        let with_title = header.as_ref().is_some_and(|h| !h.trim().is_empty());
+        let paged = export::is_paged(&file);
+        let with_title = !paged && header.as_ref().is_some_and(|h| !h.trim().is_empty());
         let rects = export::layout_pages(&file, with_title);
         if rects.is_empty() {
             bail!("{} has no pages", path.display());
         }
         let (w, h) = export::sheet_dip(&file);
         page_count += rects.len();
-        built.push((path, title, header, doc, indexed.media, w, h, with_title, rects));
+        built.push((path, title, header, doc, indexed.media, w, h, paged, with_title, rects));
     }
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
     let mut number = 1usize;
     let mut out = Vec::with_capacity(built.len());
-    for (path, title, header, doc, media, w, h, with_title, rects) in built {
+    for (path, title, header, doc, media, w, h, paged, with_title, rects) in built {
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| title.clone());
         let pages = rects
             .into_iter()
@@ -473,7 +474,11 @@ fn build_job(notes: &[(PathBuf, String, Option<String>)], opts: &ExportOptions, 
                 doc,
                 media,
             },
-            sheet: SheetSize { w, h, margin: export::EXPORT_MARGIN_DIP },
+            sheet: SheetSize {
+                w,
+                h,
+                margin: if paged { 0.0 } else { export::EXPORT_MARGIN_DIP },
+            },
             pages,
         });
     }

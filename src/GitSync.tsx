@@ -303,7 +303,7 @@ function ConflictCard({
         {conflicts.map((c) => {
           const parts = c.name.split("/");
           const file = parts.pop() ?? c.name;
-          const title = c.is_note ? file.replace(/\.note$/i, "") : file;
+          const title = c.is_note ? file.replace(/\.(note|notp)$/i, "") : file;
           return (
             <div key={c.name} className="sync-conflict">
               <div className="sync-conflict-name">

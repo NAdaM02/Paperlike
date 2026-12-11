@@ -162,7 +162,9 @@ import {
   getNotebookSession,
   recordNotebookSession,
 } from "./session";
-import { FILE_CHIP_H, FILE_MAX_BYTES, IMAGE_EXTS, fileExt, makeFileObject } from "./fileChip";
+import { FILE_CHIP_H, IMAGE_EXTS, fileExt, makeFileObject } from "./fileChip";
+import { A4_LANDSCAPE, sheetOf } from "./pageSheet";
+import { appendPages, clampObjectToPage, defaultPaged, nearestPage, pagedOf, pageRect, pageSize, type Paged } from "./paged";
 
 type Ribbon = "File" | "Edit" | "Draw" | "View";
 const RIBBON_ORDER: Ribbon[] = ["File", "Edit", "Draw", "View"];
@@ -233,10 +235,6 @@ export function getTopContentCam(
   };
 }
 
-const A4 = { w: 794, h: 1123, margin: 40 };
-const A4_LANDSCAPE = { w: 1123, h: 794, margin: 40 };
-/** Export sheet of a note: A4, turned sideways when the note asks for landscape pages. */
-const sheetOf = (n: NotePayload | null | undefined) => (n?.doc.canvas.page_orientation === "landscape" ? A4_LANDSCAPE : A4);
 const PDF_ZOOM_MIN = 0.4;
 const PDF_ZOOM_MAX = 10;
 
@@ -288,8 +286,8 @@ const DRAW_PREFS_KEY = "paperlike-draw-prefs";
 const LAST_TOOL_COLORS_KEY = "pl.tool.lastColors";
 const DRAW_WIDTHS = [0.5, 1, 2, 4, 8];
 
-/** A note's name without the folder and the `.note` ending. */
-const noteStem = (p: string) => p.replace(/^.*[\\/]/, "").replace(/\.note$/i, "");
+/** A note's name without the folder and the `.note`/`.notp` ending. */
+const noteStem = (p: string) => p.replace(/^.*[\\/]/, "").replace(/\.(note|notp)$/i, "");
 
 /** Where a note was last looked at, from the saved UI state of its notebook. */
 function savedCam(ui: { cams?: Record<string, [number, number, number]> } | undefined, notePath: string): { x: number; y: number; z: number } | null {
@@ -537,6 +535,10 @@ type Props = {
   moodleDock?: { path: string; n: number } | null;
   /** Detach Moodle for this notebook into the floating window. */
   onFloatMoodle?: (name: string, preservePage: boolean) => void;
+  /** Called after a scratch note is moved into Notes or a notebook. */
+  onScratchKept?: (newPath: string, notebookDir: string | null) => void;
+  /** Called after a note is converted between `.note` and `.notp`. */
+  onNoteConverted?: (newPath: string) => void;
 };
 
 /** chrono strftime patterns offered for "Add today"; the first is the default. */
@@ -565,6 +567,16 @@ function mediaFile(media: string): string {
   return (media.split(/[/\\]/).pop() ?? media).toLowerCase();
 }
 
+function isScratchEmpty(doc: NoteDocument, title: string): boolean {
+  if (title.trim()) return false;
+  for (const o of doc.canvas.objects) {
+    if (o.type !== "text") return false;
+    if (blocksPlainText(o.blocks).trim()) return false;
+    if (o.blocks.some((b) => b.kind === "table" || b.runs.some((r) => Boolean(r.math)))) return false;
+  }
+  return true;
+}
+
 export function NotebookView({
   mode,
   path,
@@ -590,6 +602,8 @@ export function NotebookView({
   moodleHeld = false,
   moodleDock = null,
   onFloatMoodle,
+  onScratchKept,
+  onNoteConverted,
 }: Props) {
   const today = useToday();
   const [info, setInfo] = useState<NotebookInfo | null>(null);
@@ -733,11 +747,13 @@ export function NotebookView({
   const [renaming, setRenaming] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [titleDraft, setTitleDraft] = useState("");
+  const titleDraftRef = useRef(titleDraft);
+  titleDraftRef.current = titleDraft;
   const titleInputRef = useRef<HTMLInputElement>(null);
   const [ctx, setCtx] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState>(null);
   const [prompt, setPrompt] = useState<PromptState>(null);
-  const [guard, setGuard] = useState<{ then: () => void } | null>(null);
+  const [guard, setGuard] = useState<{ then: () => void; scratch?: boolean } | null>(null);
   const [sbDragging, setSbDragging] = useState(false);
 
   // export flow
@@ -1111,7 +1127,9 @@ export function NotebookView({
       past.current = [];
       future.current = [];
       heightsRef.current = {};
-      const targetCam = cameraTarget ?? getTopContentCam(n.doc.canvas.objects, heightsRef.current);
+      const targetCam =
+        cameraTarget ??
+        (pagedOf(n.doc.canvas) ? null : getTopContentCam(n.doc.canvas.objects, heightsRef.current));
       restoreCamRef.current = targetCam;
       loadedAtRef.current = Date.now();
       setNote(n);
@@ -1450,7 +1468,7 @@ export function NotebookView({
     };
   }, [settings.autosave, flushSave]);
 
-  /* leave guard: save / discard / cancel */
+  /* leave guard: save / discard / cancel (and Keep / Delete / Cancel for quick notes) */
   const guarded = useCallback(
     (action: () => void) => {
       if (expiredRef.current) {
@@ -1458,7 +1476,19 @@ export function NotebookView({
         action();
         return;
       }
-      if (!dirtyRef.current || !noteRef.current) {
+      const cur = noteRef.current;
+      if (cur?.scratch) {
+        if (isScratchEmpty(cur.doc, titleDraftRef.current)) {
+          dirtyRef.current = false;
+          setDirty(false);
+          void api.discardScratchNote(cur.path).catch(() => {});
+          action();
+          return;
+        }
+        setGuard({ scratch: true, then: action });
+        return;
+      }
+      if (!dirtyRef.current || !cur) {
         action();
         return;
       }
@@ -1484,7 +1514,27 @@ export function NotebookView({
         // races App's installer spawn and also turns tray X into a real quit.
         e.preventDefault();
         if (expiredRef.current || closingRef.current) return;
-        if (!dirtyRef.current || !noteRef.current) return;
+        const cur = noteRef.current;
+        if (!cur) return;
+        if (cur.scratch) {
+          if (isScratchEmpty(cur.doc, titleDraftRef.current)) {
+            void api.discardScratchNote(cur.path).catch(() => {});
+            closingRef.current = true;
+            void win.close().finally(() => window.setTimeout(() => (closingRef.current = false), 300));
+            return;
+          }
+          w.__plCloseForDirty = true;
+          setGuard({
+            scratch: true,
+            then: () => {
+              w.__plCloseForDirty = false;
+              closingRef.current = true;
+              void win.close().finally(() => window.setTimeout(() => (closingRef.current = false), 300));
+            },
+          });
+          return;
+        }
+        if (!dirtyRef.current) return;
         w.__plCloseForDirty = true;
         guarded(() => {
           w.__plCloseForDirty = false;
@@ -1736,7 +1786,7 @@ export function NotebookView({
 
       await loadNoteAt(p, targetCam);
       if (mode === "notebook") {
-        const stem = p.replace(/^.*[\\/]/, "").replace(/\.note$/i, "");
+        const stem = noteStem(p);
         persistUi({ ...ui, last_note: stem });
         onNoteUserOpen?.(p);
         recordNotebookSession(path, {
@@ -1746,7 +1796,7 @@ export function NotebookView({
       }
     });
 
-  const createNote = () =>
+  const createNote = (paged = false) =>
     guarded(async () => {
       if (expiredRef.current || mode !== "notebook") return;
       if (mode === "notebook" && noteRef.current?.path) {
@@ -1757,7 +1807,7 @@ export function NotebookView({
           noteCams: curCam ? { [noteRef.current.path]: curCam } : undefined,
         });
       }
-      const item = await api.createNote(path);
+      const item = await api.createNote(path, paged);
       await refreshInfo();
       await loadNoteAt(item.path);
       onNoteUserOpen?.(item.path);
@@ -1799,7 +1849,7 @@ export function NotebookView({
       if (noteRef.current?.path === newPath) {
         const n = await api.loadNote(newPath);
         setNote((c) =>
-          c?.path === newPath ? { ...c, title: n.title, display_title: n.display_title, empty_named: n.empty_named, modified: n.modified } : c,
+          c?.path === newPath ? { ...c, title: n.title, display_title: n.display_title, empty_named: n.empty_named, modified: n.modified, scratch: n.scratch } : c,
         );
         setTitleDraft(n.display_title);
       }
@@ -1808,6 +1858,113 @@ export function NotebookView({
       if (open) releaseSaves();
       onToast(String(e));
       void refreshInfo().catch(() => {});
+    }
+  };
+
+  const keepScratch = async (destDir: string | null = null): Promise<boolean> => {
+    const cur = noteRef.current;
+    if (!cur?.scratch) return false;
+    try {
+      if (dirtyRef.current) {
+        const ok = await save();
+        if (!ok) return false;
+      }
+      await holdSaves();
+      const newPath = await api.keepScratchNote(cur.path, destDir);
+      if (noteRef.current?.path === cur.path) {
+        const moved = { ...noteRef.current, path: newPath, scratch: false };
+        noteRef.current = moved;
+        setNote(moved);
+      }
+      releaseSaves();
+      onScratchKept?.(newPath, destDir);
+      return true;
+    } catch (e) {
+      releaseSaves();
+      onToast(String(e));
+      return false;
+    }
+  };
+
+  const convertNote = async (targetPath: string, toPaged: boolean) => {
+    if (expiredRef.current) return;
+    const isOpen = noteRef.current?.path === targetPath;
+    try {
+      if (isOpen && dirtyRef.current) {
+        const ok = await save();
+        if (!ok) return;
+      }
+      if (isOpen) await holdSaves();
+      const newPath = await api.convertNoteKind(targetPath, toPaged);
+      if (isOpen && noteRef.current?.path === targetPath) {
+        const cur = noteRef.current;
+        const nextPaged = toPaged ? pagedOf(cur.doc.canvas) ?? defaultPaged(1) : undefined;
+        let nextDoc = { ...cur.doc, canvas: { ...cur.doc.canvas } };
+        let clippedWide = false;
+        if (toPaged && nextPaged) {
+          let minX = Infinity;
+          let minY = Infinity;
+          for (const o of cur.doc.canvas.objects) {
+            const b = objectBBox(o, heightsRef.current);
+            minX = Math.min(minX, b.x);
+            minY = Math.min(minY, b.y);
+          }
+          const dx = Number.isFinite(minX) && minX < 0 ? Math.round(-minX + 24) : 0;
+          const dy = Number.isFinite(minY) && minY < 0 ? Math.round(-minY + 24) : 0;
+          const shiftedObjs =
+            dx || dy
+              ? cur.doc.canvas.objects.map((o) =>
+                  o.type === "group"
+                    ? {
+                        ...o,
+                        x: o.x + dx,
+                        y: o.y + dy,
+                        ...(o.marker_x != null ? { marker_x: o.marker_x + dx } : {}),
+                        ...(o.marker_y != null ? { marker_y: o.marker_y + dy } : {}),
+                      }
+                    : { ...o, x: o.x + dx, y: o.y + dy },
+                )
+              : cur.doc.canvas.objects;
+          let maxBottom = 0;
+          let maxRight = 0;
+          for (const o of shiftedObjs) {
+            const b = objectBBox(o, heightsRef.current);
+            maxBottom = Math.max(maxBottom, b.y + b.h);
+            maxRight = Math.max(maxRight, b.x + b.w);
+          }
+          const ps = pageSize(nextPaged);
+          if (maxRight > ps.w) clippedWide = true;
+          const step = ps.h + nextPaged.gap;
+          const count = Math.max(1, maxBottom > ps.h ? Math.ceil((maxBottom + nextPaged.gap) / step) : 1);
+          nextDoc = { ...nextDoc, canvas: { ...nextDoc.canvas, objects: shiftedObjs, paged: { ...nextPaged, count } } };
+        } else {
+          delete nextDoc.canvas.paged;
+        }
+        const loaded = await api.loadNote(newPath);
+        const nextNote = {
+          ...cur,
+          ...loaded,
+          doc: toPaged ? nextDoc : loaded.doc,
+        };
+        noteRef.current = nextNote;
+        setNote(nextNote);
+        if (toPaged) {
+          setDirty(true);
+          dirtyRef.current = true;
+          releaseSaves();
+          await save();
+        } else {
+          releaseSaves();
+        }
+        onNoteConverted?.(newPath);
+        if (clippedWide) onToast("Some objects are wider than A4 and were clipped at the page edge.");
+      } else {
+        if (isOpen) releaseSaves();
+      }
+      if (mode === "notebook") await refreshInfo();
+    } catch (e) {
+      if (isOpen) releaseSaves();
+      onToast(String(e));
     }
   };
 
@@ -2611,6 +2768,23 @@ export function NotebookView({
     if (patch.arrowBody) restyleSelectedArrows({ body: patch.arrowBody });
   };
 
+  const clampToPaged = <T extends CanvasObject>(obj: T, p: Paged | null): T => {
+    if (!p) return obj;
+    const ps = pageSize(p);
+    let next: CanvasObject = obj;
+    if (next.type === "image" && next.width > ps.w - 32) {
+      const scale = (ps.w - 32) / next.width;
+      next = {
+        ...next,
+        width: Math.max(1, Math.round(next.width * scale)),
+        height: Math.max(1, Math.round(next.height * scale)),
+      };
+    }
+    const b = objectBBox(next, heightsRef.current);
+    const { index } = nearestPage(p, b.x + b.w / 2, b.y + b.h / 2);
+    return clampObjectToPage(next, b, p, index) as T;
+  };
+
   const insertImages = async () => {
     const n = noteRef.current;
     if (!n) return;
@@ -2627,6 +2801,7 @@ export function NotebookView({
     let placed = [...latest.doc.canvas.objects];
     const box = (o: (typeof placed)[number]) => objectBBox(o, heightsRef.current);
     // Several pictures stack like PDF pages: one width, one under the other.
+    const pagedCur = pagedOf(latest.doc.canvas);
     const first = fitImage(sizes[0].width, sizes[0].height);
     let top = center.y - first.height / 2;
     items.forEach((img, i) => {
@@ -2635,17 +2810,20 @@ export function NotebookView({
       const height = Math.max(1, Math.round((width * sizes[i].height) / Math.max(1, sizes[i].width)));
       const y = Math.round(top);
       top += height + 14;
-      const obj: ImageObject = {
-        type: "image",
-        id: newId("i"),
-        x: Math.round(center.x - width / 2),
-        y,
-        z: ++z,
-        media: img.key,
-        width,
-        height,
-      };
-      placed = placeNew(placed, obj, obj.x + width / 2, obj.y + height / 2, box);
+      const obj = clampToPaged<ImageObject>(
+        {
+          type: "image",
+          id: newId("i"),
+          x: Math.round(center.x - width / 2),
+          y,
+          z: ++z,
+          media: img.key,
+          width,
+          height,
+        },
+        pagedCur,
+      );
+      placed = placeNew(placed, obj, obj.x + obj.width / 2, obj.y + obj.height / 2, box);
     });
     noteChanged({ ...latest, media, doc: { ...latest.doc, canvas: { ...latest.doc.canvas, objects: placed } } });
   };
@@ -2664,18 +2842,21 @@ export function NotebookView({
       snapshot("insert-image");
       const center = viewRef.current?.center() ?? { x: 360, y: 300 };
       const z = latest.doc.canvas.objects.reduce((m, o) => Math.max(m, o.z), 0) + 1;
-      const obj: ImageObject = {
-        type: "image",
-        id: newId("i"),
-        x: Math.round(center.x - width / 2),
-        y: Math.round(center.y - height / 2),
-        z,
-        media: gif.key,
-        width,
-        height,
-      };
+      const obj = clampToPaged<ImageObject>(
+        {
+          type: "image",
+          id: newId("i"),
+          x: Math.round(center.x - width / 2),
+          y: Math.round(center.y - height / 2),
+          z,
+          media: gif.key,
+          width,
+          height,
+        },
+        pagedOf(latest.doc.canvas),
+      );
       const box = (o: (typeof latest.doc.canvas.objects)[number]) => objectBBox(o, heightsRef.current);
-      const placed = placeNew(latest.doc.canvas.objects, obj, obj.x + width / 2, obj.y + height / 2, box);
+      const placed = placeNew(latest.doc.canvas.objects, obj, obj.x + obj.width / 2, obj.y + obj.height / 2, box);
       noteChanged({
         ...latest,
         media: { ...latest.media, [gif.key]: infoOf(gif) },
@@ -2713,7 +2894,103 @@ export function NotebookView({
     commitPdfs(latest, made, center);
   };
 
+  const applyPdfsToPagedNote = (
+    base: NotePayload,
+    made: PlacedPdf[],
+    center: { x: number; y: number },
+    mode: "pages" | "object",
+  ) => {
+    const latest = noteRef.current ?? base;
+    const p = pagedOf(latest.doc.canvas);
+    if (!p) return;
+    snapshot("insert-pdf");
+    const ps = pageSize(p);
+    const floor = latest.doc.canvas.objects.reduce((m, o) => Math.min(m, o.z), 0);
+    const totalPdfPages = made.reduce((s, f) => s + f.aspects.length, 0);
+    const media = { ...latest.media };
+    if (mode === "object") {
+      let z = floor - made.length;
+      let placed = latest.doc.canvas.objects;
+      const box = (o: (typeof placed)[number]) => objectBBox(o, heightsRef.current);
+      const pageWidth = Math.min(620, Math.max(240, ps.w - 48));
+      const { rect: pr } = nearestPage(p, center.x, center.y);
+      let y = Math.max(pr.y + 16, Math.min(pr.y + pr.h - 120, Math.round(center.y)));
+      for (const file of made) {
+        media[file.key] = infoOf(file);
+        const obj: PdfObject = {
+          type: "pdf",
+          id: newId("p"),
+          x: Math.round(pr.x + (pr.w - pageWidth) / 2),
+          y,
+          z: ++z,
+          media: file.key,
+          pages: file.aspects.map((_, i) => i + 1),
+          aspects: file.aspects,
+          layout: "stack",
+          pageWidth,
+          gap: 14,
+          numbering: pdfNumberingDefault(),
+        };
+        placed = placeNew(placed, obj, obj.x + pageWidth / 2, obj.y + 8, box);
+        y += pdfSize(obj).h + 40;
+      }
+      noteChanged({ ...latest, media, doc: { ...latest.doc, canvas: { ...latest.doc.canvas, objects: placed } } });
+      return;
+    }
+    const blankFirst = p.count === 1 && latest.doc.canvas.objects.length === 0;
+    const startIdx = blankFirst ? 0 : p.count;
+    const nextPaged = appendPages(latest.doc, blankFirst ? Math.max(0, totalPdfPages - 1) : totalPdfPages).canvas.paged!;
+    const added: PdfObject[] = [];
+    let z = floor - totalPdfPages;
+    let idx = startIdx;
+    for (const file of made) {
+      media[file.key] = infoOf(file);
+      for (let k = 0; k < file.aspects.length; k++) {
+        const aspect = file.aspects[k] > 0 ? file.aspects[k] : 1.294;
+        const r = pageRect(nextPaged, idx++);
+        const pageWidth = r.h / r.w < aspect ? Math.max(1, Math.round(r.h / aspect)) : r.w;
+        const h = pageWidth * aspect;
+        added.push({
+          type: "pdf",
+          id: newId("p"),
+          x: Math.round(r.x + (r.w - pageWidth) / 2),
+          y: Math.round(r.y + (r.h - h) / 2),
+          z: ++z,
+          locked: true,
+          hideNumbers: true,
+          media: file.key,
+          pages: [k + 1],
+          aspects: [aspect],
+          layout: "stack",
+          pageWidth,
+          gap: 14,
+        });
+      }
+    }
+    noteChanged({
+      ...latest,
+      media,
+      doc: {
+        ...latest.doc,
+        canvas: { ...latest.doc.canvas, paged: nextPaged, objects: [...latest.doc.canvas.objects, ...added] },
+      },
+    });
+  };
+
   const commitPdfs = (latest: NotePayload, made: PlacedPdf[], center: { x: number; y: number }) => {
+    if (pagedOf(latest.doc.canvas)) {
+      if (latest !== noteRef.current) noteChanged(latest);
+      const count = made.reduce((s, f) => s + f.aspects.length, 0);
+      setConfirm({
+        title: "Add PDF to paged note",
+        message: `Insert ${count === 1 ? "this PDF page" : `all ${count} PDF pages`} onto ${count === 1 ? "a new note page" : "new note pages"}, or keep as a single movable object?`,
+        okLabel: "As pages",
+        onOk: () => applyPdfsToPagedNote(latest, made, center, "pages"),
+        altLabel: "As object",
+        onAlt: () => applyPdfsToPagedNote(latest, made, center, "object"),
+      });
+      return;
+    }
     snapshot("insert-pdf");
     const floor = latest.doc.canvas.objects.reduce((m, o) => Math.min(m, o.z), 0);
     let z = floor - made.length;
@@ -2750,6 +3027,10 @@ export function NotebookView({
   const placePreparedPdf = (file: PlacedPdf, origin: { x: number; y: number }) => {
     const latest = noteRef.current;
     if (!latest || !file.aspects.length) return;
+    if (pagedOf(latest.doc.canvas)) {
+      commitPdfs(latest, [file], origin);
+      return;
+    }
     snapshot("insert-pdf");
     const pageWidth = 620;
     const floor = latest.doc.canvas.objects.reduce((m, o) => Math.min(m, o.z), 0);
@@ -2965,12 +3246,14 @@ export function NotebookView({
     if (made.length) {
       if (!pdfs.length) snapshot("insert-file");
       let z = latest.doc.canvas.objects.reduce((m, o) => Math.max(m, o.z), 0);
+      const pagedCur = pagedOf(latest.doc.canvas);
       const media = { ...latest.media };
       let placed = latest.doc.canvas.objects;
       for (const m of made) {
-        const obj: CanvasObject = { ...m.obj, z: ++z };
+        const obj = clampToPaged<CanvasObject>({ ...m.obj, z: ++z }, pagedCur);
+        const ob = objectBBox(obj, heightsRef.current);
         media[m.file.key] = infoOf(m.file);
-        placed = placeNew(placed, obj, m.cx, m.cy, (o) => objectBBox(o, heightsRef.current));
+        placed = placeNew(placed, obj, pagedCur ? ob.x + ob.w / 2 : m.cx, pagedCur ? ob.y + ob.h / 2 : m.cy, (o) => objectBBox(o, heightsRef.current));
       }
       next = { ...latest, media, doc: { ...latest.doc, canvas: { ...latest.doc.canvas, objects: placed } } };
     }
@@ -3019,10 +3302,6 @@ export function NotebookView({
     if (expired) return;
     const read: Imported[] = [];
     for (const f of files) {
-      if (f.size > FILE_MAX_BYTES) {
-        onToast(messages.fileReadError(f.name, "file-too-large"));
-        continue;
-      }
       try {
         const name = f.name || "file";
         const stored = await putMedia(new Uint8Array(await f.arrayBuffer()), fileExt(name) || "bin");
@@ -3202,21 +3481,21 @@ export function NotebookView({
     if (!noteRef.current || expired) return;
     snapshot("pages");
     updateNote((cur) => {
-      const { page_orientation, ...canvas } = cur.doc.canvas;
+      const next = sheetOf(cur) === A4_LANDSCAPE ? "portrait" : "landscape";
       return {
         ...cur,
-        doc: { ...cur.doc, canvas: page_orientation === "landscape" ? canvas : { ...canvas, page_orientation: "landscape" } },
+        doc: { ...cur.doc, canvas: { ...cur.doc.canvas, page_orientation: next } },
       };
     });
   };
-  const orientation = note?.doc.canvas.page_orientation ?? "portrait";
-  const lastOrientation = useRef(orientation);
+  const isLandscape = sheet === A4_LANDSCAPE;
+  const lastLandscape = useRef(isLandscape);
   useEffect(() => {
-    if (lastOrientation.current === orientation) return;
-    lastOrientation.current = orientation;
+    if (lastLandscape.current === isLandscape) return;
+    lastLandscape.current = isLandscape;
     if (pdf) computePdf();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- re-cut only when the orientation flips
-  }, [orientation]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- re-cut only when the effective sheet flips
+  }, [isLandscape]);
 
   /** Page cuts from Rust `compute_pdf_pages` — same path as export_pdf. */
   const computePdf = (entering = false) => {
@@ -3248,6 +3527,7 @@ export function NotebookView({
         });
         if (!rects.length) return;
         const scale = rects[0].scale > 0 ? rects[0].scale : rects[0].w > 0 ? Math.min(1, cw / rects[0].w) : 1;
+        const isPaged = !!pagedOf(n.doc.canvas);
         const pages = rects.map((r, i) => ({
           x: r.x,
           y: r.y,
@@ -3258,8 +3538,8 @@ export function NotebookView({
           oy: r.oy ?? 0,
           clip: !!r.clip,
           only: r.ids ? { ids: new Set(r.ids), pdfSlots: r.pdf_slots ?? [] } : null,
-          titleBlock: i === 0 ? PDF_TITLE_BLOCK : 0,
-          title: i === 0 ? titleLabel : undefined,
+          titleBlock: !isPaged && i === 0 ? PDF_TITLE_BLOCK : 0,
+          title: !isPaged && i === 0 ? titleLabel : undefined,
         }));
         let page = 0;
         if (entering === true) {
@@ -3302,7 +3582,7 @@ export function NotebookView({
     opts: ExportChoices & { dest: string },
   ) => {
     const ext = format === "pdf" ? "pdf" : "md";
-    const stemOf = (p: string) => p.replace(/^.*[\\/]/, "").replace(/\.note$/i, "") || "note";
+    const stemOf = (p: string) => noteStem(p) || "note";
     const job = `export-${Date.now()}`;
     /** The file to write: the dialog's path, or a numbered one when that name is taken and the user keeps both. */
     const chooseFile = async (want: string): Promise<string | null> => {
@@ -3891,6 +4171,16 @@ export function NotebookView({
             >
               <IcExport size={15} /> Export note
             </button>
+            {note && !note.read_only && (
+              <button
+                className="btn"
+                disabled={expired}
+                title={pagedOf(note.doc.canvas) ? "Convert to a free-canvas note (.note)" : "Convert to a paged A4 note (.notp)"}
+                onClick={() => void convertNote(note.path, !pagedOf(note.doc.canvas))}
+              >
+                <IcDoc size={15} /> {pagedOf(note.doc.canvas) ? "Convert to free note" : "Convert to paged note"}
+              </button>
+            )}
             {mode === "notebook" && (
               <button
                 className="btn"
@@ -4515,15 +4805,38 @@ export function NotebookView({
                   </button>
                 </div>
                 <div className="sidebar-new">
-                  <button
-                    className="btn primary"
-                    style={{ width: "100%", justifyContent: "center" }}
-                    onClick={createNote}
-                    disabled={expired}
-                    title={expired ? messages.expiredBanner : "New note (Ctrl+N)"}
-                  >
-                    <IcPlus size={15} /> New note
-                  </button>
+                  <span className="split-btn" style={{ width: "100%" }}>
+                    <button
+                      className="btn primary"
+                      style={{ flex: 1, justifyContent: "center" }}
+                      onClick={() => createNote(false)}
+                      disabled={expired}
+                      title={expired ? messages.expiredBanner : "New note (Ctrl+N)"}
+                    >
+                      <IcPlus size={15} /> New note
+                    </button>
+                    <button
+                      className="btn outline"
+                      aria-label="New note options"
+                      title={expired ? messages.expiredBanner : "New note or paged note"}
+                      disabled={expired}
+                      style={{ padding: "0 7px" }}
+                      onClick={(e) => {
+                        if (expired) return;
+                        const r = e.currentTarget.getBoundingClientRect();
+                        setCtx({
+                          x: r.left,
+                          y: r.bottom + 4,
+                          items: [
+                            { label: "New note", icon: <IcPlus size={14} />, onClick: () => createNote(false) },
+                            { label: "New paged note", icon: <IcDoc size={14} />, onClick: () => createNote(true) },
+                          ],
+                        });
+                      }}
+                    >
+                      <IcChevron size={12} />
+                    </button>
+                  </span>
                 </div>
                 {sortedNotes.length > 1 && (
                   <div className="sidebar-filter">
@@ -4681,6 +4994,11 @@ export function NotebookView({
                                 },
                               },
                               { label: "Export…", icon: <IcExport size={14} />, onClick: () => setExportOpts({ multi: false, paths: [n.path] }) },
+                              {
+                                label: /\.notp$/i.test(n.path) ? "Convert to free note" : "Convert to paged note",
+                                icon: <IcDoc size={14} />,
+                                onClick: () => void convertNote(n.path, !/\.notp$/i.test(n.path)),
+                              },
                               "sep",
                               { label: "Add separator below", onClick: () => addSeparator(n.title) },
                               "sep",
@@ -4970,6 +5288,49 @@ export function NotebookView({
                   <IcChevron size={12} />
                 </button>
               </div>
+              {note.scratch && (
+                <div className="scratch-banner">
+                  <span>Quick note. Deleted when you close Paperlike.</span>
+                  <div className="scratch-banner-actions">
+                    <button type="button" className="btn outline" onClick={() => void keepScratch(null)}>
+                      Keep in Notes
+                    </button>
+                    <button
+                      type="button"
+                      className="btn outline"
+                      onClick={(e) => {
+                        const r = e.currentTarget.getBoundingClientRect();
+                        const notebooks = homeTiles
+                          .flatMap((t) => (t.kind === "group" ? t.group_items ?? [] : [t]))
+                          .filter((t) => t.kind === "notebook" && !t.missing);
+                        const pickFolder = async () => {
+                          const { open } = await import("@tauri-apps/plugin-dialog");
+                          const picked = await open({ directory: true, multiple: false, title: "Keep in notebook" }).catch(() => null);
+                          if (typeof picked === "string" && picked) void keepScratch(picked);
+                        };
+                        if (!notebooks.length) {
+                          void pickFolder();
+                          return;
+                        }
+                        setCtx({
+                          x: r.left,
+                          y: r.bottom + 4,
+                          items: [
+                            ...notebooks.map((nb) => ({
+                              label: nb.name,
+                              onClick: () => void keepScratch(nb.path),
+                            })),
+                            "sep",
+                            { label: "Choose folder…", onClick: () => void pickFolder() },
+                          ],
+                        });
+                      }}
+                    >
+                      Keep in notebook…
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {findOpen && (
                 <div className="find-bar">
@@ -5082,14 +5443,20 @@ export function NotebookView({
                         {Math.round(pdfZoom * 100)}%
                       </button>
                     </label>
+                    {!pagedOf(note?.doc.canvas) && (
                     <button
                       type="button"
                       className={`btn ${sheet === A4_LANDSCAPE ? "active" : ""}`}
-                      title="Export this note on landscape pages. PDF pages and slides stay whole."
+                      title={
+                        sheet === A4_LANDSCAPE && !note?.doc.canvas.page_orientation
+                          ? "Landscape (chosen for slides). Click for portrait."
+                          : "Export this note on landscape pages. PDF pages and slides stay whole."
+                      }
                       onClick={togglePageOrientation}
                     >
                       Landscape
                     </button>
+                    )}
                     <button className="btn" onClick={() => computePdf()}>
                       Refresh
                     </button>
@@ -5232,7 +5599,7 @@ export function NotebookView({
               <div className="big">✎</div>
               <div>No note open</div>
               {mode === "notebook" && (
-                <button className="btn primary" onClick={createNote}>
+                <button className="btn primary" onClick={() => void createNote(false)}>
                   <IcPlus size={15} /> Create a note
                 </button>
               )}
@@ -5360,7 +5727,7 @@ export function NotebookView({
           folder={exportFolder()}
           defaultName={
             exportOpts.paths.length === 1
-              ? exportOpts.paths[0].replace(/^.*[\\/]/, "").replace(/\.note$/i, "") || "note"
+              ? noteStem(exportOpts.paths[0]) || "note"
               : info?.name?.replace(/[<>:"/\\|?*]/g, "").trim() || "notes"
           }
           onClose={() => setExportOpts(null)}
@@ -5374,50 +5741,87 @@ export function NotebookView({
 
       {guard && (
         <Modal
-          title="Unsaved changes"
+          title={guard.scratch ? "Keep quick note?" : "Unsaved changes"}
           onClose={() => {
             (window as Window & { __plCloseForDirty?: boolean }).__plCloseForDirty = false;
             setGuard(null);
           }}
           actions={
-            <>
-              <button
-                className="btn outline"
-                onClick={() => {
-                  (window as Window & { __plCloseForDirty?: boolean }).__plCloseForDirty = false;
-                  setGuard(null);
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                className="btn"
-                onClick={() => {
-                  const g = guard;
-                  setGuard(null);
-                  dirtyRef.current = false;
-                  setDirty(false);
-                  if (noteRef.current) api.clearRecovery(noteRef.current.path).catch(() => {});
-                  g.then();
-                }}
-              >
-                Discard
-              </button>
-              <button
-                className="btn primary"
-                onClick={async () => {
-                  const g = guard;
-                  setGuard(null);
-                  if (await save()) g.then();
-                }}
-              >
-                Save
-              </button>
-            </>
+            guard.scratch ? (
+              <>
+                <button
+                  className="btn outline"
+                  onClick={() => {
+                    (window as Window & { __plCloseForDirty?: boolean }).__plCloseForDirty = false;
+                    setGuard(null);
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  className="btn"
+                  onClick={async () => {
+                    const g = guard;
+                    setGuard(null);
+                    dirtyRef.current = false;
+                    setDirty(false);
+                    if (noteRef.current) await api.discardScratchNote(noteRef.current.path).catch(() => {});
+                    g.then();
+                  }}
+                >
+                  Delete
+                </button>
+                <button
+                  className="btn primary"
+                  onClick={async () => {
+                    const g = guard;
+                    setGuard(null);
+                    if (await keepScratch(null)) g.then();
+                  }}
+                >
+                  Keep
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  className="btn outline"
+                  onClick={() => {
+                    (window as Window & { __plCloseForDirty?: boolean }).__plCloseForDirty = false;
+                    setGuard(null);
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  className="btn"
+                  onClick={() => {
+                    const g = guard;
+                    setGuard(null);
+                    dirtyRef.current = false;
+                    setDirty(false);
+                    if (noteRef.current) api.clearRecovery(noteRef.current.path).catch(() => {});
+                    g.then();
+                  }}
+                >
+                  Discard
+                </button>
+                <button
+                  className="btn primary"
+                  onClick={async () => {
+                    const g = guard;
+                    setGuard(null);
+                    if (await save()) g.then();
+                  }}
+                >
+                  Save
+                </button>
+              </>
+            )
           }
         >
           <p className="muted" style={{ marginTop: 0 }}>
-            This note has unsaved changes.
+            {guard.scratch ? "This quick note will be deleted when Paperlike closes." : "This note has unsaved changes."}
           </p>
         </Modal>
       )}
@@ -6349,7 +6753,7 @@ function ExportOptionsModal({
     const h: Record<string, string> = {};
     for (const p of paths) {
       const n = notes.find((x) => x.path === p);
-      h[p] = n?.display_title || p.replace(/^.*[\\/]/, "").replace(/\.note$/i, "");
+      h[p] = n?.display_title || noteStem(p);
     }
     return h;
   });

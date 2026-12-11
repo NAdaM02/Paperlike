@@ -20,7 +20,7 @@ export function mediaUrl(key: string): string {
   return convertFileSrc(name, "plmedia");
 }
 
-/** A file from disk (picked or dropped) into the store; errors are codes like "file-too-large". */
+/** A file from disk (picked or dropped) into the store; errors are codes like "file-missing". */
 export function importMedia(path: string): Promise<Imported> {
   return invoke<Imported>("media_import", { path });
 }

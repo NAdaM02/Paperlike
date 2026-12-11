@@ -13,7 +13,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::atomic;
 
-pub const APP_VERSION: &str = "1.3.29";
+pub const APP_VERSION: &str = "1.3.30";
 pub const NOTE_FORMAT: &str = "paperlike-note";
 /// Newest `version` this build understands; newer notes open read-only.
 pub const NOTE_VERSION: u32 = 1;
@@ -123,6 +123,29 @@ impl CanvasObject {
             CanvasObject::Group(o) => o.z,
             CanvasObject::Pdf(o) => o.z,
             CanvasObject::File(o) => o.z,
+        }
+    }
+
+    pub fn shift(&mut self, dx: f64, dy: f64) {
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        match self {
+            CanvasObject::Text(o) => { o.x += dx; o.y += dy; }
+            CanvasObject::Image(o) => { o.x += dx; o.y += dy; }
+            CanvasObject::Drawing(o) => { o.x += dx; o.y += dy; }
+            CanvasObject::Group(o) => {
+                o.x += dx;
+                o.y += dy;
+                if let Some(v) = o.extra.get_mut("marker_x").and_then(|v| v.as_f64()) {
+                    o.extra.insert("marker_x".into(), serde_json::json!(v + dx));
+                }
+                if let Some(v) = o.extra.get_mut("marker_y").and_then(|v| v.as_f64()) {
+                    o.extra.insert("marker_y".into(), serde_json::json!(v + dy));
+                }
+            }
+            CanvasObject::Pdf(o) => { o.x += dx; o.y += dy; }
+            CanvasObject::File(o) => { o.x += dx; o.y += dy; }
         }
     }
 
@@ -697,6 +720,72 @@ pub fn media_hash_name(bytes: &[u8], ext: &str) -> String {
     format!("media/{}{}", &hex[..16], if ext.starts_with('.') { ext.to_string() } else { format!(".{ext}") })
 }
 
+/// True for `.note` or `.notp` files (case-insensitive).
+pub fn is_note_path(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("note") || e.eq_ignore_ascii_case("notp"))
+}
+
+/// True for paged `.notp` files (case-insensitive).
+pub fn is_paged_path(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("notp"))
+}
+
+pub fn note_ext(p: &Path) -> &'static str {
+    if is_paged_path(p) { "notp" } else { "note" }
+}
+
+pub fn default_paged_marker(count: usize) -> serde_json::Value {
+    serde_json::json!({
+        "size": "A4",
+        "orientation": "portrait",
+        "count": count.max(1),
+        "gap": 48,
+    })
+}
+
+/// Keep the `paged` marker aligned with the file extension (extension is source of truth).
+pub fn sync_paged_marker(path: &Path, doc: &mut NoteDocument) {
+    if !is_paged_path(path) {
+        doc.canvas.extra.remove("paged");
+        return;
+    }
+    if !doc.canvas.extra.contains_key("paged") {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        for o in &doc.canvas.objects {
+            let (x, y, _, _) = o.bbox();
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+        }
+        let dx = if min_x.is_finite() && min_x < 0.0 { -min_x + 24.0 } else { 0.0 };
+        let dy = if min_y.is_finite() && min_y < 0.0 { -min_y + 24.0 } else { 0.0 };
+        if dx != 0.0 || dy != 0.0 {
+            for o in &mut doc.canvas.objects {
+                o.shift(dx, dy);
+            }
+        }
+        let max_y = doc
+            .canvas
+            .objects
+            .iter()
+            .map(|o| {
+                let (_, y, _, h) = o.bbox();
+                y + h
+            })
+            .fold(0.0_f64, f64::max);
+        let needed = if max_y > 1123.0 {
+            ((max_y + 48.0) / (1123.0 + 48.0)).ceil().max(1.0) as usize
+        } else {
+            1
+        };
+        doc.canvas.extra.insert("paged".into(), default_paged_marker(needed));
+    }
+}
+
 pub fn load_note(path: &Path) -> Result<NoteFile> {
     let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
     // Zero-byte placeholders (e.g. renamed empty .txt → .note in Explorer) become
@@ -730,19 +819,20 @@ pub fn load_note_bytes(bytes: &[u8]) -> Result<NoteFile> {
     let mut doc_json = String::new();
     let mut media = HashMap::new();
 
+    // Streaming paths (media::index_note + load_note_document) support arbitrarily large
+    // attachments; these ceilings guard only the full-in-memory ZIP loader against ZIP bombs / OOM.
+    const MAX_MEM_ENTRY: u64 = 512 * 1024 * 1024;
+    const MAX_MEM_TOTAL: u64 = 2 * 1024 * 1024 * 1024;
+    let mut total_media: u64 = 0;
+
     if zip.len() > 4_000 {
         bail!("note has too many entries");
     }
-    let mut total: u64 = 0;
     for i in 0..zip.len() {
-        let mut file = zip.by_index(i)?;
+        let file = zip.by_index(i)?;
         let name = file.name()?.to_string();
-        total = total.saturating_add(file.size());
-        if total > 400_000_000 {
-            bail!("note is too large");
-        }
         if name == "note.json" {
-            file.read_to_string(&mut doc_json)?;
+            file.take(32_000_001).read_to_string(&mut doc_json)?;
             if doc_json.len() > 32_000_000 {
                 bail!("note.json is too large");
             }
@@ -750,11 +840,15 @@ pub fn load_note_bytes(bytes: &[u8]) -> Result<NoteFile> {
             if name.contains("..") || Path::new(&name).is_absolute() {
                 bail!("invalid media path {name}");
             }
-            if file.size() > 120_000_000 {
-                bail!("media entry too large: {name}");
-            }
             let mut buf = Vec::new();
-            file.read_to_end(&mut buf)?;
+            file.take(MAX_MEM_ENTRY + 1).read_to_end(&mut buf)?;
+            if (buf.len() as u64) > MAX_MEM_ENTRY {
+                bail!("media entry {name} exceeds in-memory loader limit");
+            }
+            total_media = total_media.saturating_add(buf.len() as u64);
+            if total_media > MAX_MEM_TOTAL {
+                bail!("note media exceeds in-memory loader limit");
+            }
             media.insert(name, buf);
         }
     }
@@ -794,6 +888,7 @@ pub fn save_note(path: &Path, note: &mut NoteFile) -> Result<()> {
     note.doc.meta.modified = Utc::now();
     note.doc.meta.app_version = APP_VERSION.into();
     note.doc.format = NOTE_FORMAT.into();
+    sync_paged_marker(path, &mut note.doc);
 
     // GC unused media
     let used = used_media(&note.doc);
@@ -928,6 +1023,7 @@ fn save_note_locked(path: &Path, doc: &mut NoteDocument, expected: &HashSet<Stri
     doc.meta.modified = Utc::now();
     doc.meta.app_version = APP_VERSION.into();
     doc.format = NOTE_FORMAT.into();
+    sync_paged_marker(path, doc);
     let json = serde_json::to_string_pretty(doc)?;
     let mut keys: Vec<String> = used_media(doc).into_iter().collect();
     keys.sort();
@@ -1417,5 +1513,58 @@ mod tests {
         let p = std::env::temp_dir().join(format!("ow_bak_due_{}.note", uuid::Uuid::new_v4()));
         assert!(backup_due(&p));
         assert!(!backup_due(&p));
+    }
+
+    #[test]
+    fn note_paths_accept_notp_and_sync_paged_marker() {
+        assert!(is_note_path(Path::new("a/foo.note")));
+        assert!(is_note_path(Path::new("a/foo.NOTE")));
+        assert!(is_note_path(Path::new("a/foo.notp")));
+        assert!(is_note_path(Path::new("a/foo.NOTP")));
+        assert!(!is_note_path(Path::new("a/foo.pdf")));
+        assert!(is_paged_path(Path::new("a/foo.notp")));
+        assert!(!is_paged_path(Path::new("a/foo.note")));
+
+        let mut note = NoteFile::new_empty();
+        sync_paged_marker(Path::new("a/foo.notp"), &mut note.doc);
+        assert_eq!(note.doc.canvas.extra["paged"]["count"], 1);
+        sync_paged_marker(Path::new("a/foo.note"), &mut note.doc);
+        assert!(!note.doc.canvas.extra.contains_key("paged"));
+
+        // Negative coordinates shift into page bounds and compute enough pages.
+        note.doc.canvas.objects.push(CanvasObject::File(FileObject {
+            id: "f1".into(),
+            x: -100.0,
+            y: -50.0,
+            z: 1,
+            media: "media/a.bin".into(),
+            name: "a.bin".into(),
+            size: 10,
+            width: 200.0,
+            height: 60.0,
+            collapsed: false,
+            locked: false,
+            extra: Default::default(),
+        }));
+        note.doc.canvas.objects.push(CanvasObject::File(FileObject {
+            id: "f2".into(),
+            x: 10.0,
+            y: 1300.0,
+            z: 2,
+            media: "media/b.bin".into(),
+            name: "b.bin".into(),
+            size: 10,
+            width: 200.0,
+            height: 60.0,
+            collapsed: false,
+            locked: false,
+            extra: Default::default(),
+        }));
+        sync_paged_marker(Path::new("a/bar.notp"), &mut note.doc);
+        assert!(note.doc.canvas.extra["paged"]["count"].as_u64().unwrap() >= 2);
+        for o in &note.doc.canvas.objects {
+            let (x, y, _, _) = o.bbox();
+            assert!(x >= 0.0 && y >= 0.0, "expected non-negative bbox, got ({x}, {y})");
+        }
     }
 }

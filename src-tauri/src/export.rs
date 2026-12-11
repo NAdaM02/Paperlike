@@ -891,7 +891,19 @@ fn md_body_order(note: &NoteFile) -> Vec<MdBody<'_>> {
         }
         items.push(MdBody::Obj(o));
     }
-    sort_by_reading_order(&mut items, |it| it.bbox());
+    if let Some(pg) = parse_paged(note) {
+        items.sort_by(|a, b| {
+            let (ax, ay, _, ah) = a.bbox();
+            let (bx, by, _, bh) = b.bbox();
+            let ai = pg.nearest_page(ay + ah / 2.0);
+            let bi = pg.nearest_page(by + bh / 2.0);
+            ai.cmp(&bi)
+                .then_with(|| ay.total_cmp(&by))
+                .then_with(|| ax.total_cmp(&bx))
+        });
+    } else {
+        sort_by_reading_order(&mut items, |it| it.bbox());
+    }
     items
 }
 
@@ -1328,12 +1340,64 @@ const PAGE_W_DIP: f64 = 794.0;
 const PAGE_H_DIP: f64 = 1123.0;
 const MARGIN_DIP: f64 = 40.0;
 
-/// Export page size for one note: A4 portrait, or A4 landscape when the note asks
-/// for it (`canvas.page_orientation = "landscape"`, set from PDF Preview).
+/// Export page size for one note: A4 portrait or landscape (explicit, or chosen
+/// automatically when PDF slides make up most of the note).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Sheet {
     w: f64,
     h: f64,
+}
+
+fn auto_landscape(objects: &[CanvasObject]) -> bool {
+    let mut wide = 0.0_f64;
+    let mut all = 0.0_f64;
+    for obj in objects {
+        let CanvasObject::Pdf(pdf) = obj else { continue };
+        let w = pdf.page_width.max(1.0);
+        for i in 0..pdf.pages.len() {
+            let a = pdf.aspects.get(i).copied().filter(|x| x.is_finite() && *x > 0.0).unwrap_or(1.294);
+            let area = w * w * a;
+            all += area;
+            if a < 0.9 {
+                wide += area;
+            }
+        }
+    }
+    all > 0.0 && wide / all >= 0.6
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PagedMeta {
+    count: usize,
+    w: f64,
+    h: f64,
+    gap: f64,
+}
+
+impl PagedMeta {
+    fn nearest_page(self, y: f64) -> usize {
+        let stride = self.h + self.gap;
+        if stride <= 0.0 || self.count <= 1 {
+            return 0;
+        }
+        let idx = ((y + self.gap / 2.0) / stride).floor() as isize;
+        idx.clamp(0, self.count as isize - 1) as usize
+    }
+}
+
+fn parse_paged(note: &NoteFile) -> Option<PagedMeta> {
+    let obj = note.doc.canvas.extra.get("paged")?.as_object()?;
+    let count = obj.get("count").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
+    let landscape = obj.get("orientation").and_then(|v| v.as_str()) == Some("landscape");
+    let (def_w, def_h) = if landscape { (PAGE_H_DIP, PAGE_W_DIP) } else { (PAGE_W_DIP, PAGE_H_DIP) };
+    let w = obj.get("w").and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(def_w);
+    let h = obj.get("h").and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(def_h);
+    let gap = obj.get("gap").and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(48.0);
+    Some(PagedMeta { count, w, h, gap })
+}
+
+pub fn is_paged(note: &NoteFile) -> bool {
+    parse_paged(note).is_some()
 }
 
 impl Sheet {
@@ -1341,8 +1405,13 @@ impl Sheet {
     const LANDSCAPE: Sheet = Sheet { w: PAGE_H_DIP, h: PAGE_W_DIP };
 
     fn of(note: &NoteFile) -> Sheet {
+        if let Some(pg) = parse_paged(note) {
+            return Sheet { w: pg.w, h: pg.h };
+        }
         match note.doc.canvas.extra.get("page_orientation").and_then(|v| v.as_str()) {
             Some("landscape") => Sheet::LANDSCAPE,
+            Some("portrait") => Sheet::PORTRAIT,
+            _ if auto_landscape(&note.doc.canvas.objects) => Sheet::LANDSCAPE,
             _ => Sheet::PORTRAIT,
         }
     }
@@ -1975,8 +2044,9 @@ pub fn export_pdf(
         .iter()
         .map(|(note, title, header)| {
             let sheet = Sheet::of(note);
-            let header_text = header.as_deref().or(Some(*title));
-            let with_title = header_text.is_some_and(|h: &str| !h.is_empty());
+            let paged = is_paged(note);
+            let header_text = if paged { None } else { header.as_deref().or(Some(*title)) };
+            let with_title = !paged && header_text.is_some_and(|h: &str| !h.is_empty());
             NotePages {
                 note,
                 header: header_text,
@@ -2023,14 +2093,15 @@ pub fn export_pdf(
             } else {
                 0.0
             };
+            let paged = is_paged(layout.note);
             let mut layer = Layer::new(Some(multiply.clone())).sized(layout.sheet);
             let map = Mapper {
                 bx: spec.origin_x,
                 page_top,
                 scale: spec.scale,
                 page_h: layout.sheet.h,
-                content_offset_x: spec.off_x,
-                content_offset_y: title_offset + spec.off_y,
+                content_offset_x: if paged { -MARGIN_DIP + spec.off_x } else { spec.off_x },
+                content_offset_y: if paged { -MARGIN_DIP + spec.off_y } else { title_offset + spec.off_y },
             };
             let scale = spec.scale;
             if spec.clip {
@@ -3152,6 +3223,26 @@ struct PageFilter {
 /// Pages of a note. Pages of a main PDF (see `pdf_pages_layout`) get an export page each;
 /// everything else is cut top to bottom at the page width.
 fn note_pages(note: &NoteFile, sheet: Sheet, with_title: bool) -> Vec<PageSpec> {
+    if let Some(pg) = parse_paged(note) {
+        let stride = pg.h + pg.gap;
+        return (0..pg.count)
+            .map(|i| {
+                let top = i as f64 * stride;
+                PageSpec {
+                    origin_x: 0.0,
+                    left: 0.0,
+                    top,
+                    right: pg.w,
+                    bottom: top + pg.h,
+                    scale: 1.0,
+                    off_x: 0.0,
+                    off_y: 0.0,
+                    clip: true,
+                    only: None,
+                }
+            })
+            .collect();
+    }
     if let Some(pages) = pdf_pages_layout(note, sheet, with_title) {
         return pages;
     }
@@ -3640,12 +3731,7 @@ mod tests {
         }
     }
 
-    fn slides_note(landscape: bool) -> NoteFile {
-        pdf_note(landscape, 0.5625)
-    }
-
-    /// Five PDF pages of one aspect (height / width), 900 wide, stacked.
-    fn pdf_note(landscape: bool, aspect: f64) -> NoteFile {
+    fn pdf_note_orient(orientation: Option<&str>, aspect: f64) -> NoteFile {
         let pdf: CanvasObject = serde_json::from_value(serde_json::json!({
             "type": "pdf", "id": "p1", "x": 0.0, "y": 0.0, "z": 1, "media": "m.pdf",
             "pages": [1, 2, 3, 4, 5], "aspects": vec![aspect; 5],
@@ -3653,10 +3739,19 @@ mod tests {
         }))
         .unwrap();
         let mut note = note_with(vec![pdf], HashMap::new());
-        if landscape {
-            note.doc.canvas.extra.insert("page_orientation".into(), "landscape".into());
+        if let Some(o) = orientation {
+            note.doc.canvas.extra.insert("page_orientation".into(), o.into());
         }
         note
+    }
+
+    fn slides_note(landscape: bool) -> NoteFile {
+        pdf_note(landscape, 0.5625)
+    }
+
+    /// Five PDF pages of one aspect (height / width), 900 wide, stacked.
+    fn pdf_note(landscape: bool, aspect: f64) -> NoteFile {
+        pdf_note_orient(landscape.then_some("landscape"), aspect)
     }
 
     /// Every cut lands on a slide top, so no slide is split across pages.
@@ -3736,8 +3831,33 @@ mod tests {
 
     #[test]
     fn portrait_sheet_never_splits_a_slide() {
-        let note = slides_note(false);
+        let note = pdf_note_orient(Some("portrait"), 0.5625);
         assert!(cuts_on_slide_tops(&note));
+    }
+
+    #[test]
+    fn auto_landscape_prefers_slides_unless_overridden() {
+        assert_eq!(Sheet::of(&pdf_note_orient(None, 0.5625)), Sheet::LANDSCAPE);
+        assert_eq!(Sheet::of(&pdf_note_orient(None, 1.414)), Sheet::PORTRAIT);
+        assert_eq!(Sheet::of(&pdf_note_orient(Some("portrait"), 0.5625)), Sheet::PORTRAIT);
+        // 60% wide area (3 * 100^2 * 0.5 = 15_000) vs 40% tall (1 * 100^2 * 1.0 = 10_000) -> landscape.
+        let mixed_60 = note_with(
+            vec![
+                pdf_obj("w", 0.0, 0.0, 100.0, &[0.5, 0.5, 0.5]),
+                pdf_obj("t", 0.0, 500.0, 100.0, &[1.0]),
+            ],
+            HashMap::new(),
+        );
+        assert_eq!(Sheet::of(&mixed_60), Sheet::LANDSCAPE);
+        // Under 60% wide area -> portrait.
+        let mixed_50 = note_with(
+            vec![
+                pdf_obj("w", 0.0, 0.0, 100.0, &[0.5, 0.5]),
+                pdf_obj("t", 0.0, 500.0, 100.0, &[1.0]),
+            ],
+            HashMap::new(),
+        );
+        assert_eq!(Sheet::of(&mixed_50), Sheet::PORTRAIT);
     }
 
     fn stroke_obj(id: &str, pts: &[[f64; 2]]) -> CanvasObject {
@@ -3813,8 +3933,8 @@ mod tests {
 
     #[test]
     fn ink_past_a_pdf_page_edge_is_kept_and_the_page_shrinks() {
-        for landscape in [false, true] {
-            let mut note = pdf_note(landscape, 0.5625);
+        for orient in ["portrait", "landscape"] {
+            let mut note = pdf_note_orient(Some(orient), 0.5625);
             // Brackets drawn just outside the first slide, left and right.
             note.doc.canvas.objects.push(stroke_obj("l", &[[-25.0, 100.0], [-35.0, 100.0], [-35.0, 300.0], [-25.0, 300.0]]));
             note.doc.canvas.objects.push(stroke_obj("r", &[[925.0, 100.0], [935.0, 100.0], [935.0, 300.0], [925.0, 300.0]]));
@@ -3844,14 +3964,15 @@ mod tests {
             objects.push(stroke_obj(&format!("w{i}"), &[[0.0, y], [300.0, y + 10.0], [700.0, y]]));
         }
         // A small two-page PDF placed among the notes.
-        objects.push(pdf_obj("small", 380.0, 500.0, 300.0, &[1.4142, 1.4142]));
+        let a4 = std::f64::consts::SQRT_2;
+        objects.push(pdf_obj("small", 380.0, 500.0, 300.0, &[a4, a4]));
         let note = note_with(objects, HashMap::new());
         let pages = compute_pages(&note);
         assert!(pages.len() >= 2);
         assert!(pages.iter().all(|p| !p.clip && p.ids.is_none()), "regular flow: {pages:?}");
         // No page of the small PDF is sliced by a cut.
         let tops: Vec<f64> = pages.iter().map(|p| p.y).collect();
-        for (y, h) in [(500.0, 300.0 * 1.4142), (500.0 + 300.0 * 1.4142 + 14.0, 300.0 * 1.4142)] {
+        for (y, h) in [(500.0, 300.0 * a4), (500.0 + 300.0 * a4 + 14.0, 300.0 * a4)] {
             assert!(!tops.iter().any(|t| *t > y + 1.0 && *t < y + h - 1.0), "cut inside the PDF page at {y}: {tops:?}");
         }
     }
@@ -3864,7 +3985,7 @@ mod tests {
             pdf_obj("a", 0.0, 0.0, 900.0, &[0.5625, 0.5625]),
             // Notes between the two PDFs, clear of both.
             stroke_obj("mid", &[[50.0, a_bottom + 150.0], [800.0, a_bottom + 200.0]]),
-            pdf_obj("b", 0.0, a_bottom + 400.0, 900.0, &[1.4142, 1.4142]),
+            pdf_obj("b", 0.0, a_bottom + 400.0, 900.0, &[std::f64::consts::SQRT_2, std::f64::consts::SQRT_2]),
             // Ink on B's first page.
             stroke_obj("onb", &[[100.0, a_bottom + 500.0], [400.0, a_bottom + 520.0]]),
         ];
@@ -3889,7 +4010,7 @@ mod tests {
         let sheet = Sheet::PORTRAIT;
         // Slides (16:9) are limited by the width, tall pages (1:2) by the height.
         for (aspect, width_limited) in [(0.5625, true), (2.0, false)] {
-            let note = pdf_note(false, aspect);
+            let note = pdf_note_orient(Some("portrait"), aspect);
             let pages = compute_pages(&note);
             assert_eq!(pages.len(), 5, "aspect {aspect}");
             assert!(cuts_on_slide_tops(&note));
@@ -4685,5 +4806,41 @@ mod tests {
             assert_eq!(d.x, src.x);
             assert_eq!(d.y, src.y);
         }
+    }
+
+    #[test]
+    fn paged_note_compute_pages_returns_exact_page_rects() {
+        let mut note = note_with(Vec::new(), HashMap::new());
+        note.doc.canvas.extra.insert(
+            "paged".into(),
+            serde_json::json!({ "count": 3, "w": 794, "h": 1123, "gap": 48 }),
+        );
+        let pages = compute_pages(&note);
+        assert_eq!(pages.len(), 3);
+        for (i, p) in pages.iter().enumerate() {
+            assert!(p.clip);
+            assert!((p.scale - 1.0).abs() < 1e-6);
+            assert_eq!(p.x, 0.0);
+            assert!((p.y - (i as f64) * (1123.0 + 48.0)).abs() < 1e-6);
+            assert_eq!(p.w, 794.0);
+            assert_eq!(p.h, 1123.0);
+        }
+    }
+
+    #[test]
+    fn landscape_paged_note_exports_in_landscape() {
+        let mut note = note_with(Vec::new(), HashMap::new());
+        note.doc.canvas.extra.insert(
+            "paged".into(),
+            serde_json::json!({ "size": "A4", "orientation": "landscape", "count": 2, "gap": 48 }),
+        );
+        let sheet = Sheet::of(&note);
+        assert_eq!(sheet.w, PAGE_H_DIP);
+        assert_eq!(sheet.h, PAGE_W_DIP);
+        let pages = compute_pages(&note);
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].w, PAGE_H_DIP);
+        assert_eq!(pages[0].h, PAGE_W_DIP);
+        assert!((pages[1].y - (PAGE_W_DIP + 48.0)).abs() < 1e-6);
     }
 }

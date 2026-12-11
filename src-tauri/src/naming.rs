@@ -50,35 +50,45 @@ pub fn display_title(filename_stem: &str) -> String {
     }
 }
 
-/// Allocate `Untitled.note`, `Untitled 2.note`, … in `dir`.
-pub fn next_untitled_path(dir: &Path) -> std::path::PathBuf {
-    let first = dir.join("Untitled.note");
+/// Allocate `Untitled.<ext>`, `Untitled 2.<ext>`, … in `dir`.
+pub fn next_untitled_path_ext(dir: &Path, ext: &str) -> std::path::PathBuf {
+    let first = dir.join(format!("Untitled.{ext}"));
     if !first.exists() {
         return first;
     }
     for i in 2..10_000 {
-        let p = dir.join(format!("Untitled {i}.note"));
+        let p = dir.join(format!("Untitled {i}.{ext}"));
         if !p.exists() {
             return p;
         }
     }
-    dir.join(format!("Untitled {}.note", uuid::Uuid::new_v4()))
+    dir.join(format!("Untitled {}.{ext}", uuid::Uuid::new_v4()))
+}
+
+/// Allocate `Untitled.note`, `Untitled 2.note`, … in `dir`.
+pub fn next_untitled_path(dir: &Path) -> std::path::PathBuf {
+    next_untitled_path_ext(dir, "note")
+}
+
+/// Ensure unique filename in dir for a desired stem and extension.
+pub fn unique_note_path_ext(dir: &Path, desired_stem: &str, ext: &str) -> std::path::PathBuf {
+    let stem = sanitize_title(desired_stem);
+    let first = dir.join(format!("{stem}.{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    for i in 2..10_000 {
+        let p = dir.join(format!("{stem} ({i}).{ext}"));
+        if !p.exists() {
+            return p;
+        }
+    }
+    dir.join(format!("{stem}-{}.{ext}", uuid::Uuid::new_v4()))
 }
 
 /// Ensure unique filename in dir for a desired stem (without .note).
 pub fn unique_note_path(dir: &Path, desired_stem: &str) -> std::path::PathBuf {
-    let stem = sanitize_title(desired_stem);
-    let first = dir.join(format!("{stem}.note"));
-    if !first.exists() {
-        return first;
-    }
-    for i in 2..10_000 {
-        let p = dir.join(format!("{stem} ({i}).note"));
-        if !p.exists() {
-            return p;
-        }
-    }
-    dir.join(format!("{stem}-{}.note", uuid::Uuid::new_v4()))
+    unique_note_path_ext(dir, desired_stem, "note")
 }
 
 pub fn prefix_today(title: &str, format: Option<&str>) -> String {

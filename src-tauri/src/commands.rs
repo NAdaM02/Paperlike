@@ -79,7 +79,12 @@ pub struct HomeTile {
 pub fn get_home_tiles(state: State<AppState>) -> Result<Vec<HomeTile>, String> {
     state.paths.ensure().map_err(err_str)?;
     let home = state::load_home(&state.paths).map_err(err_str)?;
-    Ok(home.items.iter().map(item_to_tile).collect())
+    Ok(home
+        .items
+        .iter()
+        .filter(|it| !matches!(it, HomeItem::Note { path } if state::is_scratch(Path::new(path))))
+        .map(item_to_tile)
+        .collect())
 }
 
 fn item_to_tile(it: &HomeItem) -> HomeTile {
@@ -175,7 +180,7 @@ pub(crate) fn add_paths_to_home(
             if notebook::is_notebook(&p) {
                 place_with_folder_mates(&mut home.items, HomeItem::Notebook { path });
             }
-        } else if p.extension().and_then(|e| e.to_str()) == Some("note") {
+        } else if note::is_note_path(&p) && !state::is_scratch(&p) {
             place_with_folder_mates(&mut home.items, HomeItem::Note { path });
         }
     }
@@ -341,6 +346,9 @@ fn modified_ms(meta: &std::fs::Metadata) -> i64 {
 }
 
 pub(crate) fn recent_notes(path: &Path, max: usize) -> Vec<RecentNote> {
+    if state::is_scratch(path) {
+        return Vec::new();
+    }
     let note = |p: &Path, meta: &std::fs::Metadata| RecentNote {
         path: p.to_string_lossy().to_string(),
         title: p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
@@ -353,7 +361,7 @@ pub(crate) fn recent_notes(path: &Path, max: usize) -> Vec<RecentNote> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("note"))
+        .filter(|e| note::is_note_path(&e.path()) && !state::is_scratch(&e.path()))
         .filter_map(|e| e.metadata().ok().map(|m| note(&e.path(), &m)))
         .collect();
     out.sort_by_key(|n| std::cmp::Reverse(n.modified));
@@ -413,7 +421,7 @@ pub fn classify_paths(paths: Vec<String>) -> Vec<PathInfo> {
                 } else {
                     "folder"
                 }
-            } else if pb.extension().and_then(|e| e.to_str()) == Some("note") {
+            } else if note::is_note_path(&pb) {
                 "note"
             } else if pb.exists() {
                 "other"
@@ -598,9 +606,10 @@ fn gate_edit() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn create_note(notebook_path: String) -> Result<NoteListItem, String> {
+pub fn create_note(notebook_path: String, paged: Option<bool>) -> Result<NoteListItem, String> {
     gate_edit()?;
-    let item = notebook::create_note_in_notebook(Path::new(&notebook_path)).map_err(err_str)?;
+    let item = notebook::create_note_in_notebook_kind(Path::new(&notebook_path), paged.unwrap_or(false))
+        .map_err(err_str)?;
     crate::gitsync::note_saved(&item.path);
     Ok(item)
 }
@@ -666,6 +675,9 @@ pub struct NotePayload {
     /// Objects of kinds this version cannot show; they ride along and are saved back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unknown_objects: Vec<serde_json::Value>,
+    /// True when this note lives in the throwaway scratch folder.
+    #[serde(default)]
+    pub scratch: bool,
 }
 
 /// Opens a note without reading its media: only `note.json` and the ZIP's directory.
@@ -685,6 +697,7 @@ fn load_note_payload(path: String) -> Result<NotePayload, String> {
     let indexed = media::index_note(p).map_err(|e| format!("{e:#}"))?;
     let mut doc = note::load_note_document(p).map_err(|e| format!("{e:#}"))?;
     note::rename_media(&mut doc, &indexed.renames);
+    note::sync_paged_marker(p, &mut doc);
     let unknown_objects = std::mem::take(&mut doc.canvas.unknown_objects);
     let read_only = doc.version > note::NOTE_VERSION;
     let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -694,6 +707,7 @@ fn load_note_payload(path: String) -> Result<NotePayload, String> {
         empty_named: naming::is_empty_named(&stem),
         created: note::ts_rfc3339(doc.meta.created),
         modified: note::ts_rfc3339(doc.meta.modified),
+        scratch: state::is_scratch(p),
         path,
         doc,
         media: indexed.media,
@@ -1081,12 +1095,16 @@ pub fn save_window_state(state: State<AppState>, window: WindowState) -> Result<
     state::save_ui_state(&state.paths, &ui).map_err(err_str)
 }
 
-fn recovery_file(state: &AppState, note_path: &str) -> PathBuf {
+fn recovery_path_for(paths: &AppPaths, note_path: &str) -> PathBuf {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(note_path.as_bytes());
     let key = crate::atomic::hex(&h.finalize())[..16].to_string();
-    state.paths.recovery.join(format!("{key}.json"))
+    paths.recovery.join(format!("{key}.json"))
+}
+
+fn recovery_file(state: &AppState, note_path: &str) -> PathBuf {
+    recovery_path_for(&state.paths, note_path)
 }
 
 /// The unsaved note, with its media by key (staged files stay until it is saved or dropped).
@@ -1199,15 +1217,7 @@ pub fn recover_note(state: State<AppState>, key: String) -> Result<Recovered, St
     } else {
         let dir = notes_folder().join("Recovered");
         std::fs::create_dir_all(&dir).map_err(err_str)?;
-        let name = original.file_name().map(|n| n.to_owned()).unwrap_or_else(|| "Recovered.note".into());
-        let mut dest = dir.join(&name);
-        let mut i = 2;
-        while dest.exists() {
-            let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            dest = dir.join(format!("{stem} ({i}).note"));
-            i += 1;
-        }
-        dest
+        recovery_dest_in(&original, &dir)
     };
     payload.path = dest.to_string_lossy().to_string();
     payload.read_only = false;
@@ -1226,6 +1236,19 @@ pub fn discard_recovery(state: State<AppState>, key: String) -> Result<(), Strin
     Ok(())
 }
 
+fn recovery_dest_in(original: &Path, dir: &Path) -> PathBuf {
+    let name = original.file_name().map(|n| n.to_owned()).unwrap_or_else(|| "Recovered.note".into());
+    let ext = note::note_ext(original);
+    let mut dest = dir.join(&name);
+    let mut i = 2;
+    while dest.exists() {
+        let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        dest = dir.join(format!("{stem} ({i}).{ext}"));
+        i += 1;
+    }
+    dest
+}
+
 fn notes_folder() -> PathBuf {
     if let Ok(home) = std::env::var("USERPROFILE") {
         return PathBuf::from(home).join("Documents").join("Paperlike");
@@ -1235,12 +1258,16 @@ fn notes_folder() -> PathBuf {
 
 /// A standalone empty note in Documents\\Paperlike, pinned on Home.
 #[tauri::command]
-pub fn create_blank_note(state: State<AppState>) -> Result<String, String> {
+pub fn create_blank_note(state: State<AppState>, paged: Option<bool>) -> Result<String, String> {
     gate_edit()?;
+    let paged = paged.unwrap_or(false);
     let dir = notes_folder();
     std::fs::create_dir_all(&dir).map_err(err_str)?;
-    let path = naming::next_untitled_path(&dir);
+    let path = naming::next_untitled_path_ext(&dir, if paged { "notp" } else { "note" });
     let mut note = NoteFile::new_empty();
+    if paged {
+        note.doc.canvas.extra.insert("paged".into(), note::default_paged_marker(1));
+    }
     note::save_note(&path, &mut note).map_err(err_str)?;
     let path_str = path.to_string_lossy().to_string();
     let mut home = state::load_home(&state.paths).map_err(err_str)?;
@@ -1251,6 +1278,123 @@ pub fn create_blank_note(state: State<AppState>) -> Result<String, String> {
         state::save_home(&state.paths, &home).map_err(err_str)?;
     }
     Ok(path_str)
+}
+
+/// Convert a note between free (`.note`) and paged (`.notp`).
+#[tauri::command]
+pub fn convert_note_kind(state: State<AppState>, path: String, paged: bool) -> Result<String, String> {
+    gate_edit()?;
+    let src = PathBuf::from(&path);
+    if !src.is_file() {
+        return Err("Note file not found.".into());
+    }
+    if note::is_paged_path(&src) == paged {
+        return Ok(path);
+    }
+    let dir = src.parent().ok_or_else(|| "no parent".to_string())?;
+    let stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Untitled".into());
+    let ext = if paged { "notp" } else { "note" };
+    let dest = if naming::is_empty_named(&stem) {
+        naming::next_untitled_path_ext(dir, ext)
+    } else {
+        naming::unique_note_path_ext(dir, &stem, ext)
+    };
+    let indexed = media::index_note(&src).map_err(|e| format!("{e:#}"))?;
+    let mut doc = note::load_note_document(&src).map_err(|e| format!("{e:#}"))?;
+    note::rename_media(&mut doc, &indexed.renames);
+    note::sync_paged_marker(&dest, &mut doc);
+    let expected: std::collections::HashSet<String> = indexed.media.into_keys().collect();
+    note::save_note_streaming(&dest, &mut doc, &expected).map_err(|e| format!("{e:#}"))?;
+    std::fs::remove_file(&src).map_err(err_str)?;
+    media::reindex(&dest);
+    let _ = std::fs::remove_file(recovery_path_for(&state.paths, &path));
+    let dest_str = dest.to_string_lossy().to_string();
+    if let Ok(mut home) = state::load_home(&state.paths) {
+        if rewrite_home_path(&mut home.items, &path, &dest_str) {
+            let _ = state::save_home(&state.paths, &home);
+        }
+    }
+    crate::gitsync::note_renamed(&path, &dest_str);
+    Ok(dest_str)
+}
+
+fn create_scratch_in(dir: &Path) -> Result<String, String> {
+    std::fs::create_dir_all(dir).map_err(err_str)?;
+    let path = naming::next_untitled_path(dir);
+    let mut note = NoteFile::new_empty();
+    note::save_note(&path, &mut note).map_err(err_str)?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// A throwaway note in `%LOCALAPPDATA%\Paperlike\cache\scratch`; wiped on exit.
+#[tauri::command]
+pub fn create_scratch_note() -> Result<String, String> {
+    gate_edit()?;
+    create_scratch_in(&state::scratch_dir())
+}
+
+fn move_scratch_to(
+    app_paths: &AppPaths,
+    path: &str,
+    dest_dir: Option<&str>,
+    default_dir: &Path,
+) -> Result<String, String> {
+    let src = Path::new(path);
+    if !src.is_file() {
+        return Err("That quick note is no longer there.".into());
+    }
+    let dir = dest_dir
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_dir.to_path_buf());
+    std::fs::create_dir_all(&dir).map_err(err_str)?;
+    let stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Untitled".into());
+    let ext = note::note_ext(src);
+    let dest = if naming::is_empty_named(&stem) {
+        naming::next_untitled_path_ext(&dir, ext)
+    } else {
+        naming::unique_note_path_ext(&dir, &stem, ext)
+    };
+    if std::fs::rename(src, &dest).is_err() {
+        std::fs::copy(src, &dest).map_err(err_str)?;
+        let _ = std::fs::remove_file(src);
+    }
+    media::reindex(&dest);
+    let _ = std::fs::remove_file(recovery_path_for(app_paths, path));
+    let dest_str = dest.to_string_lossy().to_string();
+    if dest_dir.filter(|s| !s.trim().is_empty()).is_none() {
+        let mut home = state::load_home(app_paths).map_err(err_str)?;
+        if !notebook::home_paths_flat(&home.items).contains(&dest_str) {
+            home.items.push(HomeItem::Note { path: dest_str.clone() });
+            state::save_home(app_paths, &home).map_err(err_str)?;
+        }
+    }
+    crate::gitsync::note_saved(&dest_str);
+    Ok(dest_str)
+}
+
+/// Move a scratch note into Notes (and pin to Home) or into a chosen notebook folder.
+#[tauri::command]
+pub fn keep_scratch_note(state: State<AppState>, path: String, dest_dir: Option<String>) -> Result<String, String> {
+    gate_edit()?;
+    move_scratch_to(&state.paths, &path, dest_dir.as_deref(), &notes_folder())
+}
+
+/// Silently remove a scratch note (only acts on files inside `scratch_dir`).
+#[tauri::command]
+pub fn discard_scratch_note(state: State<AppState>, path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    if state::is_scratch(p) {
+        let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_file(recovery_file(&state, &path));
+    }
+    Ok(())
 }
 
 /// Chat files from the last week stay; older ones, and the folder older builds used
@@ -1750,11 +1894,7 @@ fn saved_note_path(raw: &str) -> Result<PathBuf, String> {
         return Err(NOT_SAVED.into());
     }
     let path = PathBuf::from(raw);
-    let note_ext = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("note"));
-    if !note_ext || !path.is_file() {
+    if !note::is_note_path(&path) || !path.is_file() {
         return Err(NOT_SAVED.into());
     }
     Ok(path)
@@ -3528,6 +3668,44 @@ mod tests {
         assert!(matches!(pending_note_action("0.1.20", "0.1.20"), super::PendingNote::Show));
         assert!(matches!(pending_note_action("v0.1.20", "0.1.20"), super::PendingNote::Show));
         assert!(matches!(pending_note_action("0.1.21", "0.1.20"), super::PendingNote::Drop));
+    }
+
+    #[test]
+    fn scratch_notes_stay_out_of_home_and_recent_until_kept() {
+        use std::path::Path;
+        let base = std::env::temp_dir().join(format!("pl-scratch-test-{}", uuid::Uuid::new_v4()));
+        let paths = crate::state::AppPaths::from_root(base.join("app"));
+        paths.ensure().unwrap();
+        let notes = base.join("Notes");
+
+        // Keep test files inside temp dir (never write to the live user scratch dir).
+        let sdir = base.join("scratch");
+        let spath = super::create_scratch_in(&sdir).unwrap();
+        assert!(Path::new(&spath).is_file());
+        assert!(crate::state::is_scratch(&crate::state::scratch_dir().join("probe.note")));
+        assert!(!crate::state::is_scratch(Path::new(&spath)));
+        assert!(crate::state::load_home(&paths).unwrap().items.is_empty());
+
+        let kept = super::move_scratch_to(&paths, &spath, None, &notes).unwrap();
+        assert!(!Path::new(&spath).exists());
+        assert!(Path::new(&kept).is_file());
+        assert!(crate::notebook::home_paths_flat(&crate::state::load_home(&paths).unwrap().items).contains(&kept));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recovery_keeps_notp_extension() {
+        use std::path::Path;
+        let dir = std::env::temp_dir().join(format!("pl-rec-notp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let orig = Path::new("Z:\\Missing\\Lecture 1.notp");
+        let first = super::recovery_dest_in(orig, &dir);
+        assert!(first.to_string_lossy().ends_with("Lecture 1.notp"));
+        std::fs::write(&first, b"busy").unwrap();
+        let second = super::recovery_dest_in(orig, &dir);
+        assert!(second.to_string_lossy().ends_with("Lecture 1 (2).notp"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

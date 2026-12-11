@@ -249,7 +249,7 @@ impl Repo {
                     name: name.clone(),
                     mine: when("HEAD"),
                     theirs: when("MERGE_HEAD"),
-                    is_note: name.to_lowercase().ends_with(".note"),
+                    is_note: crate::note::is_note_path(Path::new(name)),
                 }
             })
             .collect()
@@ -339,6 +339,7 @@ fn with_ignore_block(existing: &str) -> Option<String> {
 
 // The PDF copies are made again on every device, so two versions of one never need a choice.
 const ATTR_LINES: &str = "*.note merge=paperlike
+*.notp merge=paperlike
 _PDF/** merge=ours";
 
 fn with_managed_block(existing: &str, lines: &str) -> Option<String> {
@@ -607,6 +608,9 @@ fn warn_if_big(path: &str) {
 
 /// A note was written by the app.
 pub fn note_saved(path: &str) {
+    if crate::state::is_scratch(Path::new(path)) {
+        return;
+    }
     warn_if_big(path);
     let k = key(path);
     let closed = match tracker().lock() {
@@ -623,6 +627,12 @@ pub fn note_saved(path: &str) {
 }
 
 pub fn note_renamed(old: &str, new: &str) {
+    if crate::state::is_scratch(Path::new(old)) {
+        if !crate::state::is_scratch(Path::new(new)) {
+            note_saved(new);
+        }
+        return;
+    }
     // The old name's PDF copy goes now; the new name's copy is made when it next closes.
     if let (Ok(s), Some(dir)) = (state::load_settings(&AppPaths::resolve()), folder()) {
         if s.pdf_copies && inside(old, &dir) {
@@ -637,6 +647,9 @@ pub fn note_renamed(old: &str, new: &str) {
 
 /// A deleted note cannot be reopened, so its wait starts now.
 pub fn note_deleted(path: &str) {
+    if crate::state::is_scratch(Path::new(path)) {
+        return;
+    }
     if let Ok(mut t) = tracker().lock() {
         t.edited.insert(key(path));
         t.open.remove(&key(path));
@@ -1084,5 +1097,12 @@ mod tests {
         assert_eq!(network_fail(&out("fatal: unable to access 'https://github.com/x/': Could not resolve host: github.com")).code, "offline");
         assert_eq!(network_fail(&out("fatal: Authentication failed for 'https://github.com/x/'")).code, "auth");
         assert_eq!(network_fail(&out(" ! [rejected] main -> main (fetch first)")).code, "rejected");
+    }
+
+    #[test]
+    fn gitattributes_and_conflict_checks_cover_notp() {
+        assert!(ATTR_LINES.contains("*.notp merge=paperlike"));
+        assert!(crate::note::is_note_path(Path::new("Math/Week 1.notp")));
+        assert!(crate::note::is_note_path(Path::new("Math/Week 1.NOTP")));
     }
 }
