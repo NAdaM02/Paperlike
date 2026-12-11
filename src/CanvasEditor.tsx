@@ -84,7 +84,6 @@ import {
   pagedOf,
   pageRect,
   pagesBounds,
-  pagesClipPath,
   pageSize,
   type Paged,
 } from "./paged";
@@ -645,7 +644,19 @@ export function CanvasEditor({
   const [shiftHeld, setShiftHeld] = useState(false);
   const shiftRef = useRef(false);
   const [hoverLocked, setHoverLocked] = useState<string | null>(null);
+  const hoverLockedRef = useRef<string | null>(null);
   const [hoverBlocked, setHoverBlocked] = useState(false);
+  const hoverBlockedRef = useRef(false);
+  const setHoverLockedIfChanged = (next: string | null) => {
+    if (hoverLockedRef.current === next) return;
+    hoverLockedRef.current = next;
+    setHoverLocked(next);
+  };
+  const setHoverBlockedIfChanged = (next: boolean) => {
+    if (hoverBlockedRef.current === next) return;
+    hoverBlockedRef.current = next;
+    setHoverBlocked(next);
+  };
   const [pageConfirm, setPageConfirm] = useState<ConfirmState>(null);
   /** Last piece dropped out of each joined PDF this session, so the next drop lands below it. */
   const lastDrop = useRef<Map<string, { x: number; y: number; w: number; h: number }>>(new Map());
@@ -712,12 +723,6 @@ export function CanvasEditor({
   const paged = pagedOf(note.doc.canvas);
   const pagedRef = useRef<Paged | null>(paged);
   pagedRef.current = paged;
-  const pagedClipStyle = useMemo(() => {
-    if (!paged) return undefined;
-    const b = pagesBounds(paged);
-    return { width: b.w, height: b.h, clipPath: `path('${pagesClipPath(paged)}')` };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on paged geometry fields
-  }, [paged?.count, paged?.orientation, paged?.gap]);
   const didInitPagedCam = useRef(false);
   const camRef = useRef(cam);
   const camCullKey = useRef("");
@@ -751,16 +756,15 @@ export function CanvasEditor({
   const paintCam = (c: Camera) => {
     camRef.current = c;
     const world = worldRef.current;
-    if (world) {
-      world.style.transform = `translate(${c.x}px, ${c.y}px) scale(${c.z})`;
-      world.style.setProperty("--inv-z", String(1 / Math.max(1, c.z)));
-    }
+    if (world) world.style.transform = `translate(${c.x}px, ${c.y}px) scale(${c.z})`;
     const wrap = wrapRef.current;
     if (wrap) {
       if (pagedRef.current) {
-        wrap.style.backgroundImage = "";
-        wrap.style.backgroundSize = "";
-        wrap.style.backgroundPosition = "";
+        if (wrap.style.backgroundImage) {
+          wrap.style.backgroundImage = "";
+          wrap.style.backgroundSize = "";
+          wrap.style.backgroundPosition = "";
+        }
       } else {
         const bg = paperBackground(paperRef.current, c);
         wrap.style.backgroundImage = typeof bg.backgroundImage === "string" ? bg.backgroundImage : "";
@@ -2323,7 +2327,7 @@ export function CanvasEditor({
         sx: pt.x,
         sy: pt.y,
         hl,
-        groupId: groupAtPoint(objects, pt.x, pt.y, boxOf),
+        groupId: groupAtPoint(objectsRef.current, pt.x, pt.y, boxOf),
         pen: penOn && tool !== "smart",
         pointerId: e.pointerId,
         ...(hl ? { opacity: hlOpacity } : {}),
@@ -2365,7 +2369,7 @@ export function CanvasEditor({
         sy: pt.y,
         cx: pt.x,
         cy: pt.y,
-        groupId: groupAtPoint(objects, pt.x, pt.y, boxOf),
+        groupId: groupAtPoint(objectsRef.current, pt.x, pt.y, boxOf),
       };
       forceRender((n) => n + 1);
       return;
@@ -2381,7 +2385,7 @@ export function CanvasEditor({
         sy: pt.y,
         cx: pt.x,
         cy: pt.y,
-        groupId: groupAtPoint(objects, pt.x, pt.y, boxOf),
+        groupId: groupAtPoint(objectsRef.current, pt.x, pt.y, boxOf),
         ...(free ? { free: true, pts: [[pt.x, pt.y] as [number, number]] } : {}),
       };
       forceRender((n) => n + 1);
@@ -2787,11 +2791,12 @@ export function CanvasEditor({
           blocked = true;
         }
       }
-      setHoverLocked((cur) => (cur === hit ? cur : hit));
-      setHoverBlocked((cur) => (cur === blocked ? cur : blocked));
+      setHoverLockedIfChanged(hit);
+      setHoverBlockedIfChanged(blocked);
       return;
     }
-    setHoverBlocked(false);    if (d.mode === "pan") {
+    if (hoverBlockedRef.current) setHoverBlockedIfChanged(false);
+    if (d.mode === "pan") {
       const dx = e.clientX - d.sx;
       const dy = e.clientY - d.sy;
       d.moved += Math.hypot(dx, dy);
@@ -4424,8 +4429,8 @@ export function CanvasEditor({
       onPointerUp={onPointerUp}
       onDragStart={(e) => e.preventDefault()}
       onPointerLeave={() => {
-        setHoverLocked(null);
-        setHoverBlocked(false);
+        setHoverLockedIfChanged(null);
+        setHoverBlockedIfChanged(false);
         if (dragRef.current?.mode !== "erase") moveRing(0, 0, false);
       }}
       tabIndex={-1}
@@ -4515,22 +4520,25 @@ export function CanvasEditor({
           const ps = pageSize(paged);
           const bounds = pagesBounds(paged);
           const sheetPaper = !lockedView && paper !== "blank" ? paperBackground(paper, { x: 0, y: 0, z: 1 }) : undefined;
+          const y1 = (cullY - 1) * cullCell;
+          const y2 = (cullY + 3) * cullCell;
+          const sheets = [];
+          for (let i = 0; i < paged.count; i++) {
+            const r = pageRect(paged, i);
+            if (!lockedView && (r.y + r.h < y1 || r.y > y2)) continue;
+            sheets.push(
+              <div
+                key={i}
+                className="paged-sheet"
+                style={{ left: r.x, top: r.y, width: r.w, height: r.h, ...sheetPaper }}
+              >
+                {!lockedView && <div className="paged-sheet-label">{`${i + 1} / ${paged.count}`}</div>}
+              </div>,
+            );
+          }
           return (
             <>
-              <div className="paged-sheets">
-                {Array.from({ length: paged.count }, (_, i) => {
-                  const r = pageRect(paged, i);
-                  return (
-                    <div
-                      key={i}
-                      className="paged-sheet"
-                      style={{ left: r.x, top: r.y, width: r.w, height: r.h, ...sheetPaper }}
-                    >
-                      {!lockedView && <div className="paged-sheet-label">{`${i + 1} / ${paged.count}`}</div>}
-                    </div>
-                  );
-                })}
-              </div>
+              <div className="paged-sheets">{sheets}</div>
               {!lockedView && canEdit && (
                 <button
                   type="button"
@@ -4548,7 +4556,7 @@ export function CanvasEditor({
             </>
           );
         })()}
-        <div className={paged ? "paged-objects" : undefined} style={pagedClipStyle}>
+        <div className={paged ? "paged-objects" : undefined}>
         {dragGhost && (
           <div className="pdf-drag-ghost" style={{ left: dragGhost.x, top: dragGhost.y, width: dragGhost.pageWidth }}>
             {dragGhost.aspects.map((aspect, i) => {
@@ -4835,13 +4843,12 @@ export function CanvasEditor({
               maxY = Math.max(maxY, b.y + b.h);
             }
             if (!Number.isFinite(minX)) return null;
-            const invZ = 1 / Math.max(1, cam.z);
-            const w = Math.max(36 * invZ, maxX - minX);
-            const bar = Math.max(48 * invZ, Math.min(160 * invZ, w / 3));
+            const w = Math.max(36, maxX - minX);
+            const bar = Math.max(48, Math.min(160, w / 3));
             return (
               <div
                 className="sel-move"
-                style={{ left: minX + (maxX - minX - bar) / 2, top: minY - 18 * invZ, width: bar }}
+                style={{ left: minX + (w - bar) / 2, top: minY - 18, width: bar }}
                 onPointerDown={(e) => startMove(e, selected[0])}
               />
             );
