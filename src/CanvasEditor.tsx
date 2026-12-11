@@ -645,7 +645,6 @@ export function CanvasEditor({
   const shiftRef = useRef(false);
   const [hoverLocked, setHoverLocked] = useState<string | null>(null);
   const hoverLockedRef = useRef<string | null>(null);
-  const [hoverBlocked, setHoverBlocked] = useState(false);
   const hoverBlockedRef = useRef(false);
   const setHoverLockedIfChanged = (next: string | null) => {
     if (hoverLockedRef.current === next) return;
@@ -655,7 +654,7 @@ export function CanvasEditor({
   const setHoverBlockedIfChanged = (next: boolean) => {
     if (hoverBlockedRef.current === next) return;
     hoverBlockedRef.current = next;
-    setHoverBlocked(next);
+    wrapRef.current?.classList.toggle("paged-blocked", next);
   };
   const [pageConfirm, setPageConfirm] = useState<ConfirmState>(null);
   /** Last piece dropped out of each joined PDF this session, so the next drop lands below it. */
@@ -720,7 +719,7 @@ export function CanvasEditor({
   onLiveCamRef.current = onLiveCam;
   const lockedRef = useRef(lockedView);
   lockedRef.current = lockedView;
-  const paged = pagedOf(note.doc.canvas);
+  const paged = useMemo(() => pagedOf(note.doc.canvas), [note.doc.canvas]);
   const pagedRef = useRef<Paged | null>(paged);
   pagedRef.current = paged;
   const didInitPagedCam = useRef(false);
@@ -738,7 +737,7 @@ export function CanvasEditor({
     const wb = wrapBoxRef.current;
     if (!p || !(wb.w > 0)) return { x: 60, y: 40, z: 1 };
     const ps = pageSize(p);
-    const z = Math.max(0.15, Math.min(2, (wb.w * 0.9) / ps.w));
+    const z = Math.max(0.15, Math.min(1, (wb.w * 0.9) / ps.w));
     return { z, x: (wb.w - ps.w * z) / 2, y: 24 };
   };
   const clampCam = (c: Camera): Camera => {
@@ -2687,10 +2686,15 @@ export function CanvasEditor({
       d.pointerId = e.pointerId;
       window.clearTimeout(penLiftRef.current);
     } else if (e.pointerId !== d.pointerId) return;
+    const origin = wrapRef.current ? wrapOrigin(wrapRef.current) : null;
+    const camNow = camRef.current;
+    const toPt = origin
+      ? (cx: number, cy: number) => ({ x: (cx - origin.left - camNow.x) / camNow.z, y: (cy - origin.top - camNow.y) / camNow.z })
+      : toCanvas;
     if (d.pen && !e.shiftKey) {
       let grew = false;
       for (const ev of freshSamples(d, e)) {
-        const c = toCanvas(ev.clientX, ev.clientY);
+        const c = toPt(ev.clientX, ev.clientY);
         const x = c.x - d.sx;
         const y = c.y - d.sy;
         const tip = d.pts[d.pts.length - 1];
@@ -2701,7 +2705,7 @@ export function CanvasEditor({
       if (grew) queueLiveInk(d);
       return;
     }
-    const pt = toCanvas(e.clientX, e.clientY);
+    const pt = toPt(e.clientX, e.clientY);
     let p: [number, number] = [pt.x - d.sx, pt.y - d.sy];
     if (e.shiftKey) {
       const len = Math.hypot(p[0], p[1]);
@@ -2717,7 +2721,7 @@ export function CanvasEditor({
     // Every sample since the last event, not just the latest, so fast strokes stay round.
     let grew = false;
     for (const ev of freshSamples(d, e)) {
-      const c = toCanvas(ev.clientX, ev.clientY);
+      const c = toPt(ev.clientX, ev.clientY);
       const q: [number, number] = [c.x - d.sx, c.y - d.sy];
       const prev = d.pts[d.pts.length - 1];
       if (Math.hypot(q[0] - prev[0], q[1] - prev[1]) * camRef.current.z < 0.45) continue;
@@ -2806,6 +2810,12 @@ export function CanvasEditor({
       return;
     }
     if (hoverBlockedRef.current) setHoverBlockedIfChanged(false);
+    if (d.mode === "draw") {
+      if (d.pen) return;
+      if (d.pointerId >= 0 && e.pointerId !== d.pointerId) return;
+      followDraw(e.nativeEvent);
+      return;
+    }
     if (d.mode === "pan") {
       const dx = e.clientX - d.sx;
       const dy = e.clientY - d.sy;
@@ -2997,12 +3007,6 @@ export function CanvasEditor({
       if (pushLassoPoint(d.pts, pt.x, pt.y)) forceRender((n) => n + 1);
       return;
     }
-    if (d.mode === "draw") {
-      if (d.pen) return;
-      if (d.pointerId >= 0 && e.pointerId !== d.pointerId) return;
-      followDraw(e.nativeEvent);
-      return;
-    }
     if (d.mode === "arrow" && d.free && d.pts) {
       const prev = d.pts[d.pts.length - 1];
       if (Math.hypot(pt.x - prev[0], pt.y - prev[1]) * camRef.current.z >= 1.1) d.pts.push([pt.x, pt.y]);
@@ -3149,15 +3153,19 @@ export function CanvasEditor({
   };
 
   const commitStroke = (obj: DrawingObject, groupId: string | null, yBot: number) => {
-    if (pagedRef.current?.autoGrow) {
-      onUpdate((n) => {
-        const objs = [...(groupId ? withChild(n.doc.canvas.objects, obj.id, groupId) : n.doc.canvas.objects), obj];
-        const doc = maybeAutoGrowDoc({ ...n.doc, canvas: { ...n.doc.canvas, objects: pruneGroups(objs) } }, yBot);
-        return { ...n, doc };
-      });
-    } else {
-      updateObjects((objs) => [...(groupId ? withChild(objs, obj.id, groupId) : objs), obj]);
+    const p = pagedRef.current;
+    if (p?.autoGrow) {
+      const last = pageRect(p, p.count - 1);
+      if (yBot >= last.y + last.h * 0.9 && yBot <= last.y + last.h + p.gap) {
+        onUpdate((n) => {
+          const objs = [...(groupId ? withChild(n.doc.canvas.objects, obj.id, groupId) : n.doc.canvas.objects), obj];
+          const doc = maybeAutoGrowDoc({ ...n.doc, canvas: { ...n.doc.canvas, objects: pruneGroups(objs) } }, yBot);
+          return { ...n, doc };
+        });
+        return;
+      }
     }
+    updateObjects((objs) => [...(groupId ? withChild(objs, obj.id, groupId) : objs), obj]);
   };
 
   const onPointerUp = (e: React.PointerEvent) => {
@@ -4366,8 +4374,7 @@ export function CanvasEditor({
       });
       snapshot(`text:${id}`, 1200);
       if (pagedRef.current?.autoGrow) {
-        const liveH = el.parentElement?.offsetHeight ?? el.offsetHeight ?? 0;
-        const measuredH = Math.max(heightsRef.current[id] ?? 0, liveH);
+        const measuredH = heightsRef.current[id] ?? 0;
         onUpdate((n) => {
           let bottom = 0;
           const nextObjs = n.doc.canvas.objects.map((o) => {
@@ -4438,9 +4445,7 @@ export function CanvasEditor({
     ? "grabbing"
     : spaceDown
       ? "grab"
-      : hoverBlocked
-        ? "not-allowed"
-        : tool === "eraser" || tempErasing
+      : tool === "eraser" || tempErasing
           ? "none"
           : tool === "select"
             ? "default"
@@ -4448,7 +4453,7 @@ export function CanvasEditor({
 
   return (
     <div
-      className={`canvas-wrap${lockedView ? " locked" : ""}${shiftHeld ? " shift-held" : ""}${paged ? " paged" : ""}${hoverBlocked ? " paged-blocked" : ""}`}
+      className={`canvas-wrap${lockedView ? " locked" : ""}${shiftHeld ? " shift-held" : ""}${paged ? " paged" : ""}`}
       ref={wrapRef}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}

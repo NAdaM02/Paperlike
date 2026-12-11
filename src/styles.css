@@ -6955,7 +6955,7 @@ body.analyzing .analyze-mark { visibility: hidden !important; }
   background-color: var(--bg-desk);
   background-image: none;
 }
-.canvas-wrap.paged.paged-blocked { cursor: not-allowed; }
+.canvas-wrap.paged.paged-blocked { cursor: not-allowed !important; }
 .paged-sheets {
   position: absolute;
   left: 0;
@@ -6969,6 +6969,7 @@ body.analyzing .analyze-mark { visibility: hidden !important; }
   border: 1px solid var(--paper-border);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
   pointer-events: none;
+  contain: layout style paint;
 }
 .canvas-wrap.locked .paged-sheet {
   background-color: #fff;

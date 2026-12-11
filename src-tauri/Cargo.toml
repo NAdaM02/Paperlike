@@ -1,6 +1,6 @@
 [package]
 name = "paperlike-app"
-version = "1.4.1"
+version = "1.4.2"
 description = "Paperlike — local-first note-taking"
 authors = ["adama"]
 edition = "2021"
