@@ -732,6 +732,7 @@ export function CanvasEditor({
   const wheelCamFlush = useRef(0);
   const textSelWheelAcc = useRef(0);
   const textSelWheelTimer = useRef(0);
+  const hoverOriginRef = useRef<{ t: number; left: number; top: number }>({ t: 0, left: 0, top: 0 });
   const resetViewCam = (): Camera => {
     const p = pagedRef.current;
     const wb = wrapBoxRef.current;
@@ -2767,7 +2768,16 @@ export function CanvasEditor({
             tool === "line" ||
             tool === "arrow"));
       if (needCanvasPt) {
-        const p = toCanvas(e.clientX, e.clientY);
+        const now = performance.now();
+        if (now - hoverOriginRef.current.t > 120 && wrapRef.current) {
+          const r = wrapOrigin(wrapRef.current);
+          hoverOriginRef.current = { t: now, left: r.left, top: r.top };
+        }
+        const c = camRef.current;
+        const p = {
+          x: (e.clientX - hoverOriginRef.current.left - c.x) / c.z,
+          y: (e.clientY - hoverOriginRef.current.top - c.y) / c.z,
+        };
         if (tool === "select" && !shiftRef.current) {
           for (const o of sorted) {
             if (!o.locked) continue;
@@ -3138,6 +3148,18 @@ export function CanvasEditor({
     });
   };
 
+  const commitStroke = (obj: DrawingObject, groupId: string | null, yBot: number) => {
+    if (pagedRef.current?.autoGrow) {
+      onUpdate((n) => {
+        const objs = [...(groupId ? withChild(n.doc.canvas.objects, obj.id, groupId) : n.doc.canvas.objects), obj];
+        const doc = maybeAutoGrowDoc({ ...n.doc, canvas: { ...n.doc.canvas, objects: pruneGroups(objs) } }, yBot);
+        return { ...n, doc };
+      });
+    } else {
+      updateObjects((objs) => [...(groupId ? withChild(objs, obj.id, groupId) : objs), obj]);
+    }
+  };
+
   const onPointerUp = (e: React.PointerEvent) => {
     const dismissMenu = menuDismissRef.current;
     menuDismissRef.current = false;
@@ -3298,12 +3320,10 @@ export function CanvasEditor({
           },
         };
         snapshot("stroke");
-        const yBot = obj.y + refined.points.reduce((m, p) => Math.max(m, p[1] - minY), 0);
-        onUpdate((n) => {
-          const objs = [...(d.groupId ? withChild(n.doc.canvas.objects, obj.id, d.groupId) : n.doc.canvas.objects), obj];
-          const doc = maybeAutoGrowDoc({ ...n.doc, canvas: { ...n.doc.canvas, objects: pruneGroups(objs) } }, yBot);
-          return { ...n, doc };
-        });
+        const yBot = pagedRef.current?.autoGrow
+          ? obj.y + refined.points.reduce((m, p) => Math.max(m, p[1] - minY), 0)
+          : 0;
+        commitStroke(obj, d.groupId, yBot);
         onLiveDrawRef.current?.(obj.id);
         forceRender((n) => n + 1);
         return;
@@ -3344,12 +3364,8 @@ export function CanvasEditor({
         },
       };
       snapshot("stroke");
-      const yBot = obj.y + pts.reduce((m, p) => Math.max(m, p[1]), 0);
-      onUpdate((n) => {
-        const objs = [...(d.groupId ? withChild(n.doc.canvas.objects, obj.id, d.groupId) : n.doc.canvas.objects), obj];
-        const doc = maybeAutoGrowDoc({ ...n.doc, canvas: { ...n.doc.canvas, objects: pruneGroups(objs) } }, yBot);
-        return { ...n, doc };
-      });
+      const yBot = pagedRef.current?.autoGrow ? obj.y + pts.reduce((m, p) => Math.max(m, p[1]), 0) : 0;
+      commitStroke(obj, d.groupId, yBot);
       onLiveDrawRef.current?.(obj.id);
       forceRender((n) => n + 1);
       return;
@@ -4349,23 +4365,33 @@ export function CanvasEditor({
         tableMin = Math.max(tableMin, tableOuterWidth(t as HTMLTableElement) + TABLE_BOX_PAD);
       });
       snapshot(`text:${id}`, 1200);
-      const liveH = el.parentElement?.offsetHeight ?? el.offsetHeight ?? 0;
-      const measuredH = Math.max(heightsRef.current[id] ?? 0, liveH);
-      onUpdate((n) => {
-        let bottom = 0;
-        const nextObjs = n.doc.canvas.objects.map((o) => {
-          if (o.id !== id || o.type !== "text") return o;
-          const width = tableMin > o.width ? Math.ceil(tableMin) : o.width;
-          if (measuredH > 0) bottom = o.y + measuredH;
-          return { ...o, blocks, width };
+      if (pagedRef.current?.autoGrow) {
+        const liveH = el.parentElement?.offsetHeight ?? el.offsetHeight ?? 0;
+        const measuredH = Math.max(heightsRef.current[id] ?? 0, liveH);
+        onUpdate((n) => {
+          let bottom = 0;
+          const nextObjs = n.doc.canvas.objects.map((o) => {
+            if (o.id !== id || o.type !== "text") return o;
+            const width = tableMin > o.width ? Math.ceil(tableMin) : o.width;
+            if (measuredH > 0) bottom = o.y + measuredH;
+            return { ...o, blocks, width };
+          });
+          let doc: NoteDocument = { ...n.doc, canvas: { ...n.doc.canvas, objects: pruneGroups(nextObjs) } };
+          if (bottom > 0) doc = maybeAutoGrowDoc(doc, bottom);
+          return { ...n, doc };
         });
-        let doc: NoteDocument = { ...n.doc, canvas: { ...n.doc.canvas, objects: pruneGroups(nextObjs) } };
-        if (bottom > 0) doc = maybeAutoGrowDoc(doc, bottom);
-        return { ...n, doc };
-      });
+      } else {
+        updateObjects((objs) =>
+          objs.map((o) => {
+            if (o.id !== id || o.type !== "text") return o;
+            const width = tableMin > o.width ? Math.ceil(tableMin) : o.width;
+            return { ...o, blocks, width };
+          }),
+        );
+      }
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- onUpdate/snapshot are stable helpers
-    [onUpdate, snapshot],
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- onUpdate/updateObjects/snapshot are stable helpers
+    [onUpdate, updateObjects, snapshot],
   );
 
   const growTextWidth = useCallback(
@@ -4556,7 +4582,6 @@ export function CanvasEditor({
             </>
           );
         })()}
-        <div className={paged ? "paged-objects" : undefined}>
         {dragGhost && (
           <div className="pdf-drag-ghost" style={{ left: dragGhost.x, top: dragGhost.y, width: dragGhost.pageWidth }}>
             {dragGhost.aspects.map((aspect, i) => {
@@ -4802,7 +4827,6 @@ export function CanvasEditor({
             </div>
           );
         })}
-        </div>
 
         {hoverLocked && !shiftHeld && (() => {
           const lo = objects.find((o) => o.id === hoverLocked);

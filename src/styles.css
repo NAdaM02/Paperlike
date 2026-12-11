@@ -7005,11 +7005,6 @@ body.analyzing .analyze-mark { visibility: hidden !important; }
   color: var(--ink);
   background: var(--surface-2);
 }
-.paged-objects {
-  position: absolute;
-  left: 0;
-  top: 0;
-}
 .canvas-wrap.paged .text-window[data-near-top="1"] .drag-bar {
   top: auto;
   bottom: -16px;

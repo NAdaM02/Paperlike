@@ -1413,6 +1413,9 @@ export function NotebookView({
   const pointerHeld = useRef(false);
   const lastPointerAt = useRef(0);
   useEffect(() => {
+    const bump = () => {
+      lastPointerAt.current = performance.now();
+    };
     const down = () => {
       pointerHeld.current = true;
       lastPointerAt.current = performance.now();
@@ -1424,10 +1427,14 @@ export function NotebookView({
     window.addEventListener("pointerdown", down, true);
     window.addEventListener("pointerup", up, true);
     window.addEventListener("pointercancel", up, true);
+    window.addEventListener("keydown", bump, true);
+    window.addEventListener("input", bump, true);
     return () => {
       window.removeEventListener("pointerdown", down, true);
       window.removeEventListener("pointerup", up, true);
       window.removeEventListener("pointercancel", up, true);
+      window.removeEventListener("keydown", bump, true);
+      window.removeEventListener("input", bump, true);
     };
   }, []);
 
