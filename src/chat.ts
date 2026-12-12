@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { api, QuickEvent } from "./api";
 import { setSignIn } from "./chatStatus";
+import { keyLabel } from "./platform";
 
 export type ChatHost = "claude" | "gemini" | "chatgpt";
 export const CHAT_NAME: Record<ChatHost, string> = { claude: "Claude", gemini: "Gemini", chatgpt: "ChatGPT" };
@@ -75,7 +76,7 @@ export function looksLikeLimit(text: string): boolean {
 function chatErrorText(code: string, name: string): string {
   if (code.startsWith("limit:")) return `${name} says: “${code.slice(6).trim()}”`;
   if (code === "signin")
-    return `Sign in to ${name} once in the Ask pane (Study → Ask in pane, or Ctrl+J then A); quick questions use the same login.`;
+    return keyLabel(`Sign in to ${name} once in the Ask pane (Study → Ask in pane, or Ctrl+J then A); quick questions use the same login.`);
   if (code === "noupload")
     return `${name} isn't taking pictures right now, so nothing was sent. You've probably reached its daily upload limit; open ${name} in the Ask pane (Study → Ask in pane) to check, or switch to another model.`;
   if (code === "nobox") return `${name}'s page didn't show a message box. Open the Ask panel to see why.`;

@@ -457,7 +457,11 @@ fn env_path(key: &str) -> Option<PathBuf> {
 /// is). Business setups sometimes keep the folder elsewhere.
 fn default_detect_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Some(profile) = env_path("USERPROFILE") {
+    #[cfg(windows)]
+    let profile = env_path("USERPROFILE");
+    #[cfg(not(windows))]
+    let profile = env_path("HOME");
+    if let Some(profile) = profile {
         roots.push(profile.clone());
         roots.push(profile.join("Downloads"));
     }
@@ -466,8 +470,34 @@ fn default_detect_roots() -> Vec<PathBuf> {
             roots.push(path);
         }
     }
+    #[cfg(target_os = "macos")]
+    let mut roots = mac_detect_roots(roots);
     roots.retain(|path| path.exists());
     notebook::dedupe_roots(roots)
+}
+
+/// On a Mac the home folder holds `Library` (app data, mail, photos) and media libraries.
+/// Walking it would be slow and raise privacy prompts for other apps' data, so the scan
+/// covers the user's own top-level folders instead, plus iCloud Drive.
+#[cfg(target_os = "macos")]
+fn mac_detect_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    const SKIP: &[&str] = &["Library", "Applications", "Pictures", "Music", "Movies", "Public"];
+    let Some(home) = crate::state::home_dir() else { return roots };
+    let mut out: Vec<PathBuf> = roots.into_iter().filter(|p| p != &home).collect();
+    if let Ok(entries) = std::fs::read_dir(&home) {
+        for ent in entries.flatten() {
+            let name = ent.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || SKIP.iter().any(|s| name.eq_ignore_ascii_case(s)) {
+                continue;
+            }
+            if ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                out.push(ent.path());
+            }
+        }
+    }
+    out.push(home.join("Library").join("Mobile Documents").join("com~apple~CloudDocs"));
+    out
 }
 
 /// Fixed local drives. Removable, network, CD, and RAM disks are left out.
@@ -475,6 +505,15 @@ fn default_detect_roots() -> Vec<PathBuf> {
 /// be told, the drive is scanned rather than silently dropped.
 ///
 /// Unused until `detect_notes_full_scan` is listed in `lib.rs`.
+/// Other platforms have no drive letters; an empty list makes the caller fall
+/// back to the profile roots.
+#[cfg(not(windows))]
+#[allow(dead_code)]
+fn fixed_drive_roots() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[cfg(windows)]
 #[allow(dead_code)]
 fn fixed_drive_roots() -> Vec<PathBuf> {
     use windows::core::PCWSTR;
@@ -1258,8 +1297,13 @@ fn recovery_dest_in(original: &Path, dir: &Path) -> PathBuf {
 }
 
 fn notes_folder() -> PathBuf {
+    #[cfg(windows)]
     if let Ok(home) = std::env::var("USERPROFILE") {
         return PathBuf::from(home).join("Documents").join("Paperlike");
+    }
+    #[cfg(not(windows))]
+    if let Some(home) = crate::state::home_dir() {
+        return home.join("Documents").join("Paperlike");
     }
     PathBuf::from("Paperlike")
 }
@@ -1620,16 +1664,56 @@ pub fn open_exported(path: String) -> Result<(), String> {
     if !matches!(ext.as_str(), "pdf" | "md") || !p.is_file() {
         return Err("Not an exported file.".into());
     }
+    #[cfg(windows)]
     std::process::Command::new("explorer").arg(p).spawn().map_err(err_str)?;
+    #[cfg(not(windows))]
+    finder_open(p, false).map_err(err_str)?;
     Ok(())
 }
 
 #[tauri::command]
 pub fn reveal_path(path: String) -> Result<(), String> {
-    std::process::Command::new("explorer")
-        .arg(format!("/select,{path}"))
-        .spawn()
-        .map_err(err_str)?;
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{path}"))
+            .spawn()
+            .map_err(err_str)?;
+    }
+    #[cfg(not(windows))]
+    {
+        finder_open(Path::new(&path), true).map_err(err_str)?;
+    }
+    Ok(())
+}
+
+/// `open` (macOS) or `xdg-open`: show `path` in its default app, or select it in the
+/// file manager when `reveal` is set. The child is reaped on a thread so it never
+/// lingers as a zombie, and the command returns at once.
+#[cfg(not(windows))]
+pub(crate) fn finder_open(path: &Path, reveal: bool) -> std::io::Result<()> {
+    // A leading "-" would read as an option; absolute paths never start with one.
+    let path = if path.is_absolute() { path.to_path_buf() } else { Path::new(".").join(path) };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("/usr/bin/open");
+        if reveal {
+            c.arg("-R");
+        }
+        c.arg(&path);
+        c
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut cmd = {
+        let target = if reveal { path.parent().map(Path::to_path_buf).unwrap_or(path) } else { path };
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(target);
+        c
+    };
+    let mut child = cmd.spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 
@@ -1714,6 +1798,7 @@ pub fn native_views_cover(app: tauri::AppHandle, on: bool, rect: Option<[f64; 4]
 
 fn hide_assistant(app: &tauri::AppHandle, except: &str) {
     use tauri::{LogicalPosition, LogicalSize};
+    let mut hid = false;
     for host in ["claude", "gemini", "chatgpt", "calendar", "notebook"] {
         let label = assistant_label(host);
         if label == except {
@@ -1724,8 +1809,19 @@ fn hide_assistant(app: &tauri::AppHandle, except: &str) {
             let _ = view.set_position(LogicalPosition::new(-8000.0, -8000.0));
             let _ = view.set_size(LogicalSize::new(1.0, 1.0));
             let _ = view.hide();
+            hid = true;
         }
     }
+    // macOS: AppKit hands a hidden pane's keyboard focus to the window itself, where key
+    // presses reach nothing until the page is clicked. Give it back to the page.
+    #[cfg(target_os = "macos")]
+    if hid {
+        if let Some(main) = app.get_webview("main") {
+            let _ = main.set_focus();
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = hid;
 }
 
 #[derive(Clone, Serialize)]
@@ -1770,8 +1866,15 @@ fn chat_builder(
         .data_directory(profile)
         .enable_clipboard_access()
         .disable_drag_drop_handler()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Allow);
+    .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Allow);
+    // On a Mac the page runs in WebKit. claude.ai's Cloudflare check holds a WebKit page that
+    // calls itself Chrome (or Safari) at "Verify you are human", which a hidden quick-question
+    // view can't get past; under WebKit's own name it goes straight on to the chat.
+    let builder = if cfg!(target_os = "macos") && host == "claude" {
+        builder
+    } else {
+        builder.user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+    };
     // Dev builds open a DevTools port on the Gemini browser (the Gemini and Study panes share it) so its
     // pages can be inspected. Not on Claude's or ChatGPT's: their sites watch for automation, and every
     // webview on one profile must share its browser arguments, which they do, one profile per host.
@@ -2056,6 +2159,9 @@ fn stage_attachments_work(note_paths: &[String], chat: bool) -> Result<StagedFil
         if !browser_made {
             // A Study source without its lecture pages would look empty in Gemini: better not send it.
             if !chat && left_out {
+                #[cfg(target_os = "macos")]
+                return Err(format!("{title}: its lecture PDFs need Google Chrome or Microsoft Edge to print them. Install one, then try again."));
+                #[cfg(not(target_os = "macos"))]
                 return Err(format!(
                     "{title}: its lecture PDFs need the PDF renderer, which is not ready yet (it downloads once). Try again in a minute."
                 ));
@@ -2090,6 +2196,20 @@ fn stage_attachments_work(note_paths: &[String], chat: bool) -> Result<StagedFil
 
 /// One Chrome DevTools Protocol call in a pane. Unlike page script, input sent this way
 /// counts as the user's own, so the chat accepts the files.
+/// The DevTools Protocol is a WebView2 feature. macOS does the same steps with WebKit's own
+/// calls (src/mac_webview.rs); other systems have neither.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) async fn cdp(_view: &tauri::Webview, _method: &str, _params: serde_json::Value) -> Result<serde_json::Value, String> {
+    Err("The chat pane isn't available on this system.".into())
+}
+
+/// macOS: the few DevTools calls the chat code makes, done with WebKit and AppKit (mac_webview::cdp).
+#[cfg(target_os = "macos")]
+pub(crate) async fn cdp(view: &tauri::Webview, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+    crate::mac_webview::cdp(view, method, params).await
+}
+
+#[cfg(windows)]
 pub(crate) async fn cdp(view: &tauri::Webview, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
     let (tx, rx) = std::sync::mpsc::channel::<Result<serde_json::Value, String>>();
     let (method, params) = (method.to_string(), params.to_string());
@@ -2122,6 +2242,13 @@ pub(crate) async fn cdp(view: &tauri::Webview, method: &str, params: serde_json:
 }
 
 /// Runs an async page expression and returns its JSON value.
+#[cfg(target_os = "macos")]
+pub(crate) async fn page_eval(view: &tauri::Webview, expression: String) -> Result<serde_json::Value, String> {
+    crate::mac_webview::eval(view, &expression).await
+}
+
+/// Runs an async page expression and returns its JSON value.
+#[cfg(not(target_os = "macos"))]
 pub(crate) async fn page_eval(view: &tauri::Webview, expression: String) -> Result<serde_json::Value, String> {
     let res = cdp(
         view,
@@ -2164,6 +2291,7 @@ fn find_box_js(marks: &serde_json::Value) -> String {
 }
 
 /// True once any file name shows up more often than before: the chat drew its attachment chip.
+#[cfg(not(target_os = "macos"))]
 fn verify_js(marks: &serde_json::Value, before: &serde_json::Value, chips: &serde_json::Value) -> String {
     format!(
         r#"(async () => {{ {COMPOSER_JS}
@@ -2272,6 +2400,7 @@ fn synth_attach_js(files: &serde_json::Value, mode: &str) -> String {
 /// What file inputs the page has (for the log when an attachment does not show).
 const FILE_INPUTS_DIAG_JS: &str = include_str!("chat/scripts/file_inputs_diag.js");
 
+#[cfg(not(target_os = "macos"))]
 /// Pastes the clipboard (which holds the files) into the focused message box.
 async fn attach_by_paste(view: &tauri::Webview) -> Result<(), String> {
     for kind in ["keyDown", "keyUp"] {
@@ -2285,11 +2414,13 @@ async fn attach_by_paste(view: &tauri::Webview) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 /// Hands the files to the page's own file input, as if picked in its file dialog.
 async fn attach_by_input(view: &tauri::Webview, files: &[String]) -> Result<bool, String> {
     attach_by_input_with(view, files, FILE_INPUT_JS).await
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) async fn attach_by_input_with(view: &tauri::Webview, files: &[String], pick: &str) -> Result<bool, String> {
     let res = cdp(view, "Runtime.evaluate", serde_json::json!({ "expression": pick })).await?;
     let Some(object_id) = res["result"]["objectId"].as_str() else { return Ok(false) };
@@ -2297,6 +2428,15 @@ pub(crate) async fn attach_by_input_with(view: &tauri::Webview, files: &[String]
     Ok(true)
 }
 
+/// macOS: the files become the page's own `File` objects in the input `pick` finds (input_attach_js),
+/// as if picked in its file dialog. WebKit has no DevTools call that sets a file input.
+#[cfg(target_os = "macos")]
+pub(crate) async fn attach_by_input_with(view: &tauri::Webview, files: &[String], pick: &str) -> Result<bool, String> {
+    let payload = file_payload(files);
+    Ok(page_eval(view, input_attach_js(&payload, pick)).await? == serde_json::Value::Bool(true))
+}
+
+#[cfg(not(target_os = "macos"))]
 /// Drops the files on the message box, as if dragged in from Explorer.
 async fn attach_by_drop(view: &tauri::Webview, files: &[String], x: f64, y: f64) -> Result<(), String> {
     let data = serde_json::json!({ "items": [], "files": files, "dragOperationsMask": 1 });
@@ -2304,6 +2444,87 @@ async fn attach_by_drop(view: &tauri::Webview, files: &[String], x: f64, y: f64)
         cdp(view, "Input.dispatchDragEvent", serde_json::json!({ "type": kind, "x": x, "y": y, "data": data })).await?;
     }
     Ok(())
+}
+
+/// macOS: the files' names, types and bytes (base64) for `synth_attach_js` and `input_attach_js`.
+#[cfg(target_os = "macos")]
+fn file_payload(paths: &[String]) -> serde_json::Value {
+    let payload: Vec<serde_json::Value> = paths
+        .iter()
+        .filter_map(|p| {
+            let bytes = std::fs::read(p).ok()?;
+            let name = Path::new(p).file_name()?.to_string_lossy().to_string();
+            let l = name.to_ascii_lowercase();
+            let mime = if l.ends_with(".png") { "image/png" } else if l.ends_with(".jpg") || l.ends_with(".jpeg") { "image/jpeg" } else if l.ends_with(".webp") { "image/webp" } else if l.ends_with(".pdf") { "application/pdf" } else if l.ends_with(".md") { "text/markdown" } else { "application/octet-stream" };
+            Some(serde_json::json!({ "name": name, "mime": mime, "b64": base64_encode(&bytes) }))
+        })
+        .collect();
+    serde_json::json!(payload)
+}
+
+/// macOS: the files as the page's own `File` objects in its file input (`pick`), then the
+/// input and change events its scripts listen for. WebKit has no DevTools call that sets a
+/// file input; to the page this looks like files picked in its file dialog.
+#[cfg(target_os = "macos")]
+fn input_attach_js(files: &serde_json::Value, pick: &str) -> String {
+    format!(
+        r#"(() => {{
+  const input = {pick};
+  if (!input) return false;
+  const dt = new DataTransfer();
+  for (const f of {files}) {{
+    let bytes;
+    if (typeof Uint8Array.fromBase64 === "function") bytes = Uint8Array.fromBase64(f.b64);
+    else {{
+      const bin = atob(f.b64);
+      bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    }}
+    dt.items.add(new File([bytes], f.name, {{ type: f.mime, lastModified: Date.now() }}));
+  }}
+  input.files = dt.files;
+  input.dispatchEvent(new Event("input", {{ bubbles: true }}));
+  input.dispatchEvent(new Event("change", {{ bubbles: true }}));
+  return input.files.length === dt.files.length;
+}})()"#
+    )
+}
+
+/// macOS: attaches the files (already on the pasteboard) to the chat's message box. Each way
+/// is tried only while the chat shows nothing yet, so a file is never attached twice:
+/// the page's file input, then ⌘V (WebKit's own paste, which the page takes as the user's),
+/// then a paste and a drop built inside the page. Returns whether the chat shows them, and how.
+#[cfg(target_os = "macos")]
+async fn mac_attach(
+    view: &tauri::Webview,
+    paths: &[String],
+    marks: &serde_json::Value,
+    before: &serde_json::Value,
+    chips: &serde_json::Value,
+    pick: &str,
+) -> (bool, &'static str) {
+    let yes = serde_json::Value::Bool(true);
+    let shown = |v: Result<serde_json::Value, String>| v.is_ok_and(|v| v == serde_json::Value::Bool(true));
+    let payload = file_payload(paths);
+    if page_eval(view, input_attach_js(&payload, pick)).await.as_ref() == Ok(&yes)
+        && shown(page_eval(view, shown_js(marks, before, chips)).await)
+    {
+        return (true, "input");
+    }
+    let focus = format!("(() => {{ {COMPOSER_JS} const b = owBox(); if (b) b.focus(); return !!b; }})()");
+    if page_eval(view, focus).await.as_ref() == Ok(&yes)
+        && crate::mac_webview::paste(view).await.is_ok()
+        && shown(page_eval(view, shown_js(marks, before, chips)).await)
+    {
+        return (true, "paste");
+    }
+    for mode in ["paste", "drop"] {
+        let _ = page_eval(view, synth_attach_js(&payload, mode)).await;
+        if shown(page_eval(view, shown_js(marks, before, chips)).await) {
+            return (true, if mode == "paste" { "page paste" } else { "page drop" });
+        }
+    }
+    (false, "none")
 }
 
 #[derive(Serialize)]
@@ -2360,7 +2581,11 @@ pub async fn assistant_attach(
     }
     let before = found["before"].clone();
     let chips = found.get("chips").cloned().unwrap_or(serde_json::json!(0));
+    #[cfg(target_os = "macos")]
+    let attached = paths.is_empty() || mac_attach(&view, &paths, &marks, &before, &chips, FILE_INPUT_JS).await.0;
+    #[cfg(not(target_os = "macos"))]
     let mut attached = paths.is_empty();
+    #[cfg(not(target_os = "macos"))]
     if !attached && attach_by_input(&view, &paths).await.unwrap_or(false) {
         // The page's own file input has the files. Gemini shows the chip inside a
         // shadow root, so the name check often misses an upload that did succeed.
@@ -2627,6 +2852,9 @@ async fn press_send(view: &tauri::Webview, wait_upload: bool) -> (std::time::Dur
     let waited = wait.elapsed();
     let clicked = page_eval(view, quick_send_js()).await.unwrap_or_else(|e| serde_json::json!(e));
     if clicked == serde_json::Value::Bool(false) {
+        #[cfg(target_os = "macos")]
+        let _ = crate::mac_webview::press_return(view).await;
+        #[cfg(not(target_os = "macos"))]
         for kind in ["keyDown", "keyUp"] {
             let _ = cdp(
                 view,
@@ -2719,6 +2947,17 @@ pub async fn capture_view_region(
         scale = (4096.0 / long).clamp(0.5, 8.0);
     }
     let view = app.get_webview("main").ok_or("The window isn't open.")?;
+    // WebKit paints the rectangle again at the asked width, as Page.captureScreenshot does.
+    #[cfg(target_os = "macos")]
+    {
+        let png = crate::mac_webview::snapshot_png(&view, x, y, width, height, (width * scale).round().max(1.0)).await?;
+        if png.is_empty() {
+            return Err("Couldn't capture this area.".into());
+        }
+        Ok(base64_encode(&png))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
     let clip = serde_json::json!({ "x": x, "y": y, "width": width, "height": height, "scale": scale });
     // Paint again at `scale` so type and ink stay sharp. If that isn't available,
     // copy the same rectangle from the window surface. The rectangle is always on
@@ -2756,6 +2995,7 @@ pub async fn capture_view_region(
         .map(|s| s.chars().filter(|c| !c.is_whitespace()).collect::<String>())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Couldn't capture this area.".into())
+    }
 }
 
 /// Capture a rectangle of the desktop (physical pixels: `screenX`/`screenY` style) as PNG base64.
@@ -2994,50 +3234,61 @@ pub async fn quick_ask(
         let chips = found.get("chips").cloned().unwrap_or(serde_json::json!(0));
         let _ = copy_files_to_clipboard(&attach_paths);
         let pick = if all_images(&attach_paths) { IMAGE_INPUT_JS } else { FILE_INPUT_JS };
-        let shown = |v: Result<serde_json::Value, String>| v.map(|v| v == serde_json::Value::Bool(true)).unwrap_or(false);
-        // Each way is tried only when the chat shows nothing yet, so a file is never attached twice.
-        let mut via = "input";
-        let mut ok = false;
-        if attach_by_input_with(&view, &attach_paths, pick).await.unwrap_or(false) {
-            ok = shown(page_eval(&view, shown_js(&marks, &before, &chips)).await);
-        }
-        let inputs = page_eval(&view, FILE_INPUTS_DIAG_JS.to_string()).await.unwrap_or_default();
-        quick_log(&log, &view, &format!("file inputs: {inputs}; input shown={ok}")).await;
-        if !ok {
-            let payload: Vec<serde_json::Value> = attach_paths
-                .iter()
-                .filter_map(|p| {
-                    let bytes = std::fs::read(p).ok()?;
-                    let name = Path::new(p).file_name()?.to_string_lossy().to_string();
-                    let l = name.to_ascii_lowercase();
-                    let mime = if l.ends_with(".png") { "image/png" } else if l.ends_with(".jpg") || l.ends_with(".jpeg") { "image/jpeg" } else if l.ends_with(".webp") { "image/webp" } else if l.ends_with(".pdf") { "application/pdf" } else { "application/octet-stream" };
-                    Some(serde_json::json!({ "name": name, "mime": mime, "b64": base64_encode(&bytes) }))
-                })
-                .collect();
-            let payload = serde_json::json!(payload);
-            for mode in ["paste", "drop"] {
-                via = if mode == "paste" { "page paste" } else { "page drop" };
-                let _ = page_eval(&view, synth_attach_js(&payload, mode)).await;
+        #[cfg(target_os = "macos")]
+        let (ok, via, inputs) = {
+            let inputs = page_eval(&view, FILE_INPUTS_DIAG_JS.to_string()).await.unwrap_or_default();
+            quick_log(&log, &view, &format!("file inputs: {inputs}")).await;
+            let (ok, via) = mac_attach(&view, &attach_paths, &marks, &before, &chips, pick).await;
+            (ok, via, inputs)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (ok, via, inputs) = {
+            let shown = |v: Result<serde_json::Value, String>| v.map(|v| v == serde_json::Value::Bool(true)).unwrap_or(false);
+            // Each way is tried only when the chat shows nothing yet, so a file is never attached twice.
+            let mut via = "input";
+            let mut ok = false;
+            if attach_by_input_with(&view, &attach_paths, pick).await.unwrap_or(false) {
                 ok = shown(page_eval(&view, shown_js(&marks, &before, &chips)).await);
-                if ok {
-                    break;
+            }
+            let inputs = page_eval(&view, FILE_INPUTS_DIAG_JS.to_string()).await.unwrap_or_default();
+            quick_log(&log, &view, &format!("file inputs: {inputs}; input shown={ok}")).await;
+            if !ok {
+                let payload: Vec<serde_json::Value> = attach_paths
+                    .iter()
+                    .filter_map(|p| {
+                        let bytes = std::fs::read(p).ok()?;
+                        let name = Path::new(p).file_name()?.to_string_lossy().to_string();
+                        let l = name.to_ascii_lowercase();
+                        let mime = if l.ends_with(".png") { "image/png" } else if l.ends_with(".jpg") || l.ends_with(".jpeg") { "image/jpeg" } else if l.ends_with(".webp") { "image/webp" } else if l.ends_with(".pdf") { "application/pdf" } else { "application/octet-stream" };
+                        Some(serde_json::json!({ "name": name, "mime": mime, "b64": base64_encode(&bytes) }))
+                    })
+                    .collect();
+                let payload = serde_json::json!(payload);
+                for mode in ["paste", "drop"] {
+                    via = if mode == "paste" { "page paste" } else { "page drop" };
+                    let _ = page_eval(&view, synth_attach_js(&payload, mode)).await;
+                    ok = shown(page_eval(&view, shown_js(&marks, &before, &chips)).await);
+                    if ok {
+                        break;
+                    }
                 }
             }
-        }
-        if !ok {
-            via = "drop";
-            let (x, y) = (found["x"].as_f64().unwrap_or(0.0), found["y"].as_f64().unwrap_or(0.0));
-            if attach_by_drop(&view, &attach_paths, x, y).await.is_ok() {
-                ok = shown(page_eval(&view, shown_js(&marks, &before, &chips)).await);
+            if !ok {
+                via = "drop";
+                let (x, y) = (found["x"].as_f64().unwrap_or(0.0), found["y"].as_f64().unwrap_or(0.0));
+                if attach_by_drop(&view, &attach_paths, x, y).await.is_ok() {
+                    ok = shown(page_eval(&view, shown_js(&marks, &before, &chips)).await);
+                }
             }
-        }
-        if !ok {
-            via = "paste";
-            let _ = page_eval(&view, format!("(() => {{ {COMPOSER_JS} const b = owBox(); if (b) b.focus(); return !!b; }})()")).await;
-            if attach_by_paste(&view).await.is_ok() {
-                ok = shown(page_eval(&view, shown_js(&marks, &before, &chips)).await);
+            if !ok {
+                via = "paste";
+                let _ = page_eval(&view, format!("(() => {{ {COMPOSER_JS} const b = owBox(); if (b) b.focus(); return !!b; }})()")).await;
+                if attach_by_paste(&view).await.is_ok() {
+                    ok = shown(page_eval(&view, shown_js(&marks, &before, &chips)).await);
+                }
             }
-        }
+            (ok, via, inputs)
+        };
         quick_log(&log, &view, &format!("attach {} file(s): shown={ok} via={via}", attach_paths.len())).await;
         // The question is about the picture; without it the answer is only "please upload it".
         if !ok && inputs.as_str().is_some_and(|s| !s.is_empty() && s != "none" && s.split(" | ").all(|i| i.ends_with("disabled"))) {
@@ -3231,9 +3482,41 @@ fn plain_path(path: &std::path::Path) -> String {
     } else {
         std::env::current_dir().unwrap_or_default().join(path)
     };
-    abs.to_string_lossy().trim_start_matches(r"\\?\").replace('/', "\\")
+    #[cfg(windows)]
+    return abs.to_string_lossy().trim_start_matches(r"\\?\").replace('/', "\\");
+    #[cfg(not(windows))]
+    return abs.to_string_lossy().into_owned();
 }
 
+/// Puts file URLs on the general pasteboard, as Finder's Copy does.
+#[cfg(target_os = "macos")]
+pub(crate) fn copy_files_to_clipboard(paths: &[String]) -> anyhow::Result<()> {
+    write_file_urls(&objc2_app_kit::NSPasteboard::generalPasteboard(), paths)
+}
+
+#[cfg(target_os = "macos")]
+fn write_file_urls(board: &objc2_app_kit::NSPasteboard, paths: &[String]) -> anyhow::Result<()> {
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::NSPasteboardWriting;
+    use objc2_foundation::{NSArray, NSString, NSURL};
+
+    let urls: Vec<_> = paths.iter().map(|p| NSURL::fileURLWithPath(&NSString::from_str(p))).collect();
+    let items: Vec<&ProtocolObject<dyn NSPasteboardWriting>> =
+        urls.iter().map(|u| ProtocolObject::from_ref(&**u)).collect();
+    let array = NSArray::from_slice(&items);
+    board.clearContents();
+    if !board.writeObjects(&array) {
+        anyhow::bail!("pasteboard refused the files");
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn copy_files_to_clipboard(_paths: &[String]) -> anyhow::Result<()> {
+    anyhow::bail!("copying files is not supported on this platform")
+}
+
+#[cfg(windows)]
 fn copy_files_to_clipboard(paths: &[String]) -> anyhow::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::HANDLE;
@@ -3328,7 +3611,9 @@ pub fn feedback_reply(state: State<AppState>, thread_id: String, body: String) -
 }
 
 #[tauri::command]
-pub fn uninstall_app(state: State<AppState>, wipe: bool) -> Result<String, String> {
+pub fn uninstall_app(app: tauri::AppHandle, state: State<AppState>, wipe: bool) -> Result<String, String> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = &app;
     if wipe {
         if let Ok(home) = state::load_home(&state.paths) {
             fn walk(items: &[crate::state::HomeItem]) {
@@ -3348,22 +3633,50 @@ pub fn uninstall_app(state: State<AppState>, wipe: bool) -> Result<String, Strin
             }
             walk(&home.items);
         }
+        #[cfg(windows)]
         if let Ok(profile) = std::env::var("USERPROFILE") {
             let docs = std::path::PathBuf::from(profile).join("Documents").join("Paperlike");
             let _ = std::fs::remove_dir_all(docs);
         }
+        #[cfg(not(windows))]
+        if let Some(home) = crate::state::home_dir() {
+            let _ = std::fs::remove_dir_all(home.join("Documents").join("Paperlike"));
+        }
         let _ = std::fs::remove_dir_all(&state.paths.root);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let un = dir.join("uninstall.exe");
-            if un.exists() {
-                let _ = std::process::Command::new(un).spawn();
-                return Ok("uninstaller".into());
-            }
+        #[cfg(target_os = "macos")]
+        if let Some(home) = crate::state::home_dir() {
+            let _ = std::fs::remove_dir_all(home.join("Library/Caches/Paperlike"));
         }
     }
-    Ok("portable".into())
+    // macOS has no uninstaller: the app is its bundle. Drop the login item, then move
+    // Paperlike.app to the Trash, where it can still be put back.
+    #[cfg(target_os = "macos")]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        let _ = app.autolaunch().disable();
+        let exe = std::env::current_exe().map_err(err_str)?;
+        if let Some(bundle) = exe
+            .ancestors()
+            .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")))
+        {
+            trash::delete(bundle).map_err(|e| format!("Couldn't move Paperlike to the Trash: {e}"))?;
+            return Ok("trashed".into());
+        }
+        Ok("portable".into())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let un = dir.join("uninstall.exe");
+                if un.exists() {
+                    let _ = std::process::Command::new(un).spawn();
+                    return Ok("uninstaller".into());
+                }
+            }
+        }
+        Ok("portable".into())
+    }
 }
 
 #[derive(Serialize)]
@@ -3500,6 +3813,9 @@ pub async fn google_capture(app: tauri::AppHandle, state: State<'_, AppState>) -
     let view = app
         .get_webview(GOOGLE_PAGE)
         .ok_or("The Google window is closed. Sign in with Google again.")?;
+    #[cfg(target_os = "macos")]
+    let value = serde_json::json!({ "result": { "value": page_eval(&view, GOOGLE_EMAIL_JS.to_string()).await? } });
+    #[cfg(not(target_os = "macos"))]
     let value = cdp(
         &view,
         "Runtime.evaluate",
@@ -3551,6 +3867,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     fn members(it: &HomeItem) -> usize {
         match it {
             HomeItem::Group { items, .. } => items.len(),
@@ -3558,6 +3875,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_new_notebook_joins_the_open_cluster_of_its_folder() {
         let mut items = vec![
@@ -3573,6 +3891,7 @@ mod tests {
         assert!(matches!(&items[3], HomeItem::Notebook { path } if path.ends_with("Thing")));
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_new_course_lands_opposite_its_partner_in_a_pair() {
         let nb = |p: &str| HomeItem::Notebook { path: p.into() };
@@ -3870,4 +4189,62 @@ pub async fn render_note_area(args: RenderAreaArgs) -> Result<RenderAreaOut, Str
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests {
+    /// The detect scan covers the user's folders and iCloud Drive, never ~/Library itself.
+    #[test]
+    fn detect_roots_skip_library() {
+        let home = crate::state::home_dir().unwrap();
+        let roots = super::default_detect_roots();
+        assert!(!roots.contains(&home), "the whole home folder would include ~/Library");
+        assert!(roots.iter().all(|r| !r.starts_with(home.join("Library")) || r.ends_with("com~apple~CloudDocs")));
+        for name in ["Desktop", "Documents", "Downloads"] {
+            let dir = home.join(name);
+            if dir.is_dir() {
+                assert!(roots.contains(&dir), "{name} is scanned");
+            }
+        }
+    }
+
+    /// What Finder's Paste reads: one file URL per copied file, in order.
+    #[test]
+    fn copied_files_are_file_urls_finder_can_paste() {
+        use objc2_app_kit::NSPasteboard;
+        use objc2_foundation::NSString;
+        let dir = std::env::temp_dir().join(format!("pl-pasteboard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("Week 1.pdf");
+        let b = dir.join("Übung ü.png");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let paths = vec![a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned()];
+        // A private pasteboard: the user's clipboard is left alone.
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        super::write_file_urls(&board, &paths).unwrap();
+        let items = board.pasteboardItems().unwrap();
+        assert_eq!(items.count(), 2);
+        let kind = NSString::from_str("public.file-url");
+        let got: Vec<String> = (0..items.count())
+            .map(|i| items.objectAtIndex(i).stringForType(&kind).unwrap().to_string())
+            .map(|u| url::Url::parse(&u).unwrap().to_file_path().unwrap().to_string_lossy().into_owned())
+            .collect();
+        // File URLs carry the decomposed Unicode form (Ü as U + ¨) that APFS hands back;
+        // both spellings name the same file, so compare the files, not the strings.
+        use std::os::unix::fs::MetadataExt;
+        let ino = |p: &str| std::fs::metadata(p).map(|m| (m.dev(), m.ino())).unwrap();
+        assert_eq!(got.len(), paths.len());
+        for (g, p) in got.iter().zip(&paths) {
+            assert_eq!(ino(g), ino(p), "{g} is not {p}");
+        }
+        board.clearContents();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_notes_go_to_documents() {
+        let home = crate::state::home_dir().unwrap();
+        assert_eq!(super::notes_folder(), home.join("Documents/Paperlike"));
+    }
 }

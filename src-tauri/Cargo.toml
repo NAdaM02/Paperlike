@@ -33,6 +33,17 @@ anyhow = "1"
 include_dir = "0.7"
 url = "2"
 walkdir = "2"
+ureq = { version = "2", features = ["json"] }
+printpdf = { version = "0.12", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+trash = "5"
+clap = { version = "4", features = ["derive"] }
+tauri-plugin-process = "2"
+tauri-plugin-updater = "2"
+tungstenite = { version = "0.26", features = ["handshake"] }
+lopdf = "0.47"
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Data_Pdf",
     "Foundation",
@@ -49,19 +60,39 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-ureq = { version = "2", features = ["json"] }
 # Same version as Tauri's WebView2 backend, so the controller type matches.
 webview2-com = "0.39"
-printpdf = { version = "0.12", default-features = false }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
-trash = "5"
-clap = { version = "4", features = ["derive"] }
-tungstenite = { version = "0.26", features = ["handshake"] }
-tauri-plugin-process = "2"
-tauri-plugin-updater = "2"
-lopdf = "0.47"
+
+# Same major versions as Tauri's macOS backend, so no second copy is built.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSKeyValueObserving", "NSNull", "NSObject", "NSString", "NSURL", "NSValue"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSBitmapImageRep", "NSButton", "NSControl", "NSEvent", "NSGraphicsContext", "NSImage", "NSImageRep", "NSPasteboard", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFData", "CFCGTypes", "CFString"] }
+# The chat panes' page script, snapshots and native paste (src/mac_webview.rs).
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKContentWorld", "WKFrameInfo", "WKSnapshotConfiguration", "WKWebView"] }
+block2 = "0.6"
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGBitmapContext",
+    "CGColorSpace",
+    "CGContext",
+    "CGDataProvider",
+    "CGImage",
+    "CGPDFDocument",
+    "CGPDFPage",
+] }
+
+# The pasteboard test reads items back (src/commands.rs, mac_tests).
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem"] }
 
 [features]
 default = []
 # Embeds the built pages in the exe. Without this, the window tries to open localhost.
 custom-protocol = ["tauri/custom-protocol"]
+# Test-only automation for scripts/e2e-mac.py (src/e2e.rs). Never enabled for a release.
+e2e = [
+    "objc2-app-kit/NSColorSpace",
+    "objc2-app-kit/NSScreen",
+]

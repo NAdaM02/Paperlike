@@ -19,6 +19,7 @@ import { AreaMap } from "./noteRender";
 import { CHAT_NAME, ChatHost, defaultHost, setDefaultHost } from "./chat";
 import { messages } from "./copy/messages";
 import { HostLogo, IcAsk, IcClose, IcExplain, IcScan, IcSolve, IcVerify } from "./icons";
+import { IS_MAC, isMod } from "./platform";
 
 export type AnalyzeAction = "explain" | "solve" | "factcheck";
 
@@ -186,6 +187,9 @@ async function captureScreen(rect: AnalyzeRect, hide: (HTMLElement | null | unde
   const pngB64 = await withCaptureMode(() => {
     // CSS pixels → physical via devicePixelRatio.
     const dpr = window.devicePixelRatio || 1;
+    // macOS: no desktop capture (that needs Screen Recording access). WebKit paints this
+    // part of the window's page instead, at the screen's resolution.
+    if (IS_MAC) return api.captureViewRegion(rect.x, rect.y, rect.w, rect.h, dpr);
     const sx = Math.round((window.screenX + rect.x) * dpr);
     const sy = Math.round((window.screenY + rect.y) * dpr);
     const sw = Math.max(1, Math.round(rect.w * dpr));
@@ -245,7 +249,7 @@ function cutTo(r: Rect, clip: DOMRect): Rect | null {
  *  view, a list), scroll the nearest scrolling box, as the wheel would. */
 function wheelInto(target: Element, e: WheelEventInit & { clientX?: number; clientY?: number }) {
   const fwd = new WheelEvent("wheel", { bubbles: true, cancelable: true, composed: true, deltaMode: 0, ...e });
-  if (!target.dispatchEvent(fwd) || fwd.ctrlKey) return;
+  if (!target.dispatchEvent(fwd) || isMod(fwd)) return;
   const dx = fwd.deltaX;
   const dy = fwd.deltaY;
   for (let s: Element | null = target; s && s !== document.body; s = s.parentElement) {
@@ -429,7 +433,7 @@ export function AnalyzeOverlay({
     const el = overlayRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
-      if ((e.target as Element | null)?.closest?.(".analyze-actions") && !e.ctrlKey) return;
+      if ((e.target as Element | null)?.closest?.(".analyze-actions") && !isMod(e)) return;
       e.preventDefault();
       const t = under(e.clientX, e.clientY);
       if (!t) return;

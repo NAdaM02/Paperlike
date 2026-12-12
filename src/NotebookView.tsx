@@ -165,6 +165,8 @@ import {
   recordNotebookSession,
 } from "./session";
 import { FILE_CHIP_H, IMAGE_EXTS, fileExt, makeFileObject } from "./fileChip";
+import { IS_MAC, isMod, keyLabel } from "./platform";
+import { quitCancel, quitStep } from "./quitSteps";
 import { A4_LANDSCAPE, sheetOf } from "./pageSheet";
 import { appendPages, clampObjectToPage, defaultPaged, nearestPage, pagedOf, pageRect, pageSize, type Paged } from "./paged";
 
@@ -657,7 +659,9 @@ export function NotebookView({
         if (p.type === "over") return;
         setFileDrop(false);
         if (p.type !== "drop" || !p.paths.length) return;
-        const dpr = window.devicePixelRatio || 1;
+        // Windows reports physical pixels. On macOS wry reports points (CSS pixels) even though
+        // Tauri types them as PhysicalPosition, so dividing by the Retina scale would halve them.
+        const dpr = IS_MAC ? 1 : window.devicePixelRatio || 1;
         const at = viewRef.current?.point(p.position.x / dpr, p.position.y / dpr);
         dropPathsRef.current(p.paths, at);
       })
@@ -1514,7 +1518,7 @@ export function NotebookView({
 
   /* leave guard: save / discard / cancel (and Keep / Delete / Cancel for quick notes) */
   const guarded = useCallback(
-    (action: () => void) => {
+    (action: () => void, notSaved?: () => void) => {
       if (expiredRef.current) {
         dirtyRef.current = false;
         action();
@@ -1537,7 +1541,7 @@ export function NotebookView({
         return;
       }
       if (settings.autosave) {
-        save().then((ok) => ok && action());
+        save().then((ok) => (ok ? action() : notSaved?.()));
         return;
       }
       setGuard({ then: action });
@@ -1557,34 +1561,43 @@ export function NotebookView({
         // Always cancel. This listener destroys the window on return, which
         // races App's installer spawn and also turns tray X into a real quit.
         e.preventDefault();
+        // App's close listener waits while this is set: set it afresh on every close, so a
+        // flag left from an earlier close can't hold up this one.
+        w.__plCloseForDirty = false;
         if (expiredRef.current || closingRef.current) return;
         const cur = noteRef.current;
         if (!cur) return;
+        const closeWin = () => {
+          w.__plCloseForDirty = false;
+          closingRef.current = true;
+          void win.close().finally(() => window.setTimeout(() => (closingRef.current = false), 300));
+        };
+        // Closing hid the window. When Paperlike stays open (a question, or a save that
+        // failed), show it again: otherwise the question is invisible and Paperlike keeps
+        // running hidden. The flag stays set, so the rest of quitting doesn't go ahead.
+        const stay = (reason: string) => {
+          quitCancel(reason);
+          void win
+            .show()
+            .then(() => win.setFocus())
+            .catch(() => {});
+        };
         if (cur.scratch) {
           if (isScratchEmpty(cur.doc, titleDraftRef.current)) {
             void api.discardScratchNote(cur.path).catch(() => {});
-            closingRef.current = true;
-            void win.close().finally(() => window.setTimeout(() => (closingRef.current = false), 300));
+            closeWin();
             return;
           }
           w.__plCloseForDirty = true;
-          setGuard({
-            scratch: true,
-            then: () => {
-              w.__plCloseForDirty = false;
-              closingRef.current = true;
-              void win.close().finally(() => window.setTimeout(() => (closingRef.current = false), 300));
-            },
-          });
+          stay("asking whether to keep the scratch note");
+          setGuard({ scratch: true, then: closeWin });
           return;
         }
         if (!dirtyRef.current) return;
         w.__plCloseForDirty = true;
-        guarded(() => {
-          w.__plCloseForDirty = false;
-          closingRef.current = true;
-          void win.close().finally(() => window.setTimeout(() => (closingRef.current = false), 300));
-        });
+        if (settings.autosave) quitStep("page: saving the note");
+        else stay("asking whether to save the note");
+        guarded(closeWin, () => stay("the note could not be saved"));
       })
       .then((u) => (gone ? u() : (off = u)));
     return () => {
@@ -1592,7 +1605,7 @@ export function NotebookView({
       w.__plCloseForDirty = false;
       off?.();
     };
-  }, [guarded]);
+  }, [guarded, settings.autosave]);
 
   /* History back/forward changed the active note. While the notebook is still opening, the opening
      itself loads it (at its saved view); loading it here too would show it from the top. */
@@ -1621,16 +1634,16 @@ export function NotebookView({
         noteActionRef.current(act);
         return;
       }
-      if (e.ctrlKey && !e.altKey && (e.key === "-" || e.code === "Minus") && inNoteText()) {
+      if (isMod(e) && !e.altKey && (e.key === "-" || e.code === "Minus") && inNoteText()) {
         e.preventDefault();
         execRef.current("strikeThrough");
-      } else if (e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "=" || e.code === "Equal") && inNoteText()) {
+      } else if (isMod(e) && !e.altKey && !e.shiftKey && (e.key === "=" || e.code === "Equal") && inNoteText()) {
         e.preventDefault();
         execRef.current("subscript");
-      } else if (e.ctrlKey && e.shiftKey && (e.key === "=" || e.key === "+" || e.code === "Equal") && inNoteText()) {
+      } else if (isMod(e) && e.shiftKey && (e.key === "=" || e.key === "+" || e.code === "Equal") && inNoteText()) {
         e.preventDefault();
         execRef.current("superscript");
-      } else if (e.ctrlKey && e.key === " " && inNoteText()) {
+      } else if (isMod(e) && e.key === " " && inNoteText()) {
         e.preventDefault();
         execRef.current("removeFormat");
       }
@@ -3495,7 +3508,7 @@ export function NotebookView({
     const el = pdfPreviewRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
-      if (!e.ctrlKey) return;
+      if (!isMod(e)) return;
       e.preventDefault();
       pdfZoomAcc.current += e.deltaY;
       if (Math.abs(pdfZoomAcc.current) < 36) return;
@@ -4110,7 +4123,7 @@ export function NotebookView({
                 if (expired && (r === "Edit" || r === "Draw")) return;
                 onRibbonTab(r, e);
               }}
-              title={`${r} tools (Ctrl+click to pin multiple)`}
+              title={keyLabel(`${r} tools (Ctrl+click to pin multiple)`)}
             >
               {r}
             </button>
@@ -4146,7 +4159,7 @@ export function NotebookView({
           className="btn outline"
           data-tour="nb-ask"
           data-study-button
-          title={expired ? messages.premiumOff : "Ask, Quiz me, study sheets, quiz results and the AI to use (Ctrl+J)"}
+          title={expired ? messages.premiumOff : keyLabel("Ask, Quiz me, study sheets, quiz results and the AI to use (Ctrl+J)")}
           disabled={expired}
           onClick={(e) => openStudyMenu({ anchor: e.currentTarget.getBoundingClientRect() })}
         >
@@ -4208,7 +4221,7 @@ export function NotebookView({
                     ? messages.openNoteFirst
                     : !dirty
                       ? messages.nothingToSave
-                      : "Save (Ctrl+S)"
+                      : keyLabel("Save (Ctrl+S)")
               }
             >
               <IcSave size={15} /> Save
@@ -4268,17 +4281,17 @@ export function NotebookView({
 
         {openRibbons.has("Edit") && (
           <div className="action-section" inert={expired || undefined}>
-            <button className="btn icon" title="Undo (Ctrl+Z)" onClick={undo} {...noMouseSteal}>
+            <button className="btn icon" title={keyLabel("Undo (Ctrl+Z)")} onClick={undo} {...noMouseSteal}>
               <IcUndo size={15} />
             </button>
-            <button className="btn icon" title="Redo (Ctrl+Y)" onClick={redo} {...noMouseSteal}>
+            <button className="btn icon" title={keyLabel("Redo (Ctrl+Y)")} onClick={redo} {...noMouseSteal}>
               <IcRedo size={15} />
             </button>
             <div className="sep" />
             <div ref={toggleWheelRef} className="toggle-wheel-group">
             <button
               className={`btn icon ${format?.bold ? "active" : ""}`}
-              title="Bold (Ctrl+B) — scroll to toggle"
+              title={keyLabel("Bold (Ctrl+B) — scroll to toggle")}
               data-toggle-cmd="bold"
               onClick={() => exec("bold")}
               {...noMouseSteal}
@@ -4287,7 +4300,7 @@ export function NotebookView({
             </button>
             <button
               className={`btn icon ${format?.italic ? "active" : ""}`}
-              title="Italic (Ctrl+I) — scroll to toggle"
+              title={keyLabel("Italic (Ctrl+I) — scroll to toggle")}
               data-toggle-cmd="italic"
               onClick={() => exec("italic")}
               {...noMouseSteal}
@@ -4296,7 +4309,7 @@ export function NotebookView({
             </button>
             <button
               className={`btn icon ${format?.underline ? "active" : ""}`}
-              title="Underline (Ctrl+U) — scroll to toggle"
+              title={keyLabel("Underline (Ctrl+U) — scroll to toggle")}
               data-toggle-cmd="underline"
               onClick={() => exec("underline")}
               {...noMouseSteal}
@@ -4305,7 +4318,7 @@ export function NotebookView({
             </button>
             <button
               className={`btn icon ${format?.strike ? "active" : ""}`}
-              title="Strikethrough (Ctrl+-) — scroll to toggle"
+              title={keyLabel("Strikethrough (Ctrl+-) — scroll to toggle")}
               data-toggle-cmd="strikeThrough"
               onClick={() => exec("strikeThrough")}
               {...noMouseSteal}
@@ -4314,7 +4327,7 @@ export function NotebookView({
             </button>
             <button
               className={`btn icon script ${format?.sub ? "active" : ""}`}
-              title="Subscript (Ctrl+=) — scroll to toggle"
+              title={keyLabel("Subscript (Ctrl+=) — scroll to toggle")}
               data-toggle-cmd="subscript"
               onClick={() => exec("subscript")}
               {...noMouseSteal}
@@ -4324,7 +4337,7 @@ export function NotebookView({
             </button>
             <button
               className={`btn icon script ${format?.sup ? "active" : ""}`}
-              title="Superscript (Ctrl+Shift+=) — scroll to toggle"
+              title={keyLabel("Superscript (Ctrl+Shift+=) — scroll to toggle")}
               data-toggle-cmd="superscript"
               onClick={() => exec("superscript")}
               {...noMouseSteal}
@@ -4436,7 +4449,7 @@ export function NotebookView({
               onEndRibbon={endRibbon}
               onPick={changeHighlight}
             />
-            <button className="btn" title="Clear formatting (Ctrl+Space)" onClick={() => exec("removeFormat")} {...noMouseSteal}>
+            <button className="btn" title={keyLabel("Clear formatting (Ctrl+Space)")} onClick={() => exec("removeFormat")} {...noMouseSteal}>
               Clear
             </button>
             <div className="sep" />
@@ -4471,7 +4484,7 @@ export function NotebookView({
             />
             <button
               className="btn"
-              title="Insert math (Ctrl+M)"
+              title={keyLabel("Insert math (Ctrl+M)")}
               onClick={startMathInsert}
               {...noMouseSteal}
             >
@@ -4615,7 +4628,7 @@ export function NotebookView({
                 <span className="lbl">Width</span>
                 <div
                   className="seg"
-                  title="Marker width — scroll to change ([ ], Alt+F, Alt+G)"
+                  title={keyLabel("Marker width — scroll to change ([ ], Alt+F, Alt+G)")}
                   onWheel={(e) => wheelStep(e, HL_WIDTHS, drawPrefs.hlWidth, (v) => updateDrawPrefs({ hlWidth: v }))}
                 >
                   {HL_WIDTHS.map((w, i) => (
@@ -4687,7 +4700,7 @@ export function NotebookView({
                 <span className="lbl">Width</span>
                 <div
                   className="seg"
-                  title="Stroke width — scroll to change ([ ], Alt+F, Alt+G)"
+                  title={keyLabel("Stroke width — scroll to change ([ ], Alt+F, Alt+G)")}
                   onWheel={(e) => wheelStep(e, DRAW_WIDTHS, drawWidth, pickDrawWidth)}
                 >
                   {DRAW_WIDTHS.map((w) => (
@@ -4855,7 +4868,7 @@ export function NotebookView({
                       style={{ flex: 1, justifyContent: "center" }}
                       onClick={() => createNote(false)}
                       disabled={expired}
-                      title={expired ? messages.expiredBanner : "New note (Ctrl+N)"}
+                      title={expired ? messages.expiredBanner : keyLabel("New note (Ctrl+N)")}
                     >
                       <IcPlus size={15} /> New note
                     </button>
@@ -5477,7 +5490,7 @@ export function NotebookView({
                       <button
                         type="button"
                         className="btn pdf-zoom-pct"
-                        title="Reset zoom (Ctrl+0)"
+                        title={keyLabel("Reset zoom (Ctrl+0)")}
                         onClick={() => {
                           const sc = pdfScrollRef.current;
                           const rect = sc?.getBoundingClientRect();

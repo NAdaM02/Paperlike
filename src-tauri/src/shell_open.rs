@@ -7,7 +7,11 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use anyhow::{bail, Context, Result};
+#[cfg(any(windows, target_os = "macos"))]
+use anyhow::bail;
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::Result;
 use tauri::{Emitter, Manager};
 
 /// Path from the first launch, cleared when the window asks for it.
@@ -38,6 +42,23 @@ pub fn on_second_instance<R: tauri::Runtime>(app: &tauri::AppHandle<R>, argv: Ve
     }
     present_main(app);
     let _ = app.emit_to("main", "open-file", argv);
+}
+
+/// macOS opens files through the running app (Apple event), not a second process.
+/// Hand the first note or notebook over the same way a second Windows launch does:
+/// stored for a window that is still loading, and sent to one that is already listening.
+#[cfg(target_os = "macos")]
+pub fn on_open_urls<R: tauri::Runtime>(app: &tauri::AppHandle<R>, urls: &[url::Url]) {
+    let paths: Vec<String> = urls
+        .iter()
+        .filter(|u| u.scheme() == "file")
+        .filter_map(|u| u.to_file_path().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let Some(path) = openable_from_args(std::iter::once("Paperlike").chain(paths.iter().map(String::as_str))) else {
+        return;
+    };
+    on_second_instance(app, vec!["Paperlike".into(), path], String::new());
 }
 
 /// Bring the main window back. A second launch is delivered inside a Windows
@@ -129,19 +150,37 @@ pub fn take_pending_open(state: tauri::State<PendingOpen>) -> Option<String> {
 }
 
 #[tauri::command]
-pub fn register_file_association() -> Result<(), String> {
-    register_note_association().map_err(|e| e.to_string())
+pub fn register_file_association(app: tauri::AppHandle) -> Result<(), String> {
+    let _ = &app;
+    #[cfg(windows)]
+    let done = write_note_association();
+    #[cfg(target_os = "macos")]
+    let done = set_mac_note_handler(&app.config().identifier);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let done: Result<()> = Err(anyhow::anyhow!("Making Paperlike the default .note app is not available on this system"));
+    done.map_err(|e| e.to_string())
 }
 
-fn register_note_association() -> Result<()> {
-    #[cfg(not(windows))]
-    {
-        bail!("Making Paperlike the default .note app is only available on Windows");
+/// The `.note` type Paperlike.app declares (`tauri.macos.conf.json` → `UTExportedTypeDeclarations`).
+#[cfg(target_os = "macos")]
+const NOTE_UTI: &str = "com.adama.paperlike.note";
+
+/// Make this app the handler LaunchServices uses for `.note` files.
+#[cfg(target_os = "macos")]
+fn set_mac_note_handler(bundle_id: &str) -> Result<()> {
+    use objc2_core_foundation::CFString;
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn LSSetDefaultRoleHandlerForContentType(content_type: &CFString, role: u32, handler: &CFString) -> i32;
     }
-    #[cfg(windows)]
-    {
-        write_note_association()
+    const LS_ROLES_ALL: u32 = 0xFFFF_FFFF;
+    let uti = CFString::from_static_str(NOTE_UTI);
+    let handler = CFString::from_str(bundle_id);
+    let status = unsafe { LSSetDefaultRoleHandlerForContentType(&uti, LS_ROLES_ALL, &handler) };
+    if status != 0 {
+        bail!("macOS didn't accept Paperlike as the .note app (error {status})");
     }
+    Ok(())
 }
 
 #[cfg(windows)]

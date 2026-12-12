@@ -86,6 +86,7 @@ import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { appendedTail, sortedAppend } from "./appendOnly";
 import { addStrokes, undoBases, type PendingStroke } from "./inkQueue";
 import { arrowHeadOf, arrowHeadPoints, scaleDrawing, shaftIsStraight, smoothFreeShaft, type Pt } from "./drawGeom";
+import { isMod, keyLabel } from "./platform";
 import {
   appendPages,
   clampObjectToPage,
@@ -1654,12 +1655,19 @@ export function CanvasEditor({
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
+    /** Scale of the trackpad pinch in progress (WebKit gesture events), or null. */
+    let pinchScale: number | null = null;
     const onWheel = (e: WheelEvent) => {
       if (lockedRef.current) {
-        if (e.ctrlKey) e.preventDefault();
+        if (isMod(e)) e.preventDefault();
         return;
       }
-      const zooming = e.ctrlKey || (e.buttons & 4) !== 0;
+      // A pinch already zooms through the gesture events; don't zoom twice.
+      if (pinchScale !== null && e.ctrlKey) {
+        e.preventDefault();
+        return;
+      }
+      const zooming = isMod(e) || (e.buttons & 4) !== 0;
       if (zooming) {
         e.preventDefault();
         const isPinch = e.ctrlKey && e.deltaMode === 0 && (!Number.isInteger(e.deltaY) || Math.abs(e.deltaY) < 50);
@@ -1725,14 +1733,43 @@ export function CanvasEditor({
       window.clearTimeout(wheelCamFlush.current);
       wheelCamFlush.current = window.setTimeout(() => flushCam(), 120);
     };
-    const onGesture = (e: Event) => e.preventDefault();
+    // macOS (WebKit) reports a trackpad pinch as gesture events with a running `scale`,
+    // not as the ctrl+wheel WebView2 sends. Zoom around the pinch point by each step's ratio.
+    type Pinch = Event & { scale?: number; clientX?: number; clientY?: number };
+    const onGestureStart = (e: Event) => {
+      e.preventDefault();
+      pinchScale = lockedRef.current ? null : 1;
+    };
+    const onGestureChange = (e: Event) => {
+      e.preventDefault();
+      const g = e as Pinch;
+      if (pinchScale === null || lockedRef.current || !g.scale || !Number.isFinite(g.scale)) return;
+      const ratio = g.scale / pinchScale;
+      pinchScale = g.scale;
+      const r = wrapOrigin(el);
+      const box = el.getBoundingClientRect();
+      const mx = (g.clientX ?? box.left + box.width / 2) - r.left;
+      const my = (g.clientY ?? box.top + box.height / 2) - r.top;
+      nudgeCam((c) => {
+        const nz = Math.min(30, Math.max(0.15, c.z * ratio));
+        return { z: nz, x: mx - ((mx - c.x) / c.z) * nz, y: my - ((my - c.y) / c.z) * nz };
+      });
+      window.clearTimeout(wheelCamFlush.current);
+      wheelCamFlush.current = window.setTimeout(() => flushCam(), 120);
+    };
+    const onGestureEnd = (e: Event) => {
+      e.preventDefault();
+      pinchScale = null;
+    };
     el.addEventListener("wheel", onWheel, { passive: false });
-    el.addEventListener("gesturestart", onGesture);
-    el.addEventListener("gesturechange", onGesture);
+    el.addEventListener("gesturestart", onGestureStart);
+    el.addEventListener("gesturechange", onGestureChange);
+    el.addEventListener("gestureend", onGestureEnd);
     return () => {
       el.removeEventListener("wheel", onWheel);
-      el.removeEventListener("gesturestart", onGesture);
-      el.removeEventListener("gesturechange", onGesture);
+      el.removeEventListener("gesturestart", onGestureStart);
+      el.removeEventListener("gesturechange", onGestureChange);
+      el.removeEventListener("gestureend", onGestureEnd);
     };
   }, []);
 
@@ -2167,11 +2204,11 @@ export function CanvasEditor({
         setSelected([]);
         pendingTypeAt.current = null;
       }
-      if (e.ctrlKey && e.key === "0" && !lockedRef.current) {
+      if (isMod(e) && e.key === "0" && !lockedRef.current) {
         flushCam(resetViewCam());
       }
       // Ctrl+A: when not editing text, select every object on the canvas
-      if (e.ctrlKey && (e.key === "a" || e.key === "A") && !inEditable()) {
+      if (isMod(e) && (e.key === "a" || e.key === "A") && !inEditable()) {
         e.preventDefault();
         pendingTypeAt.current = null;
         setSelected(objects.map((o) => o.id));
@@ -4803,7 +4840,7 @@ export function CanvasEditor({
         ref={zoomChipRef}
         type="button"
         className="zoom-chip"
-        title="Zoom (Ctrl+scroll) — click to reset to 100% (Ctrl+0)"
+        title={keyLabel("Zoom (Ctrl+scroll) — click to reset to 100% (Ctrl+0)")}
         onPointerDown={(e) => e.stopPropagation()}
         onClick={() => flushCam(resetViewCam())}
       >
@@ -5368,11 +5405,11 @@ export function CanvasEditor({
             }
             if (ids.length) {
               items.push(
-                { label: "Cut", hint: "Ctrl+X", onClick: () => { copyObjects(ids); deleteIds(ids, true); } },
-                { label: "Copy", hint: "Ctrl+C", onClick: () => copyObjects(ids) },
+                { label: "Cut", hint: keyLabel("Ctrl+X"), onClick: () => { copyObjects(ids); deleteIds(ids, true); } },
+                { label: "Copy", hint: keyLabel("Ctrl+C"), onClick: () => copyObjects(ids) },
               );
             }
-            if (objectClip) items.push({ label: "Paste", hint: "Ctrl+V", onClick: () => pasteObjects() });
+            if (objectClip) items.push({ label: "Paste", hint: keyLabel("Ctrl+V"), onClick: () => pasteObjects() });
             const study = studyMenuItems({ x: objMenu.x, y: objMenu.y });
             const withStudy = (list: MenuItem[]) => (study.length ? [...list, ...(list.length ? ["sep" as const] : []), ...study] : list);
             if (ids.length) {
@@ -5682,7 +5719,7 @@ const RichTextWindow = memo(function RichTextWindow({
         scheduleCommit();
         return;
       }
-      if (e.key === "Enter" && e.ctrlKey) {
+      if (e.key === "Enter" && isMod(e)) {
         e.preventDefault();
         clearCellSel();
         snapshot("table-row");

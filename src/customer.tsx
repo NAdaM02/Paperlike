@@ -580,8 +580,19 @@ export function SettingsDialog({
                         className="btn danger-fill"
                         type="button"
                         onClick={async () => {
-                          const kind = await api.uninstallApp(wipe);
+                          let kind: string;
+                          try {
+                            kind = await api.uninstallApp(wipe);
+                          } catch (err) {
+                            window.alert(String(err));
+                            return;
+                          }
                           if (kind === "portable") window.alert(messages.personalUninstallNote);
+                          if (kind === "trashed") {
+                            // macOS: the app bundle is in the Trash; nothing is left to run.
+                            window.alert(messages.macUninstalled);
+                            await invoke("exit_app").catch(() => {});
+                          }
                         }}
                       >
                         {messages.uninstallGo}

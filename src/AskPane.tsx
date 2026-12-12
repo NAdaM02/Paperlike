@@ -7,6 +7,7 @@ import { ATTACHED_LINE, QUICK_ASKS } from "./brief";
 import { savableNotePath } from "./chat";
 import { setSignIn as setSignInState } from "./chatStatus";
 import { IcAttach, IcBack, IcChevron, IcClose, IcNewChat, IcReload, IcSend, IcWide } from "./icons";
+import { keyLabel } from "./platform";
 
 export type AskHost = "claude" | "gemini" | "chatgpt";
 export type AskNote = { path: string; title: string };
@@ -225,7 +226,7 @@ export function AskPane({
         setStatus({ tone: res.notice ? "warn" : "ok", text: `Sent.${noteBit}` });
         if (!res.notice) window.setTimeout(() => setStatus((s) => (s?.text === "Sent." ? null : s)), SENT_FOR_MS);
       } else if (res.files.length && !res.attached) {
-        setStatus({ tone: "warn", text: `${name} didn't take the files: press Ctrl+V in its message box, then Enter.${noteBit}` });
+        setStatus({ tone: "warn", text: keyLabel(`${name} didn't take the files: press Ctrl+V in its message box, then Enter.${noteBit}`) });
       } else {
         setStatus({ tone: "warn", text: `Your question is in ${name}'s box. Press Enter there.${noteBit}` });
       }
@@ -369,7 +370,7 @@ export function AskPane({
           <button className={`btn icon ${wide ? "active" : ""}`} type="button" title={wide ? "Narrow pane" : "Half the window"} onClick={toggleWide}>
             <IcWide size={15} />
           </button>
-          <button className="btn icon" type="button" title="Close (Ctrl+J, then A)" onClick={onClose}>
+          <button className="btn icon" type="button" title={keyLabel("Close (Ctrl+J, then A)")} onClick={onClose}>
             <IcClose size={15} />
           </button>
         </div>

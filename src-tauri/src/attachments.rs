@@ -1,10 +1,11 @@
 //! Files entering and leaving notes: pictures, PDFs and file chips (specs/editor.md §2.6).
 //!
 //! They enter the media store (media.rs) by path or as raw bytes and are named by
-//! content key. Opening a file chip writes a copy to a temp folder and hands it to
-//! Windows; that folder is emptied the next time the app starts.
+//! content key. Opening a file chip writes a copy to a temp folder and hands it to the
+//! system; that folder is emptied the next time the app starts.
 
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
 
 use serde::Serialize;
@@ -13,9 +14,23 @@ use sha2::{Digest, Sha256};
 use crate::media;
 
 /// File types that would run code when opened. These are shown in Explorer instead.
+#[cfg(windows)]
 const RUNNABLE: &[&str] = &[
     "exe", "msi", "msix", "appx", "bat", "cmd", "com", "scr", "pif", "ps1", "psm1", "vbs", "vbe", "js",
     "jse", "wsf", "wsh", "hta", "lnk", "url", "reg", "cpl", "msc", "jar", "inf", "application", "gadget",
+];
+
+/// File types that would run code when opened. These are shown in Finder instead.
+/// The second group is macOS: Terminal runs `.command`/`.tool`/`.terminal` on open, Script
+/// Editor and Automator run their documents, Python Launcher runs `.py`, and the location
+/// files open whatever they point at.
+#[cfg(not(windows))]
+const RUNNABLE: &[&str] = &[
+    "exe", "msi", "msix", "appx", "bat", "cmd", "com", "scr", "pif", "ps1", "psm1", "vbs", "vbe", "js",
+    "jse", "wsf", "wsh", "hta", "lnk", "url", "reg", "cpl", "msc", "jar", "inf", "application", "gadget",
+    "command", "tool", "terminal", "sh", "bash", "zsh", "csh", "tcsh", "ksh", "py", "pyw", "pl", "rb",
+    "app", "pkg", "mpkg", "scpt", "scptd", "applescript", "workflow", "action", "prefpane", "saver",
+    "webloc", "inetloc", "fileloc",
 ];
 
 #[derive(Debug, Serialize)]
@@ -129,6 +144,7 @@ pub async fn clipboard_image() -> Result<Option<Imported>, String> {
     .map_err(|e| e.to_string())?
 }
 
+#[cfg(windows)]
 fn read_clipboard_png() -> Option<Vec<u8>> {
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW};
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
@@ -169,7 +185,14 @@ fn read_clipboard_png() -> Option<Vec<u8>> {
     }
 }
 
+/// macOS: the webview's own paste data covers pictures, so there is no system clipboard read here.
+#[cfg(not(windows))]
+fn read_clipboard_png() -> Option<Vec<u8>> {
+    None
+}
+
 /// A clipboard DIB (BITMAPINFOHEADER or V5, then pixels) as a PNG file.
+#[cfg(any(windows, test))]
 fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
     if dib.len() < 40 {
         return None;
@@ -244,13 +267,18 @@ fn write_media_copy(root: &Path, name: &str, key: &str) -> Result<PathBuf, Strin
 fn open(name: &str, key: &str) -> Result<Opened, String> {
     let file = write_media_copy(&open_root(), name, key)?;
     let runnable = RUNNABLE.contains(&ext_of(name).as_str());
-    let mut cmd = Command::new("explorer");
-    if runnable {
-        cmd.arg(format!("/select,{}", file.display()));
-    } else {
-        cmd.arg(&file);
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("explorer");
+        if runnable {
+            cmd.arg(format!("/select,{}", file.display()));
+        } else {
+            cmd.arg(&file);
+        }
+        cmd.spawn().map_err(|_| "file-open-failed".to_string())?;
     }
-    cmd.spawn().map_err(|_| "file-open-failed".to_string())?;
+    #[cfg(not(windows))]
+    crate::commands::finder_open(&file, runnable).map_err(|_| "file-open-failed".to_string())?;
     Ok(Opened { how: if runnable { "shown".into() } else { "opened".into() } })
 }
 

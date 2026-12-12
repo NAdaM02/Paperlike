@@ -99,16 +99,9 @@ pub fn bak_path_for(original: &Path) -> Result<PathBuf> {
 }
 
 fn backups_dir() -> Result<PathBuf> {
-    let dir = appdata_root().join("Paperlike").join("backups");
+    let dir = crate::state::dirs_appdata().join("Paperlike").join("backups");
     fs::create_dir_all(&dir)?;
     Ok(dir)
-}
-
-fn appdata_root() -> PathBuf {
-    if let Ok(p) = std::env::var("APPDATA") {
-        return PathBuf::from(p);
-    }
-    PathBuf::from(".")
 }
 
 fn path_key(path: &Path) -> String {

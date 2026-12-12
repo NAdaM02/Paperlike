@@ -13,6 +13,7 @@
 //! `%LOCALAPPDATA%\Paperlike\cache\render`, checked against a fixed SHA-256). Until it
 //! is there, Chrome or Edge on this PC prints. One browser stays warm for a minute after
 //! an export, so a run of exports starts it once; each export gets its own tab.
+//! On macOS the installed Chrome, Edge or Chromium prints instead, and nothing is downloaded.
 //!
 //! Not in this slice: a separate crate without Tauri, vector PDF pages via lopdf, bundled
 //! fonts, or the Docker image. Set `PAPERLIKE_RENDER=0` to skip this path.
@@ -96,7 +97,9 @@ fn kill_pid(pid: u32) {
             .status();
     }
     #[cfg(not(windows))]
-    let _ = pid;
+    {
+        let _ = Command::new("/bin/kill").args(["-9", &pid.to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
 }
 
 /// Marks an error from placing the lecture pages, which a plain print can still recover from.
@@ -554,6 +557,13 @@ fn print_dist() -> Option<PathBuf> {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("print"));
             candidates.push(dir.join("resources").join("print"));
+            // macOS: the exe is in Paperlike.app/Contents/MacOS and bundled resources in Contents/Resources
+            // (tauri.macos.conf.json lists the folder, so it keeps its resources/print path).
+            #[cfg(target_os = "macos")]
+            if let Some(contents) = dir.parent() {
+                candidates.push(contents.join("Resources").join("resources").join("print"));
+                candidates.push(contents.join("Resources").join("print"));
+            }
         }
     }
     // Development: the frontend as `npm run build` made it.
@@ -586,6 +596,14 @@ fn find_browser() -> Option<PathBuf> {
     if let Ok(pf) = std::env::var("ProgramFiles(x86)") {
         candidates.push(PathBuf::from(&pf).join("Microsoft").join("Edge").join("Application").join("msedge.exe"));
         candidates.push(PathBuf::from(pf).join("Google").join("Chrome").join("Application").join("chrome.exe"));
+    }
+    // macOS: Chrome, Edge or Chromium where their installers put them. No pinned copy is downloaded on a Mac.
+    #[cfg(target_os = "macos")]
+    {
+        let apps = ["Google Chrome.app/Contents/MacOS/Google Chrome", "Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "Chromium.app/Contents/MacOS/Chromium"];
+        let mut roots = vec![PathBuf::from("/Applications")];
+        if let Some(home) = crate::state::home_dir() { roots.push(home.join("Applications")); }
+        for root in &roots { for app in apps { candidates.push(root.join(app)); } }
     }
     candidates.into_iter().find(|p| p.is_file())
 }
@@ -832,6 +850,9 @@ impl Browser {
         fs::create_dir_all(&dir)?;
         let _ = fs::remove_file(dir.join("DevToolsActivePort"));
         let mut cmd = Command::new(exe);
+        // macOS: a fresh profile would ask for the login keychain ("Chrome Safe Storage").
+        #[cfg(target_os = "macos")]
+        cmd.arg("--use-mock-keychain");
         cmd.args([
             "--headless=new",
             "--disable-gpu",
@@ -889,7 +910,11 @@ fn kill_stale(profile: &Path) {
             .creation_flags(0x0800_0000)
             .status();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("/usr/bin/pkill").arg("-f").arg(format!("user-data-dir={}", profile.display())).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = profile;
 }
 
@@ -1025,6 +1050,11 @@ fn spawn_server(listener: TcpListener, dist: PathBuf, job: Vec<u8>, stop: Arc<At
         while !stop.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    // macOS (BSD) hands out accepted sockets non-blocking, like the listener above,
+                    // so a large file (the 1.7 MB script chunk) stopped part way with WouldBlock and
+                    // the print page never loaded. Each connection is served blocking, with timeouts.
+                    #[cfg(not(windows))]
+                    let _ = stream.set_nonblocking(false);
                     let dist = dist.clone();
                     let job = Arc::clone(&job);
                     thread::spawn(move || {
@@ -1477,7 +1507,11 @@ mod tests {
             bytes.windows(b"HeadlessChrome".len()).any(|w| w == b"HeadlessChrome") || bytes.windows(b"Skia/PDF".len()).any(|w| w == b"Skia/PDF"),
             "not made by a Chromium browser"
         );
+        #[cfg(windows)]
         assert!(bytes.windows(b"Segoe UI".len()).any(|w| w == b"Segoe UI"), "note text was not drawn");
+        // macOS has no Segoe UI: the print page sets the note in the bundled Selawik (print.css).
+        #[cfg(not(windows))]
+        assert!(bytes.windows(b"Selawik".len()).any(|w| w == b"Selawik"), "note text was not drawn");
         assert!(!bytes.windows(b"612 792".len()).any(|w| w == b"612 792"), "page is US Letter, not the note sheet");
         assert!(bytes.len() > 4_000);
         let _ = fs::remove_dir_all(&dir);
