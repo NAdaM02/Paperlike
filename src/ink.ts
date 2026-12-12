@@ -64,6 +64,9 @@ function semicircle(center: Pt, outward: Pt, radius: number): Pt[] {
   return out;
 }
 
+/** The parts of a stroke outline: both edges in stroke order, plus the end caps. */
+export type OutlineSides = { left: Pt[]; right: Pt[]; endCap: Pt[]; startCap: Pt[] };
+
 /**
  * Filled polygon for a pressure stroke. Empty and single-point input return [].
  * The ring is closed: the last point repeats the first.
@@ -74,15 +77,41 @@ export function strokeOutline(
   baseWidth: number,
   taperEnds = true,
 ): Pt[] {
+  const s = strokeOutlineSides(points, pressures, baseWidth, taperEnds);
+  if (!s) return [];
+  const poly: Pt[] = [...s.left, ...s.endCap, ...s.right.slice().reverse(), ...s.startCap];
+  if (poly.length < 3) return [];
+  poly.push([poly[0][0], poly[0][1]]);
+  return poly;
+}
+
+/** The ring of `strokeOutline` as a canvas path, without building an SVG string. */
+export function traceOutline(ctx: CanvasPath, s: OutlineSides): void {
+  const { left, right, endCap, startCap } = s;
+  ctx.moveTo(left[0][0], left[0][1]);
+  for (let i = 1; i < left.length; i++) ctx.lineTo(left[i][0], left[i][1]);
+  for (const p of endCap) ctx.lineTo(p[0], p[1]);
+  for (let i = right.length - 1; i >= 0; i--) ctx.lineTo(right[i][0], right[i][1]);
+  for (const p of startCap) ctx.lineTo(p[0], p[1]);
+  ctx.closePath();
+}
+
+/** Edges and caps of `strokeOutline`; null where that returns []. */
+export function strokeOutlineSides(
+  points: Pt[],
+  pressures: number[] | undefined,
+  baseWidth: number,
+  taperEnds = true,
+): OutlineSides | null {
   const n = points.length;
-  if (n < 2 || !(baseWidth > 0)) return [];
+  if (n < 2 || !(baseWidth > 0)) return null;
   const run: number[] = new Array(n);
   run[0] = 0;
   for (let i = 1; i < n; i++) {
     run[i] = run[i - 1] + Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]);
   }
   const total = run[n - 1];
-  if (!(total > 1e-6)) return [];
+  if (!(total > 1e-6)) return null;
   const taper = taperEnds ? Math.min(baseWidth, total / 2) : 0;
   const left: Pt[] = [];
   const right: Pt[] = [];
@@ -103,26 +132,20 @@ export function strokeOutline(
     left.push([x + px * radius, y + py * radius]);
     right.push([x - px * radius, y - py * radius]);
   }
-  right.reverse();
-  const poly: Pt[] = taperEnds
-    ? [
-        ...left,
-        ...semicircle(
+  return {
+    left,
+    right,
+    endCap: taperEnds
+      ? semicircle(
           points[n - 1],
           unit(points[n - 1][0] - points[n - 2][0], points[n - 1][1] - points[n - 2][1]),
           radii[n - 1],
-        ),
-        ...right,
-        ...semicircle(
-          points[0],
-          unit(points[0][0] - points[1][0], points[0][1] - points[1][1]),
-          radii[0],
-        ),
-      ]
-    : [...left, ...right];
-  if (poly.length < 3) return [];
-  poly.push([poly[0][0], poly[0][1]]);
-  return poly;
+        )
+      : [],
+    startCap: taperEnds
+      ? semicircle(points[0], unit(points[0][0] - points[1][0], points[0][1] - points[1][1]), radii[0])
+      : [],
+  };
 }
 
 /** Every run of a stroke. `parts` are extra marker runs kept in the same object. */
@@ -201,4 +224,72 @@ export function smoothInk(pts: Pt[], pressure?: number[]): { pts: Pt[]; pressure
   next.push(pts[pts.length - 1]);
   if (nextP && pr) nextP.push(pr[pr.length - 1]);
   return { pts: next, pressure: nextP };
+}
+
+/** What the live-ink canvas drew last: a filled outline, or a stroked centre line. */
+export type LiveInkGeom =
+  | { kind: "fill"; sides: OutlineSides }
+  | { kind: "line"; pts: Pt[]; cap: CanvasLineCap };
+
+/** First index where two point lists differ; -1 when they are equal. */
+function firstDiff(a: Pt[], b: Pt[]): number {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) if (a[i][0] !== b[i][0] || a[i][1] !== b[i][1]) return i;
+  return a.length === b.length ? -1 : n;
+}
+
+/**
+ * Stroke-space box holding every edge that differs between two frames of the live stroke,
+ * old and new. null: nothing changed. "all": repaint the whole canvas.
+ * A line's box still needs half the line width around it.
+ */
+export function liveInkDirty(
+  prev: LiveInkGeom,
+  next: LiveInkGeom,
+): { x1: number; y1: number; x2: number; y2: number } | "all" | null {
+  const box = { x1: Infinity, y1: Infinity, x2: -Infinity, y2: -Infinity };
+  const grow = (pts: Pt[], from: number) => {
+    for (let i = Math.max(0, from); i < pts.length; i++) {
+      const [x, y] = pts[i];
+      if (x < box.x1) box.x1 = x;
+      if (x > box.x2) box.x2 = x;
+      if (y < box.y1) box.y1 = y;
+      if (y > box.y2) box.y2 = y;
+    }
+  };
+  if (prev.kind === "line" && next.kind === "line") {
+    if (prev.cap !== next.cap) return "all";
+    const k = firstDiff(prev.pts, next.pts);
+    if (k < 0) return null;
+    // A curve segment reaches back to the midpoint before its control point.
+    grow(prev.pts, k - 2);
+    grow(next.pts, k - 2);
+    return box;
+  }
+  if (prev.kind !== "fill" || next.kind !== "fill") return "all";
+  const a = prev.sides;
+  const b = next.sides;
+  const kl = firstDiff(a.left, b.left);
+  const kr = firstDiff(a.right, b.right);
+  const k = kl < 0 ? kr : kr < 0 ? kl : Math.min(kl, kr);
+  const capsMoved = firstDiff(a.endCap, b.endCap) >= 0;
+  const startMoved = firstDiff(a.startCap, b.startCap) >= 0;
+  if (k < 0 && !capsMoved && !startMoved) return null;
+  if (k >= 0 || capsMoved) {
+    // From the last unchanged edge point on, around the end cap.
+    const from = k >= 0 ? k - 1 : Math.min(a.left.length, b.left.length) - 1;
+    for (const s of [a, b]) {
+      grow(s.left, from);
+      grow(s.right, from);
+      grow(s.endCap, 0);
+    }
+  }
+  if (k === 0 || startMoved) {
+    for (const s of [a, b]) {
+      grow(s.startCap, 0);
+      grow(s.left.slice(0, 1), 0);
+      grow(s.right.slice(0, 1), 0);
+    }
+  }
+  return box;
 }

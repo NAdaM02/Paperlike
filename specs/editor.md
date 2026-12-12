@@ -307,7 +307,15 @@ inserts a fold.
   canvas above the page, one canvas pixel per device pixel, sized to the stroke
   plus a margin. The page underneath is not re-rendered or re-layered per sample,
   so drawing costs the same in an empty note and in one with thousands of strokes.
+  Each frame repaints only the box around the part of the stroke that changed (its tail).
   On release the stroke becomes a normal drawing object and the canvas hides.
+  Handwriting: when the next pen stroke starts before the last one has committed, the
+  last one waits on a second overlay canvas instead of being saved inside that pen-down
+  (`src/inkQueue.ts`). The run of strokes is saved in one update when the pen pauses,
+  still one undo entry per stroke. Any other input (a key, a click outside the canvas,
+  the eraser end, the wheel, leaving the window) saves the waiting strokes first, and a
+  key or an outside click also commits a stroke whose pen just lifted, so Ctrl+Z right
+  after writing takes back the newest stroke. Marker and Smart strokes are not held.
 - **Marker** (highlighter): like the pen (smoothing, Shift = straight), but wide
   (S/M/L = 8/14/22 DIP, `[` `]` step) with flat ends and its own pastel colours
   (yellow, green, blue, pink, orange). Stored as a stroke with `highlighter: true`
@@ -407,6 +415,20 @@ sits. Pasted joined pictures get a join id of their own.
 300 text windows and 50 images (2,351 objects, 10 MB file). First save 71 ms, saving again 71 ms,
 reading `note.json` 32 ms, indexing the media 1.3 ms. Opening and saving are not where a heavy note
 is slow.
+
+**A paged note, editor side** (2026-12-12; debug app `src-tauri\target\debug\paperlike-app.exe`, Vite
+dev React, desktop with a 240 Hz display, window 1280×800 at 150% scaling; `note::tests::paged_perf_note`
+— 8 pages, 1,600 strokes, 120 text windows; `dev-tools/perf/large-note.mjs draw 60` and `wheel 120`).
+Writing 60 strokes, every build alike (v1.3.30, v1.4.2, and the live-ink tail repaint after it): frames
+4.2 ms at p50 and 4.3 ms at p95, no long tasks, 0.1 ms per pointer move, about 7 ms to commit a stroke
+(handler) and 8–9 ms until the next frame. Scrolling and Ctrl+wheel zoom (240 wheel steps, warm):
+v1.3.30 dropped 21 frames over 16.7 ms (p99 20.8 ms); the current build drops 2 (p99 12.5 ms). v1.3.30
+also opened paged notes at 142% instead of 100%. A stroke commit in a production build takes about
+1.7 ms on this machine, mostly walking the whole note again (sort, mounted strokes, minimap extent,
+the element list); the first three now take in only the appended stroke. With pen input on, a stroke
+started within the lift wait no longer saves the previous one inside its pen-down: pen-down to idle
+went from 3.6–4.0 ms to 2.4–2.9 ms at p50 (`draw 40 pen`, including up to one 4.2 ms frame), and
+the saving grows with the note and on slower machines.
 
 **Not measured yet:** the editor's frame rate while panning and zooming that note, and the renderer's
 memory. `dev-tools/perf/large-note.mjs` records both (`ipc` times what the editor asks Rust for;

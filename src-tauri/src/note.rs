@@ -13,7 +13,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::atomic;
 
-pub const APP_VERSION: &str = "1.4.2";
+pub const APP_VERSION: &str = "1.4.3";
 pub const NOTE_FORMAT: &str = "paperlike-note";
 /// Newest `version` this build understands; newer notes open read-only.
 pub const NOTE_VERSION: u32 = 1;
@@ -1487,6 +1487,42 @@ mod tests {
         let _ = fs::create_dir_all(&keep);
         let _ = fs::copy(&path, keep.join("large.note"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Writes `%TEMP%\paperlike-perf\paged.notp` for the drawing profile (dev-tools/perf): eight
+    /// handwritten A4 pages, 1,600 strokes and 120 text windows. No media, so nothing lands in the
+    /// app's media store. `cargo test --lib paged_perf_note -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn paged_perf_note() {
+        let keep = std::env::temp_dir().join("paperlike-perf");
+        fs::create_dir_all(&keep).unwrap();
+        let path = keep.join("paged.notp");
+        let mut doc = NoteFile::new_empty().doc;
+        doc.canvas.extra.insert("paged".into(), default_paged_marker(8));
+        let obj = |v: serde_json::Value| -> CanvasObject { serde_json::from_value(v).unwrap() };
+        let step = 1123.0 + 48.0;
+        for i in 0..1600u32 {
+            let page = (i / 200) as f64;
+            let line = ((i % 200) / 10) as f64;
+            let col = (i % 10) as f64;
+            let pts: Vec<[f64; 2]> = (0..40)
+                .map(|k| [k as f64 * 1.5, ((k as f64 + i as f64) / 3.0).sin() * 8.0 + 8.0])
+                .collect();
+            doc.canvas.objects.push(obj(serde_json::json!({
+                "type": "drawing", "id": format!("d{i}"), "x": 40.0 + col * 70.0, "y": page * step + 60.0 + line * 52.0, "z": 2,
+                "item": { "kind": "stroke", "points": pts, "width": 2.0, "color": "#222222" }
+            })));
+        }
+        for i in 0..120u32 {
+            let page = (i / 15) as f64;
+            doc.canvas.objects.push(obj(serde_json::json!({
+                "type": "text", "id": format!("t{i}"), "x": 420.0, "y": page * step + 40.0 + (i % 15) as f64 * 70.0, "z": 3, "width": 320.0,
+                "blocks": [{ "kind": "p", "runs": [{ "text": format!("Text window {i}: the free-body diagram of the beam.") }] }]
+            })));
+        }
+        save_note_streaming(&path, &mut doc, &HashSet::new()).unwrap();
+        println!("paged perf note: {}", path.display());
     }
 
     #[test]

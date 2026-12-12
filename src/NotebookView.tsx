@@ -1060,7 +1060,9 @@ export function NotebookView({
   /** True while undo/redo is writing the document, so the blur-commit cannot clobber it or clear redo. */
   const applyingHist = useRef(false);
 
-  const snapshot = useCallback((key: string, coalesceMs = 0) => {
+  /** `base`: the document to keep instead of the current one, for edits sent before this one
+   *  that the note does not show yet (pen strokes saved together; see inkQueue.ts). */
+  const snapshot = useCallback((key: string, coalesceMs = 0, base?: (doc: NoteDocument) => NoteDocument) => {
     if (applyingHist.current) return;
     const n = noteRef.current;
     if (!n) return;
@@ -1072,7 +1074,7 @@ export function NotebookView({
     // Edits replace objects instead of changing them, so the old document
     // stays intact and history can hold it by reference. A deep copy of a large
     // note took tens of milliseconds and megabytes on every stroke.
-    past.current.push(n.doc);
+    past.current.push(base ? base(n.doc) : n.doc);
     if (past.current.length > 200) past.current.shift();
     future.current = [];
     lastSnap.current = { t: now, key };

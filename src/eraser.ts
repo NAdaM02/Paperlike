@@ -491,6 +491,21 @@ export function strokePath(pts: [number, number][]): string {
   return `${d} L ${last[0]} ${last[1]}`;
 }
 
+/** `strokePath` traced straight into a canvas path, without building an SVG string. */
+export function traceStrokePath(ctx: CanvasPath, pts: [number, number][]): void {
+  if (!pts.length) return;
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  if (pts.length < 3) {
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+    return;
+  }
+  for (let i = 1; i < pts.length - 1; i++) {
+    ctx.quadraticCurveTo(pts[i][0], pts[i][1], (pts[i][0] + pts[i + 1][0]) / 2, (pts[i][1] + pts[i + 1][1]) / 2);
+  }
+  const last = pts[pts.length - 1];
+  ctx.lineTo(last[0], last[1]);
+}
+
 /** A click with the pen (no movement) becomes a small round dot that also survives PDF export.
  *  The ring is only there so the path has length; the stroke's round line (its width) is the
  *  dot. A wide ring made a click dot almost twice as big as a short stroke. */

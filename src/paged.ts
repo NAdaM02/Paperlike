@@ -92,15 +92,6 @@ export function clampObjectToPage<T extends CanvasObject>(o: T, b: Rect, p: Page
   return { ...o, x: o.x + dx, y: o.y + dy };
 }
 
-export function pagesClipPath(p: Paged): string {
-  const parts: string[] = [];
-  for (let i = 0; i < p.count; i++) {
-    const r = pageRect(p, i);
-    parts.push(`M${r.x} ${r.y}H${r.x + r.w}V${r.y + r.h}H${r.x}Z`);
-  }
-  return parts.join("");
-}
-
 function approxBBox(o: CanvasObject, heights?: Record<string, number>): Rect {
   if (o.type === "text") {
     const h = Math.max(heights?.[o.id] ?? 40, o.min_height ?? 0);
