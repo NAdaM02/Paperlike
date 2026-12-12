@@ -171,7 +171,7 @@ pub fn list_notes(notebook_path: &Path) -> Result<Vec<NoteListItem>> {
     for entry in fs::read_dir(notebook_path)? {
         let entry = entry?;
         let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("note") {
+        if !note::is_note_path(&p) {
             continue;
         }
         let stem = p
@@ -228,10 +228,14 @@ pub fn open_notebook(path: &Path) -> Result<NotebookInfo> {
     })
 }
 
-pub fn create_note_in_notebook(notebook_path: &Path) -> Result<NoteListItem> {
+pub fn create_note_in_notebook_kind(notebook_path: &Path, paged: bool) -> Result<NoteListItem> {
     ensure_notebook(notebook_path)?;
-    let path = naming::next_untitled_path(notebook_path);
+    let ext = if paged { "notp" } else { "note" };
+    let path = naming::next_untitled_path_ext(notebook_path, ext);
     let mut note = NoteFile::new_empty();
+    if paged {
+        note.doc.canvas.extra.insert("paged".into(), note::default_paged_marker(1));
+    }
     note::save_note(&path, &mut note)?;
     let stem = path.file_stem().unwrap().to_string_lossy().to_string();
     Ok(NoteListItem {
@@ -250,7 +254,7 @@ pub fn rename_note(path: &Path, new_title: &str) -> Result<String> {
     let dest = if stem == path.file_stem().unwrap().to_string_lossy() {
         path.to_path_buf()
     } else {
-        naming::unique_note_path(dir, &stem)
+        naming::unique_note_path_ext(dir, &stem, note::note_ext(path))
     };
     if dest != path {
         fs::rename(path, &dest)?;
@@ -639,10 +643,7 @@ fn is_marker_name(name: &OsStr) -> bool {
 }
 
 fn is_note_name(name: &OsStr) -> bool {
-    Path::new(name)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("note"))
+    crate::note::is_note_path(Path::new(name))
 }
 
 fn deadline_reached(deadline: Option<Instant>) -> bool {
@@ -804,5 +805,19 @@ mod gemini_view_tests {
         let back: NotebookData = serde_json::from_str(&serde_json::to_string(&data).unwrap()).unwrap();
         assert_eq!(back.gemini_view, data.gemini_view);
         assert!(!serde_json::to_string(&NotebookData { gemini_view: None, ..back }).unwrap().contains("gemini_view"));
+    }
+
+    #[test]
+    fn create_note_in_notebook_kind_supports_paged_notp() {
+        let dir = std::env::temp_dir().join(format!("pl_nb_paged_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let created = create_note_in_notebook_kind(&dir, true).unwrap();
+        assert!(created.path.ends_with(".notp"), "expected .notp, got {}", created.path);
+        let doc = crate::note::load_note_document(Path::new(&created.path)).unwrap();
+        assert_eq!(doc.canvas.extra["paged"]["count"], 1);
+        let listed = list_notes(&dir).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, created.path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

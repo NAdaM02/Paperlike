@@ -192,7 +192,9 @@ pub fn try_render_area(objects: &[note::CanvasObject], x: f64, y: f64, w: f64, h
                 title_block: 0.0,
                 number: 1,
                 total: 1,
+                sections: None,
             }],
+            fold_labels: HashMap::new(),
         }],
     };
     run_job(gen, &dist, &browser, job, &Output::Png { scale: (dpi / 96.0).clamp(0.75, 4.2), dest: dest.to_path_buf() }, false)
@@ -375,6 +377,8 @@ struct JobNote {
     payload: Payload,
     sheet: SheetSize,
     pages: Vec<PrintPage>,
+    /// Collapsed folds' labels (L1, ...), drawn beside their markers.
+    fold_labels: HashMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -417,6 +421,9 @@ struct PrintPage {
     title_block: f64,
     number: usize,
     total: usize,
+    /// A fold appendix sheet (`export::fold_appendix`); `from_page` counts across the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sections: Option<Vec<export::FoldSection>>,
 }
 
 fn build_job(notes: &[(PathBuf, String, Option<String>)], opts: &ExportOptions, stamp: bool) -> Result<Job> {
@@ -427,20 +434,23 @@ fn build_job(notes: &[(PathBuf, String, Option<String>)], opts: &ExportOptions, 
         let mut doc = note::load_note_document(path).with_context(|| format!("read {}", path.display()))?;
         note::rename_media(&mut doc, &indexed.renames);
         let file = note::NoteFile { doc: doc.clone(), media: HashMap::new() };
-        let with_title = header.as_ref().is_some_and(|h| !h.trim().is_empty());
+        let paged = export::is_paged(&file);
+        let with_title = !paged && header.as_ref().is_some_and(|h| !h.trim().is_empty());
         let rects = export::layout_pages(&file, with_title);
         if rects.is_empty() {
             bail!("{} has no pages", path.display());
         }
         let (w, h) = export::sheet_dip(&file);
         page_count += rects.len();
-        built.push((path, title, header, doc, indexed.media, w, h, with_title, rects));
+        built.push((path, title, header, doc, indexed.media, w, h, paged, with_title, rects));
     }
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
     let mut number = 1usize;
     let mut out = Vec::with_capacity(built.len());
-    for (path, title, header, doc, media, w, h, with_title, rects) in built {
+    for (path, title, header, doc, media, w, h, paged, with_title, rects) in built {
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| title.clone());
+        let fold_labels = export::fold_label_map(&note::NoteFile { doc: doc.clone(), media: HashMap::new() });
+        let first_page = number - 1;
         let pages = rects
             .into_iter()
             .enumerate()
@@ -460,6 +470,14 @@ fn build_job(notes: &[(PathBuf, String, Option<String>)], opts: &ExportOptions, 
                     title_block: if i == 0 && with_title { export::EXPORT_TITLE_BLOCK_DIP } else { 0.0 },
                     number,
                     total: page_count,
+                    sections: r.sections.map(|secs| {
+                        secs.into_iter()
+                            .map(|mut s| {
+                                s.from_page = s.from_page.map(|p| p + first_page);
+                                s
+                            })
+                            .collect()
+                    }),
                 };
                 number += 1;
                 page
@@ -476,8 +494,13 @@ fn build_job(notes: &[(PathBuf, String, Option<String>)], opts: &ExportOptions, 
                 doc,
                 media,
             },
-            sheet: SheetSize { w, h, margin: export::EXPORT_MARGIN_DIP },
+            sheet: SheetSize {
+                w,
+                h,
+                margin: if paged { 0.0 } else { export::EXPORT_MARGIN_DIP },
+            },
             pages,
+            fold_labels,
         });
     }
     let mut stamp_ids: Vec<String> = Vec::new();
@@ -1351,6 +1374,72 @@ mod tests {
         assert!(bytes.windows(4).any(|w| w == b"PLS0"), "the lecture page was not placed as a form");
         let _ = fs::remove_dir_all(&dir);
         shutdown();
+    }
+
+    /// A note with every kind of fold, exported by the browser and by the built-in exporter to
+    /// `%TEMP%\\paperlike-perf\\folds-browser.pdf` and `folds-builtin.pdf`, to look at
+    /// (e.g. `pdftoppm -png`). No media, so nothing lands in the app's media store.
+    /// `cargo test --lib fold_export_sample -- --ignored --nocapture`; set `PAPERLIKE_PRINT_DIST`
+    /// to a fresh `vite build` of the frontend.
+    #[test]
+    #[ignore]
+    fn fold_export_sample() {
+        let dir = std::env::temp_dir().join("paperlike-perf");
+        fs::create_dir_all(&dir).unwrap();
+        let note_path = dir.join("folds.note");
+        let o = |v: serde_json::Value| -> note::CanvasObject { serde_json::from_value(v).unwrap() };
+        let text = |id: &str, x: f64, y: f64, t: &str| {
+            o(serde_json::json!({ "type": "text", "id": id, "x": x, "y": y, "z": 3, "width": 520.0,
+                "blocks": [{ "kind": "p", "runs": [{ "text": t }] }] }))
+        };
+        let wave = |id: &str, x: f64, y: f64, color: &str| {
+            let pts: Vec<[f64; 2]> = (0..60).map(|k| [k as f64 * 6.0, ((k as f64) / 4.0).sin() * 14.0 + 14.0]).collect();
+            o(serde_json::json!({ "type": "drawing", "id": id, "x": x, "y": y, "z": 2,
+                "item": { "kind": "stroke", "points": pts, "width": 2.5, "color": color } }))
+        };
+        let fold = |id: &str, collapsed: bool, mx: f64, my: f64, kids: Vec<String>| {
+            o(serde_json::json!({ "type": "group", "id": id, "x": mx - 8.0, "y": my + 8.0, "z": 5, "width": 560.0,
+                "collapsed": collapsed, "children": kids, "marker_x": mx, "marker_y": my }))
+        };
+        let mut note = note::NoteFile::new_empty();
+        let objs = &mut note.doc.canvas.objects;
+        objs.push(text("intro", 40.0, 40.0, "Statics: internal forces. Folded notes are marked L1, L2, ... and printed at the end."));
+        objs.push(wave("main1", 40.0, 110.0, "#1f4fd8"));
+        // L1: a definition with a sketch, marker in the middle of the page.
+        objs.push(text("intro2", 40.0, 180.0, "Free-body diagram first, then the equilibrium equations."));
+        objs.push(fold("f1", true, 600.0, 180.0, vec!["f1t".into(), "f1d".into()]));
+        objs.push(text("f1t", 3000.0, 100.0, "L1 contents: a beam on two supports carries a point load F at its middle."));
+        objs.push(wave("f1d", 3000.0, 160.0, "#c0392b"));
+        // An open fold prints in place.
+        objs.push(fold("open", false, 40.0, 260.0, vec!["openT".into()]));
+        objs.push(text("openT", 60.0, 300.0, "This fold is open, so it prints right here."));
+        // L2 below it, an empty fold (plain marker), and L3: a tall fold of many lines.
+        objs.push(text("intro3", 40.0, 380.0, "Shear and moment diagrams."));
+        objs.push(fold("f2", true, 600.0, 380.0, vec!["f2t".into()]));
+        objs.push(text("f2t", 3000.0, 600.0, "L2 contents: V(x) is the integral of the load; M(x) is the integral of V(x)."));
+        objs.push(fold("empty", true, 600.0, 440.0, vec![]));
+        let mut tall: Vec<String> = Vec::new();
+        for i in 0..45 {
+            let id = format!("f3s{i}");
+            objs.push(wave(&id, 3000.0, 1200.0 + i as f64 * 60.0, "#222222"));
+            tall.push(id);
+        }
+        objs.push(text("intro4", 40.0, 500.0, "Worked example (long, folded):"));
+        objs.push(fold("f3", true, 600.0, 500.0, tall));
+        note::save_note(&note_path, &mut note).unwrap();
+        let opts = ExportOptions { format: "pdf".into(), page_numbers: true, title_header: Some("Folds sample".into()), export_date: false, geometry_block: false };
+        let browser = dir.join("folds-browser.pdf");
+        match try_export(&[(note_path.clone(), "Folds sample".into(), Some("Folds sample".into()))], &browser, &opts) {
+            Ok(()) => println!("browser export: {}", browser.display()),
+            Err(e) => println!("browser export failed: {e:#}"),
+        }
+        shutdown();
+        let builtin = dir.join("folds-builtin.pdf");
+        let loaded = note::load_note(&note_path).unwrap();
+        export::export_note(&loaded, "Folds sample", &builtin, &opts).unwrap();
+        println!("built-in export: {}", builtin.display());
+        let pages = export::layout_pages(&loaded, true);
+        println!("pages: {} ({} fold sheets)", pages.len(), pages.iter().filter(|p| p.sections.is_some()).count());
     }
 
     /// Prints a one-line note when this machine has the print bundle and a browser.

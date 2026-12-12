@@ -22,6 +22,7 @@ export const IcHome = (p: P) => (
   <I {...p} d="M3 10.5 12 3l9 7.5M5 9.5V21h5v-6h4v6h5V9.5" />
 );
 export const IcPlus = (p: P) => <I {...p} d="M12 5v14M5 12h14" />;
+export const IcBolt = (p: P) => <I {...p} d="M13 3 5 14h6l-1 7 9-11h-6V3Z" />;
 export const IcBrief = (p: P) => <I {...p} d="M6 3.5h8.2L19 8.2V20.5H6v-17zM14 3.8V8h4.2M8.2 12.5h7.6M8.2 16h5" />;
 export const IcAsk = (p: P) => (
   <I {...p} d="M20 11.5a7.5 7.5 0 0 1-11.2 6.5L4 19.5l1.5-4.3A7.5 7.5 0 1 1 20 11.5ZM12.5 8.2l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2Z" />
@@ -100,6 +101,20 @@ export const IcPen = (p: P) => (
 );
 export const IcEraser = (p: P) => (
   <I {...p} d="m5 16 9.5-9.5a2 2 0 0 1 2.8 0l3.2 3.2a2 2 0 0 1 0 2.8L14 19H8l-3-3ZM8 19h13" />
+);
+/** Eraser mode Area: the ring takes out only the ink under it, so the stroke has a gap there. */
+export const IcEraseArea = ({ size = 16 }: P) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <path d="M1.5 18C3 14 5 11.6 7 12.2M17 12.2c2-.6 4 1.8 5.5 5.8" />
+    <circle cx="12" cy="12" r="5" strokeWidth="1.6" />
+  </svg>
+);
+/** Eraser mode Shape: touching a stroke anywhere removes all of it (drawn as a ghost). */
+export const IcEraseShape = ({ size = 16 }: P) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <circle cx="7" cy="12" r="5" strokeWidth="1.6" />
+    <path d="M12 12c1.6-5 3.4-6 5-1.5S20.4 18 22.5 9" strokeDasharray="2 2.4" opacity="0.55" />
+  </svg>
 );
 export const IcLine = (p: P) => <I {...p} d="M5 19 19 5" />;
 export const IcRect = (p: P) => <I {...p} d="M4 6h16v12H4z" />;
@@ -257,3 +272,50 @@ export function HostLogo({ host, size = 16 }: { host: "claude" | "chatgpt" | "ge
 export const IcSizeUp = (p: P) => <I {...p} d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM12 8v8M8 12h8" />;
 /** A circle with a minus: make it thinner. */
 export const IcSizeDown = (p: P) => <I {...p} d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM8 12h8" />;
+
+const ArrowIc = ({ size = 16, children }: P & { children: ReactNode }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    {children}
+  </svg>
+);
+export const IcArrowFree = (p: P) => (
+  <ArrowIc {...p}>
+    <path d="M3 18c3-9 7 1 11-5 2-3 3.5-4.5 6-6m0 0-5 .3m5-.3-1 4.9" />
+  </ArrowIc>
+);
+export const IcArrowStraight = (p: P) => (
+  <ArrowIc {...p}>
+    <path d="M4 20 20 4m0 0h-6.5M20 4v6.5" />
+  </ArrowIc>
+);
+export const IcTipDrawn = (p: P) => (
+  <ArrowIc {...p}>
+    <path d="M2.5 12h13.5" />
+    <path
+      d="M21 11.35 16.93 9.14 13.85 7.38 10.88 6.64 10.44 8.4 13.41 10.06 15.72 11.35 16.38 12.37 14.29 13.2 11.65 14.31 11.32 15.7 12.2 15.88 15.17 15.14 19.02 13.76 21 12.37Z"
+      fill="currentColor"
+      strokeWidth="0.5"
+    />
+  </ArrowIc>
+);
+export const IcTipOpen = (p: P) => (
+  <ArrowIc {...p}>
+    <path d="M3 12h17.5M13 7.5l7.5 4.5-7.5 4.5" />
+  </ArrowIc>
+);
+export const IcTipFull = (p: P) => (
+  <ArrowIc {...p}>
+    <path d="M3 12h11" />
+    <path d="M21 12 13 16.5v-9Z" fill="currentColor" strokeWidth="1.2" />
+  </ArrowIc>
+);
+export const IcBodySingle = (p: P) => (
+  <ArrowIc {...p}>
+    <path d="M3 12h17M14.5 6.5 20 12l-5.5 5.5" />
+  </ArrowIc>
+);
+export const IcBodyDouble = (p: P) => (
+  <ArrowIc {...p}>
+    <path d="M3 9.5h13.5M3 14.5h13.5M14 5.5 20.5 12 14 18.5" />
+  </ArrowIc>
+);

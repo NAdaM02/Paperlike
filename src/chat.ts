@@ -100,7 +100,7 @@ function chatErrorText(code: string, name: string): string {
 export function savableNotePath(path: string): boolean {
   const p = path.trim();
   if (!p || p.includes("\0")) return false;
-  return /[\\/]/.test(p) && /\.note$/i.test(p);
+  return /[\\/]/.test(p) && /\.(note|notp)$/i.test(p);
 }
 
 /** New background conversations use the site's private mode (kept out of its history). */

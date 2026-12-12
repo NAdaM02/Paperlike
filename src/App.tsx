@@ -86,7 +86,7 @@ function parentDir(path: string): string | null {
 }
 
 function isNoteOrNotebookData(path: string): boolean {
-  return baseName(path).toLowerCase() === ".notebook_data" || /\.note$/i.test(path);
+  return baseName(path).toLowerCase() === ".notebook_data" || /\.(note|notp)$/i.test(path);
 }
 
 /** First argv entry that is a note or `.notebook_data`. Skips the exe and flags. */
@@ -108,7 +108,7 @@ async function routeLaunchPath(path: string, navigate: (next: Route) => void): P
     navigate({ view: "notebook", path: parent });
     return true;
   }
-  if (/\.note$/i.test(cleaned)) {
+  if (/\.(note|notp)$/i.test(cleaned)) {
     const parent = parentDir(cleaned);
     if (parent) {
       try {
@@ -166,7 +166,7 @@ async function routeLaunchArgv(argv: string[], navigate: (next: Route) => void) 
 
 /** Note title as the sidebar shows it, from the file name. */
 function titleFromPath(path: string): string {
-  const stem = (path.split(/[\\/]/).pop() ?? "").replace(/\.note$/i, "");
+  const stem = (path.split(/[\\/]/).pop() ?? "").replace(/\.(note|notp)$/i, "");
   return /^Untitled( \d+)?$/.test(stem) || !stem ? "Untitled note" : stem;
 }
 
@@ -1063,18 +1063,35 @@ export default function App() {
           reloadKey={homeReload}
           onToast={toast}
           onOpenSearch={() => setSearchOpen(true)}
-          onBlankNote={() => {
+          onBlankNote={(paged) => {
             if (CUSTOMER && (license?.read_only || license?.kind === "ended")) {
               toast(messages.expiredBanner);
               openLicense();
               return;
             }
             api
-              .createBlankNote()
+              .createBlankNote(paged)
               .then((path) => {
                 refreshTiles();
                 navigate({ view: "standalone", path });
               })
+              .catch((e) => {
+                toast(String(e));
+                if (String(e).toLowerCase().includes("trial")) {
+                  api.licenseStatus().then(setLicense).catch(() => {});
+                  openLicense();
+                }
+              });
+          }}
+          onQuickNote={() => {
+            if (CUSTOMER && (license?.read_only || license?.kind === "ended")) {
+              toast(messages.expiredBanner);
+              openLicense();
+              return;
+            }
+            api
+              .createScratchNote()
+              .then((path) => navigate({ view: "standalone", path }))
               .catch((e) => {
                 toast(String(e));
                 if (String(e).toLowerCase().includes("trial")) {
@@ -1130,6 +1147,19 @@ export default function App() {
           onHome={() => {
             refreshTiles();
             navigate({ view: "home" });
+          }}
+          onScratchKept={(newPath, notebookDir) => {
+            refreshTiles();
+            if (notebookDir) navigate({ view: "notebook", path: notebookDir, notePath: newPath });
+            else setRoute((cur) => (cur.view === "standalone" ? { ...cur, path: newPath } : cur));
+          }}
+          onNoteConverted={(newPath) => {
+            refreshTiles();
+            setRoute((cur) => {
+              if (cur.view === "standalone") return { ...cur, path: newPath };
+              if (cur.view === "notebook") return { ...cur, notePath: newPath };
+              return cur;
+            });
           }}
           homeTiles={tiles}
           onSwitch={switchTo}

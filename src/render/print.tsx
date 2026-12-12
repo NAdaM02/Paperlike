@@ -9,7 +9,7 @@ import "katex/dist/katex.min.css";
 import { NotePayload } from "../api";
 import { setMediaBase } from "../media";
 import "../styles.css";
-import { PdfStatic, type PageOnly } from "./pdfStatic";
+import { FoldSections, PdfStatic, type FoldSection, type PageOnly } from "./pdfStatic";
 import "./print.css";
 
 type PrintPage = {
@@ -27,12 +27,16 @@ type PrintPage = {
   titleBlock: number;
   number: number;
   total: number;
+  /** A fold appendix sheet: these folds instead of a canvas area. */
+  sections?: FoldSection[];
 };
 
 type JobNote = {
   payload: NotePayload;
   sheet: { w: number; h: number; margin: number };
   pages: PrintPage[];
+  /** Collapsed folds' labels (L1, ...), beside their markers. */
+  foldLabels?: Record<string, string>;
 };
 
 type Job = {
@@ -75,6 +79,23 @@ function Sheet({
     w: page.clip ? page.w : (sheet.w - 2 * sheet.margin) / page.scale,
     h: page.clip ? page.h : Math.max(1, (sheet.h - 2 * sheet.margin - page.titleBlock) / page.scale),
   };
+  if (page.sections) {
+    return (
+      <div className={`pdf-page print-sheet ${landscape ? "landscape" : "portrait"}`}>
+        <FoldSections note={note.payload} sections={page.sections} />
+        {pageNumbers && (
+          <div className="print-mark" style={{ bottom: 14, left: 0, right: 0, textAlign: "center", fontSize: 11 }}>
+            {page.number} / {page.total}
+          </div>
+        )}
+        {date && (
+          <div className="print-mark" style={{ bottom: 14, left: sheet.margin, fontSize: "9pt" }}>
+            {date}
+          </div>
+        )}
+      </div>
+    );
+  }
   return (
     <div className={`pdf-page print-sheet ${landscape ? "landscape" : "portrait"}`}>
       <div
@@ -104,7 +125,7 @@ function Sheet({
                   transform: `scale(${z}) translate(${-page.x}px, ${-page.y}px)`,
                 }}
               >
-                <PdfStatic note={note.payload} view={view} only={onlyOf(page)} stamp={stamp} />
+                <PdfStatic note={note.payload} view={view} only={onlyOf(page)} stamp={stamp} foldLabels={note.foldLabels} />
               </div>
             </div>
           </div>

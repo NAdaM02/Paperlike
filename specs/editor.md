@@ -194,13 +194,17 @@ over only the styles that were actually set, never the plain default font or col
   the background pattern — blank, dots, lines or grid, icons only — and a
   background slider (default about 88% paper; older folds use that too). Dots,
   lines and grid use the page spacing, anchored at the collapse chevron so they
-  move with the fold instead of lining up with the page. Anything created inside it
+  move with the fold instead of lining up with the page. Like the page pattern, the
+  dots and lines keep their screen size at any zoom and drop out where the page
+  pattern does (re-drawn when a pan or zoom settles). Anything created inside it
   belongs to it. Dragging a member past the edge grows the frame instead of
   releasing the member. Drag the top grip to move the fold and its contents;
   drag the side edges, the bottom edge, or the bottom-right corner to set a
   minimum size. The chevron collapses it to a small note icon at the top-left.
   A drag-selection over that icon selects the fold. Click the icon to expand,
   drag it to move the collapsed fold. Deleting the fold deletes what is inside.
+  In the PDF a collapsed fold prints as its icon labelled L1, L2, … and its contents
+  follow the note's pages under that label (export.md §1.0); an open fold prints in place.
 - Ribbon "Insert image": file dialog (filter: png/jpg/jpeg/gif/bmp/webp), multiple
   selection allowed. Images are inserted at the viewport center, at natural size
   capped to 60% of viewport. Several images stack like PDF pages: all take the
@@ -221,7 +225,7 @@ over only the styles that were actually set, never the plain default font or col
   Explorer land where they're dropped (a dashed frame shows while dragging), and
   pasted files land at the view center. Pictures and PDFs still become images and
   joined PDF pages; everything else becomes a file chip. Several chips stack
-  downwards. Files over 100 MB and folders are refused with a toast.
+  downwards. Folders are refused with a toast.
 - A chip shows a page icon with the extension, the file name (ellipsis when long)
   and the size. It moves, selects, locks, copies and deletes like an image; it
   can't be resized. An audio file (mp3, m4a, wav, ogg, aac, flac, opus) is a
@@ -282,7 +286,12 @@ inserts a fold.
   within 8°).
   A selected stroke or shape shows its real bounds and a grip above them; drag the
   ink or the grip to move it. A marquee shows that same frame on every hit, and
-  dragging one selected drawing moves the whole selection.
+  dragging one selected drawing moves the whole selection. Zoomed in, the frame, the
+  grip and the resize notch keep their screen size; a frame is at least 12 px, centred
+  on a dot, and on a selection under about 28 screen px the notch sits just off the
+  corner instead of on it. Drawings are placed to a fraction of a note pixel (the
+  fraction is applied inside the SVG, since `left`/`top` round to whole note pixels
+  before the zoom), so a small object moves smoothly at any zoom.
   **Hold the right mouse button** in Pen, Marker, or a shape tool (rectangle,
   ellipse, line, arrow) to erase temporarily
   (current eraser mode/size); releasing returns to the tool. The stylus side
@@ -307,7 +316,15 @@ inserts a fold.
   canvas above the page, one canvas pixel per device pixel, sized to the stroke
   plus a margin. The page underneath is not re-rendered or re-layered per sample,
   so drawing costs the same in an empty note and in one with thousands of strokes.
+  Each frame repaints only the box around the part of the stroke that changed (its tail).
   On release the stroke becomes a normal drawing object and the canvas hides.
+  Handwriting: when the next pen stroke starts before the last one has committed, the
+  last one waits on a second overlay canvas instead of being saved inside that pen-down
+  (`src/inkQueue.ts`). The run of strokes is saved in one update when the pen pauses,
+  still one undo entry per stroke. Any other input (a key, a click outside the canvas,
+  the eraser end, the wheel, leaving the window) saves the waiting strokes first, and a
+  key or an outside click also commits a stroke whose pen just lifted, so Ctrl+Z right
+  after writing takes back the newest stroke. Marker and Smart strokes are not held.
 - **Marker** (highlighter): like the pen (smoothing, Shift = straight), but wide
   (S/M/L = 8/14/22 DIP, `[` `]` step) with flat ends and its own pastel colours
   (yellow, green, blue, pink, orange). Stored as a stroke with `highlighter: true`
@@ -321,7 +338,9 @@ inserts a fold.
   and Delete, restyle, and Ctrl+C work on the catch.
   An empty catch keeps the Lasso tool.
 - **Eraser**: shows a ring of the eraser size (S/M/L = 6/12/24 screen px radius,
-  independent of zoom). Two modes, toggled in the action bar or with Shift+E:
+  independent of zoom). Two modes, toggled in the action bar or with Shift+E. The
+  action bar shows them as icons, with the Eraser and also with Pen, Marker and
+  Smart (whose held right-click and stylus eraser end erase in that mode):
   - **Area** (default): removes only what lies under the ring; strokes are split
     into pieces. Unfilled shapes and plain lines are converted to strokes when
     cut; arrows with heads and filled shapes are removed whole.
@@ -407,6 +426,20 @@ sits. Pasted joined pictures get a join id of their own.
 300 text windows and 50 images (2,351 objects, 10 MB file). First save 71 ms, saving again 71 ms,
 reading `note.json` 32 ms, indexing the media 1.3 ms. Opening and saving are not where a heavy note
 is slow.
+
+**A paged note, editor side** (2026-12-12; debug app `src-tauri\target\debug\paperlike-app.exe`, Vite
+dev React, desktop with a 240 Hz display, window 1280×800 at 150% scaling; `note::tests::paged_perf_note`
+— 8 pages, 1,600 strokes, 120 text windows; `dev-tools/perf/large-note.mjs draw 60` and `wheel 120`).
+Writing 60 strokes, every build alike (v1.3.30, v1.4.2, and the live-ink tail repaint after it): frames
+4.2 ms at p50 and 4.3 ms at p95, no long tasks, 0.1 ms per pointer move, about 7 ms to commit a stroke
+(handler) and 8–9 ms until the next frame. Scrolling and Ctrl+wheel zoom (240 wheel steps, warm):
+v1.3.30 dropped 21 frames over 16.7 ms (p99 20.8 ms); the current build drops 2 (p99 12.5 ms). v1.3.30
+also opened paged notes at 142% instead of 100%. A stroke commit in a production build takes about
+1.7 ms on this machine, mostly walking the whole note again (sort, mounted strokes, minimap extent,
+the element list); the first three now take in only the appended stroke. With pen input on, a stroke
+started within the lift wait no longer saves the previous one inside its pen-down: pen-down to idle
+went from 3.6–4.0 ms to 2.4–2.9 ms at p50 (`draw 40 pen`, including up to one 4.2 ms frame), and
+the saving grows with the note and on slower machines.
 
 **Not measured yet:** the editor's frame rate while panning and zooming that note, and the renderer's
 memory. `dev-tools/perf/large-note.mjs` records both (`ipc` times what the editor asks Rust for;

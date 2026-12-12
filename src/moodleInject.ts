@@ -1336,15 +1336,17 @@ export function fileGrabScript(url: string, name: string, token = 0): string {
       var res = await fetch(url, { credentials: "include" });
       if (!res.ok) { await post({ type: "pdf-error", message: "The file returned " + res.status }); return; }
       var buf = new Uint8Array(await res.arrayBuffer());
-      if (buf.length > 40 * 1024 * 1024) { await post({ type: "pdf-error", message: "That file is larger than 40 MB." }); return; }
       if (buf.length < 5) { await post({ type: "pdf-error", message: "The file was empty." }); return; }
+      var rawChunk = 150000;
       var block = 32766;
-      var b64 = "";
-      for (var i = 0; i < buf.length; i += block) b64 += btoa(String.fromCharCode.apply(null, buf.subarray(i, i + block)));
-      var size = 200000;
-      var n = Math.ceil(b64.length / size) || 1;
+      var n = Math.ceil(buf.length / rawChunk) || 1;
       await post({ type: "pdf-begin", name: name || "file", insert: true });
-      for (var c = 0; c < n; c++) await post({ type: "pdf-chunk", i: c, b64: b64.slice(c * size, c * size + size) });
+      for (var c = 0; c < n; c++) {
+        var sub = buf.subarray(c * rawChunk, (c + 1) * rawChunk);
+        var b64 = "";
+        for (var i = 0; i < sub.length; i += block) b64 += btoa(String.fromCharCode.apply(null, sub.subarray(i, i + block)));
+        await post({ type: "pdf-chunk", i: c, b64: b64 });
+      }
       await post({ type: "pdf-end", count: n });
     } catch (e) {
       try { await post({ type: "pdf-error", message: String(e).slice(0, 300) }); } catch (e2) {}
@@ -1490,19 +1492,21 @@ export const FILE_ACTIONS_SCRIPT = `(function () {
         var found = findFileUrl(html, url);
         if (found) { await grab(found, name, true, token, source); return; }
       }
-      if (buf.length > 40 * 1024 * 1024) { await post({ type: "pdf-error", message: "That file is larger than 40 MB.", token: token }); return; }
       if (buf.length < 5 || !isFileBytes(buf)) { await post({ type: "pdf-error", message: "That file can't be added to a note.", token: token }); return; }
       if (token && isPdfBytes(buf)) {
         var shape = pdfShape(buf);
         await post({ type: "pdf-ghost", pages: shape.pages, aspect: shape.aspect, token: token });
       }
+      var rawChunk = 150000;
       var block = 32766;
-      var b64 = "";
-      for (var i = 0; i < buf.length; i += block) b64 += btoa(String.fromCharCode.apply(null, buf.subarray(i, i + block)));
-      var size = 200000;
-      var n = Math.ceil(b64.length / size) || 1;
+      var n = Math.ceil(buf.length / rawChunk) || 1;
       await post({ type: "pdf-begin", name: name || "file", insert: !source, source: !!source, token: token });
-      for (var c = 0; c < n; c++) await post({ type: "pdf-chunk", i: c, b64: b64.slice(c * size, c * size + size) });
+      for (var c = 0; c < n; c++) {
+        var sub = buf.subarray(c * rawChunk, (c + 1) * rawChunk);
+        var b64 = "";
+        for (var i = 0; i < sub.length; i += block) b64 += btoa(String.fromCharCode.apply(null, sub.subarray(i, i + block)));
+        await post({ type: "pdf-chunk", i: c, b64: b64 });
+      }
       await post({ type: "pdf-end", count: n });
     } catch (e) {
       try { await post({ type: "pdf-error", message: String(e).slice(0, 300), token: token }); } catch (e2) {}

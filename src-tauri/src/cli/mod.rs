@@ -268,7 +268,8 @@ fn launch_gui(path: Option<&str>) -> Result<()> {
 /// Start or focus the GUI, optionally pre-opening a path.
 #[cfg(not(target_os = "macos"))]
 fn launch_gui(path: Option<&str>) -> Result<()> {
-    let gui = sibling_exe("Paperlike")?;
+    let me = std::env::current_exe().context("cannot determine current exe path")?;
+    let gui = gui_beside(&me)?;
     let mut cmd = Command::new(&gui);
     if let Some(p) = path {
         cmd.arg(p);
@@ -419,7 +420,7 @@ fn notes_in(dir: &Path) -> Vec<String> {
 }
 
 fn is_note_path(p: &Path) -> bool {
-    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("note"))
+    crate::note::is_note_path(p)
 }
 
 /// A path to an existing file, or a note name (see `all_notes`).
@@ -469,19 +470,64 @@ fn cmd_complete(command: &str, prefix: Option<&str>) -> Result<()> {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// Path to a sibling executable in the same directory as the running binary.
-#[cfg(windows)]
-fn sibling_exe(name: &str) -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("cannot determine current exe path")?;
-    let dir = exe.parent().context("exe has no parent directory")?;
-    let path = dir.join(format!("{name}.exe"));
-    if !path.exists() {
-        bail!("{name}.exe not found next to {}", exe.display());
+/// The Paperlike window program next to `me`, this command line program.
+///
+/// Installed, that is `Paperlike.exe`. A cargo build names this program `paperlike.exe` and the
+/// window `paperlike-app.exe`; Windows names ignore case, so there `Paperlike.exe` is this very
+/// file, and starting it started this program again, which started it again, without end.
+fn gui_beside(me: &Path) -> Result<PathBuf> {
+    let dir = me.parent().context("exe has no parent directory")?;
+    for name in ["Paperlike", "paperlike-app"] {
+        let path = dir.join(format!("{name}.exe"));
+        if path.is_file() && !same_file(&path, me) {
+            return Ok(path);
+        }
     }
-    Ok(path)
+    bail!("the Paperlike app was not found next to {}", me.display())
 }
 
-/// Path to a sibling executable in the same directory as the running binary.
-#[cfg(not(windows))]
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir_with(files: &[&str]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pl_cli_gui_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in files {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn the_window_program_is_never_this_program() {
+        // Cargo build: this is paperlike.exe, the window is paperlike-app.exe.
+        let dir = dir_with(&["paperlike.exe", "paperlike-app.exe"]);
+        let gui = gui_beside(&dir.join("paperlike.exe")).unwrap();
+        assert!(gui.to_string_lossy().ends_with("paperlike-app.exe"));
+        // Nothing else beside it: an error, not this program again.
+        let alone = dir_with(&["paperlike.exe"]);
+        assert!(gui_beside(&alone.join("paperlike.exe")).is_err());
+        // Installed layout: the window is Paperlike.exe beside a differently named program.
+        let installed = dir_with(&["Paperlike.exe", "paperlike-cli.exe"]);
+        let gui = gui_beside(&installed.join("paperlike-cli.exe")).unwrap();
+        assert!(gui.to_string_lossy().ends_with("Paperlike.exe"));
+        for d in [dir, alone, installed] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+/// Path to a sibling executable in the same directory as the running binary (macOS: the app
+/// binary of a development build, which has no bundle).
+#[cfg(target_os = "macos")]
 fn sibling_exe(name: &str) -> Result<PathBuf> {
     let exe = std::env::current_exe().context("cannot determine current exe path")?;
     let dir = exe.parent().context("exe has no parent directory")?;

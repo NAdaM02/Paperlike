@@ -291,7 +291,10 @@ pub struct AppPaths {
 
 impl AppPaths {
     pub fn resolve() -> Self {
-        let root = dirs_appdata().join("Paperlike");
+        Self::from_root(dirs_appdata().join("Paperlike"))
+    }
+
+    pub fn from_root(root: PathBuf) -> Self {
         Self {
             settings: root.join("settings.json"),
             home: root.join("home.json"),
@@ -330,6 +333,57 @@ pub fn cache_dir(sub: &str) -> PathBuf {
     #[cfg(not(target_os = "macos"))]
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join("Paperlike").join("cache").join(sub)
+}
+
+/// Throwaway quick notes: `%LOCALAPPDATA%\Paperlike\cache\scratch`.
+pub fn scratch_dir() -> PathBuf {
+    cache_dir("scratch")
+}
+
+fn norm_path(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    stripped.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+/// True when `path` lives inside `scratch_dir()`.
+pub fn is_scratch(path: &Path) -> bool {
+    let p = norm_path(path);
+    let d = norm_path(&scratch_dir());
+    !d.is_empty() && (p == d || p.starts_with(&format!("{d}\\")))
+}
+
+/// Removes everything in `scratch_dir()` on exit.
+pub fn clear_scratch_dir() {
+    let dir = scratch_dir();
+    if dir.exists() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Removes scratch note files written before `before` (left behind by a crash or force-quit).
+pub fn clean_scratch_before(before: std::time::SystemTime) {
+    let dir = scratch_dir();
+    let Ok(entries) = fs::read_dir(&dir) else { return };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let is_note = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("note") || e.eq_ignore_ascii_case("notp"));
+        if !is_note {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .is_none_or(|t| t < before);
+        if stale {
+            let _ = fs::remove_file(p);
+        }
+    }
+    let _ = fs::remove_dir(&dir);
 }
 
 /// Deletes files in `dir` older than `days`, then `dir` itself when it is left empty.

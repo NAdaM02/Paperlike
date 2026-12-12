@@ -17,6 +17,77 @@ import { StillImage } from "../stillImage";
 /** What one export page draws when PDF pages and notes are paged apart (Rust `PageFilter`). */
 export type PageOnly = { ids: Set<string>; pdfSlots: [number, number, number, number][] };
 
+/**
+ * One collapsed fold (or a part of a tall one) on a fold appendix sheet (Rust `FoldSection`).
+ * Collapsed folds print as a labelled marker (L1, L2, ...) and their contents follow the note's
+ * pages under that label, so nothing in a fold is lost on paper.
+ */
+export type FoldSection = {
+  fold: string;
+  label: string;
+  continued: boolean;
+  /** Page (1-based) the fold's marker is on. */
+  fromPage?: number | null;
+  /** Canvas area shown, and its scale on the sheet. */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  scale: number;
+  /** Heading's top-left on the sheet (DIP); the area starts FOLD_HEAD_DIP below. */
+  left: number;
+  top: number;
+  ids: string[];
+  pdfSlots: [number, number, number, number][];
+};
+
+/** Heading line above a fold on an appendix sheet. Same as Rust `FOLD_HEAD_DIP`. */
+export const FOLD_HEAD_DIP = 26;
+
+/** The folds of one appendix sheet, placed in sheet coordinates (DIP). */
+export function FoldSections({ note, sections }: { note: NotePayload; sections: FoldSection[] }) {
+  return (
+    <>
+      {sections.map((s, i) => {
+        const fold = note.doc.canvas.objects.find((o) => o.id === s.fold);
+        const reveal = new Set(fold?.type === "group" ? fold.children : s.ids);
+        return (
+          <div key={`${s.fold}-${i}`}>
+            <div className="fold-section-head" style={{ left: s.left, top: s.top, height: FOLD_HEAD_DIP }}>
+              <span className="fold-section-label">{s.label}</span>
+              {s.continued ? (
+                <span className="fold-section-from">(continued)</span>
+              ) : s.fromPage ? (
+                <span className="fold-section-from">· from page {s.fromPage}</span>
+              ) : null}
+            </div>
+            <div
+              className="pdf-static"
+              style={{
+                position: "absolute",
+                left: s.left,
+                top: s.top + FOLD_HEAD_DIP,
+                width: s.w * s.scale,
+                height: s.h * s.scale,
+                overflow: "hidden",
+              }}
+            >
+              <div style={{ position: "absolute", transformOrigin: "0 0", transform: `scale(${s.scale}) translate(${-s.x}px, ${-s.y}px)` }}>
+                <PdfStatic
+                  note={note}
+                  view={{ x: s.x, y: s.y, w: s.w, h: s.h }}
+                  only={{ ids: new Set(s.ids), pdfSlots: s.pdfSlots }}
+                  reveal={reveal}
+                />
+              </div>
+            </div>
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
 export function LazyPdfStatic({
   note,
   view,
@@ -24,6 +95,7 @@ export function LazyPdfStatic({
   originX,
   originY,
   only,
+  foldLabels,
   onActivate,
 }: {
   note: NotePayload;
@@ -32,6 +104,7 @@ export function LazyPdfStatic({
   originX: number;
   originY: number;
   only: PageOnly | null;
+  foldLabels?: Record<string, string>;
   onActivate: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -57,7 +130,7 @@ export function LazyPdfStatic({
             transform: `scale(${scale}) translate(${-originX}px, ${-originY}px)`,
           }}
         >
-          <PdfStatic note={note} view={view} only={only} />
+          <PdfStatic note={note} view={view} only={only} foldLabels={foldLabels} />
         </div>
       )}
     </div>
@@ -69,12 +142,18 @@ export function PdfStatic({
   view,
   only,
   stamp,
+  foldLabels,
+  reveal,
 }: {
   note: NotePayload;
   view: PdfCanvasView;
   only: PageOnly | null;
   /** Export: these PDF objects (by id) are left empty here and placed as vector graphics afterwards. */
   stamp?: Set<string>;
+  /** Collapsed folds' labels (L1, ...), shown beside their markers. */
+  foldLabels?: Record<string, string>;
+  /** Members of a collapsed fold to draw anyway (its section on an appendix sheet). */
+  reveal?: Set<string>;
 }) {
   const hidden = collapsedIds(note.doc.canvas.objects);
   const slotClip = only?.pdfSlots.length
@@ -85,7 +164,7 @@ export function PdfStatic({
       {[...note.doc.canvas.objects]
         .sort((a, b) => (a.type === "pdf" ? 0 : 1) - (b.type === "pdf" ? 0 : 1) || a.z - b.z)
         .map((o) => {
-          if (hidden.has(o.id)) return null;
+          if (hidden.has(o.id) && !reveal?.has(o.id)) return null;
           if (only && o.type !== "pdf" && !only.ids.has(o.id)) return null;
           if (only && o.type === "pdf" && !slotClip) return null;
           if (o.type === "text") {
@@ -123,6 +202,7 @@ export function PdfStatic({
             return (
               <div key={o.id} className="fold-mark" style={{ position: "absolute", left: o.marker_x ?? o.x, top: o.marker_y ?? o.y, width: 28, height: 28, zIndex: 2 + o.z }}>
                 <FoldMark />
+                {foldLabels?.[o.id] && <span className="fold-mark-label">{foldLabels[o.id]}</span>}
               </div>
             );
           }

@@ -150,7 +150,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         update(&repo, &path, false).unwrap();
         assert!(!out.exists());
-        assert!(read_state(&repo).get(&k).is_none());
+        assert!(!read_state(&repo).contains_key(&k));
         let _ = std::fs::remove_dir_all(repo);
     }
 }

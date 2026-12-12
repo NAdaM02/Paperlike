@@ -37,7 +37,6 @@ const LABEL: &str = "moodle";
 const DEFAULT_URL: &str = "https://www.moodle.tum.de/my/courses.php";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_MSG: usize = 256 * 1024;
-const MAX_PDF: usize = 40 * 1024 * 1024;
 #[cfg(not(windows))]
 const UNSUPPORTED: &str = "Moodle is only available on Windows.";
 
@@ -164,13 +163,25 @@ mod win {
     struct PdfBuild {
         name: String,
         next: u32,
-        b64: String,
+        temp_path: Option<PathBuf>,
+        writer: Option<std::io::BufWriter<std::fs::File>>,
+        tail: String,
+        head: Vec<u8>,
         failed: Option<String>,
         /// Put the file straight into the open note, instead of only offering it.
         insert: bool,
         /// Send the file to the Gemini notebook instead.
         source: bool,
         token: u64,
+    }
+
+    impl Drop for PdfBuild {
+        fn drop(&mut self) {
+            self.writer.take();
+            if let Some(p) = self.temp_path.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
     }
 
     pub fn show(app: AppHandle, state: &AppState, url: String, bounds: Bounds) -> Result<bool, String> {
@@ -452,7 +463,7 @@ mod win {
                     emit_download(&app2, None, &name2, "error", "The download was not a PDF.");
                     return Ok(());
                 }
-                match crate::media::import_path(&dest2, MAX_PDF as u64) {
+                match crate::media::import_path(&dest2) {
                     Ok(stored) => emit_download(&app2, Some(&stored), &name2, "completed", ""),
                     Err(e) => emit_download(&app2, None, &name2, "error", &e.to_string()),
                 }
@@ -1058,58 +1069,101 @@ mod win {
 
     impl PdfBuild {
         fn begin(v: &Value) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
             let name = clip(v.get("name").and_then(|n| n.as_str()).unwrap_or("download.pdf"), 180);
             let insert = v.get("insert").and_then(|n| n.as_bool()).unwrap_or(false);
             let source = v.get("source").and_then(|n| n.as_bool()).unwrap_or(false);
             let token = v.get("token").and_then(|n| n.as_u64()).unwrap_or(0);
-            Self { name, next: 0, b64: String::new(), failed: None, insert, source, token }
+            let dir = crate::state::cache_dir("downloads");
+            let (temp_path, writer, failed) = match std::fs::create_dir_all(&dir) {
+                Ok(()) => {
+                    let path = dir.join(format!("chunk-{}.bin", SEQ.fetch_add(1, Ordering::Relaxed)));
+                    match std::fs::File::create(&path) {
+                        Ok(f) => (Some(path), Some(std::io::BufWriter::new(f)), None),
+                        Err(_) => (None, None, Some("Could not prepare the download.".into())),
+                    }
+                }
+                Err(_) => (None, None, Some("Could not prepare the download.".into())),
+            };
+            Self {
+                name,
+                next: 0,
+                temp_path,
+                writer,
+                tail: String::new(),
+                head: Vec::new(),
+                failed,
+                insert,
+                source,
+                token,
+            }
         }
 
         fn push(&mut self, v: &Value) {
+            use std::io::Write;
             if self.failed.is_some() {
                 return;
             }
             let i = v.get("i").and_then(|n| n.as_u64()).unwrap_or(u64::MAX);
             let chunk = v.get("b64").and_then(|s| s.as_str()).unwrap_or("");
-            if i != u64::from(self.next) || chunk.len() > 262_144 || self.b64.len() + chunk.len() > MAX_PDF * 2 {
+            if i != u64::from(self.next)
+                || chunk.len() > 262_144
+                || !chunk.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            {
                 self.failed = Some("The PDF transfer was interrupted.".into());
                 return;
             }
-            if !chunk.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) {
-                self.failed = Some("The PDF transfer was interrupted.".into());
-                return;
+            self.tail.push_str(chunk);
+            let full = self.tail.len() - (self.tail.len() % 4);
+            if full > 0 {
+                let Ok(bytes) = B64.decode(&self.tail.as_bytes()[..full]) else {
+                    self.failed = Some("The file transfer was interrupted.".into());
+                    return;
+                };
+                self.tail.drain(..full);
+                if self.head.len() < 1024 {
+                    let take = bytes.len().min(1024 - self.head.len());
+                    self.head.extend_from_slice(&bytes[..take]);
+                }
+                let Some(w) = self.writer.as_mut() else {
+                    self.failed = Some("Could not save the file.".into());
+                    return;
+                };
+                if w.write_all(&bytes).is_err() {
+                    self.failed = Some("Could not save the file.".into());
+                    return;
+                }
             }
-            self.b64.push_str(chunk);
             self.next += 1;
         }
     }
 
     fn finish_pdf(app: &AppHandle, pdf: &mut Option<PdfBuild>, count: Option<u64>) {
-        let Some(build) = pdf.take() else { return };
-        if let Some(message) = build.failed {
+        use std::io::Write;
+        let Some(mut build) = pdf.take() else { return };
+        if let Some(message) = build.failed.take() {
             emit_download_to(app, None, &build.name, "error", &message, false, build.token);
             return;
         }
-        if count.is_some_and(|n| n != u64::from(build.next)) {
+        if count.is_some_and(|n| n != u64::from(build.next)) || !build.tail.is_empty() {
             emit_download_to(app, None, &build.name, "error", "The PDF transfer was interrupted.", false, build.token);
             return;
         }
-        let bytes = match B64.decode(build.b64.as_bytes()) {
-            Ok(b) => b,
-            Err(_) => {
-                emit_download_to(app, None, &build.name, "error", "The file transfer was interrupted.", false, build.token);
+        if let Some(mut w) = build.writer.take() {
+            if w.flush().is_err() {
+                emit_download_to(app, None, &build.name, "error", "Could not save the file.", false, build.token);
                 return;
             }
-        };
-        let Some(ext) = sniff_ext(&bytes) else {
+        }
+        let Some(ext) = sniff_ext(&build.head) else {
             emit_download_to(app, None, &build.name, "error", "That file can't be added to a note.", false, build.token);
             return;
         };
-        if bytes.len() > MAX_PDF {
-            emit_download_to(app, None, &build.name, "error", "That file is too large.", false, build.token);
+        let Some(path) = build.temp_path.as_deref() else {
+            emit_download_to(app, None, &build.name, "error", "Could not save the file.", false, build.token);
             return;
-        }
-        match crate::media::put_bytes(&bytes, ext) {
+        };
+        match crate::media::import_path_as(path, ext) {
             Ok(stored) => emit_download_full(app, Some(&stored), &build.name, "completed", "", build.insert, build.source, build.token),
             Err(e) => emit_download_to(app, None, &build.name, "error", &e.to_string(), false, build.token),
         }
@@ -1750,6 +1804,29 @@ impl Drop for DragChip {
             let long = format!("{}.pdf", "x".repeat(200));
             assert!(sanitize_pdf_name(&long).chars().count() <= 80);
             assert!(sanitize_pdf_name(&long).ends_with(".pdf"));
+        }
+
+        #[test]
+        fn pdf_build_streams_chunks_to_temp_and_cleans_up() {
+            use std::io::Write;
+            let raw = b"%PDF-1.7\nstreamed-payload-across-chunks";
+            let b64 = B64.encode(raw);
+            let mut build = PdfBuild::begin(&json!({"name": "deck.pdf", "insert": true}));
+            assert!(build.failed.is_none());
+            let temp = build.temp_path.clone().expect("temp file created");
+            // Split across uneven base64 boundaries to exercise tail carry-over.
+            let parts = [&b64[..5], &b64[5..12], &b64[12..]];
+            for (i, part) in parts.iter().enumerate() {
+                build.push(&json!({"i": i as u64, "b64": *part}));
+            }
+            assert!(build.failed.is_none());
+            assert!(build.tail.is_empty());
+            build.writer.as_mut().unwrap().flush().unwrap();
+            build.writer.take();
+            assert_eq!(sniff_ext(&build.head), Some("pdf"));
+            assert_eq!(std::fs::read(&temp).unwrap(), raw);
+            drop(build);
+            assert!(!temp.exists());
         }
 
     }

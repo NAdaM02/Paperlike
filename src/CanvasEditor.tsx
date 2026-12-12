@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 import {
   api,
   CanvasObject,
@@ -17,6 +18,7 @@ import {
   GroupObject,
   ImageObject,
   newId,
+  NoteDocument,
   NotePayload,
   PaperStyle,
   PdfLayout,
@@ -56,21 +58,51 @@ import {
   toggleBorders,
   type CellCoord,
 } from "./tableOps";
-import { ContextMenu, MenuItem, fitImage } from "./ui";
+import { ConfirmDialog, ConfirmState, ContextMenu, MenuItem, fitImage } from "./ui";
 import { studyMenuItems } from "./StudyMenu";
-import { dotPoints, EraserMode, eraseSweep, lassoHits, smoothPoints, strokePath } from "./eraser";
+import { dotPoints, EraserMode, eraseSweep, lassoHits, smoothPoints, strokePath, traceStrokePath } from "./eraser";
 import { drawingTouchesRect, lassoLoop, pushLassoPoint, refineSmartStroke } from "./inkGesture";
-import { markerOutlinePath, outlinePath, pressureHitWidth, pushPenSample, smoothInk, strokeOutline, strokeRuns } from "./ink";
+import {
+  markerOutlinePath,
+  outlinePath,
+  pressureHitWidth,
+  pushPenSample,
+  smoothInk,
+  strokeOutline,
+  strokeOutlineSides,
+  liveInkDirty,
+  strokeRuns,
+  traceOutline,
+  type LiveInkGeom,
+} from "./ink";
 import { StillImage } from "./stillImage";
-import { imageSizeOf, isMotion, mediaBytes, mediaUrl, MediaInfo, openMedia, putMedia, saveMediaAs } from "./media";
+import { clipboardImage, imageSizeOf, isMotion, mediaBytes, mediaUrl, MediaInfo, openMedia, putMedia, saveMediaAs } from "./media";
 import { ArrowInk } from "./ArrowInk";
 import { FileChip, IMAGE_EXTS, audioMaxHeight, fileChipBox, fileExt, isAudioName } from "./fileChip";
 import { messages } from "./copy/messages";
 import { IcExpand } from "./icons";
 import { installTextClipboard } from "./textClipboard";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { appendedTail, sortedAppend } from "./appendOnly";
+import { addStrokes, undoBases, type PendingStroke } from "./inkQueue";
 import { arrowHeadOf, arrowHeadPoints, scaleDrawing, shaftIsStraight, smoothFreeShaft, type Pt } from "./drawGeom";
 import { isMod, keyLabel } from "./platform";
+import {
+  appendPages,
+  clampObjectToPage,
+  deletePage,
+  duplicatePage,
+  hasObjectsOnPage,
+  insertPage,
+  nearestPage,
+  objectCenter,
+  pageAt,
+  pagedOf,
+  pageRect,
+  pagesBounds,
+  pageSize,
+  type Paged,
+} from "./paged";
 
 /** How long a lifted pen still counts as "in use" for palm rejection. */
 const PEN_PALM_MS = 500;
@@ -152,9 +184,15 @@ export type CanvasViewApi = {
 };
 
 /** Editor background pattern; follows pan and zoom like real paper. */
+/** Pattern spacing in note units. Below PATTERN_MIN_PX on screen the pattern is left out. */
+function foldPatternStep(paper: PaperStyle): number {
+  return paper === "lines" ? 28 : 22;
+}
+const PATTERN_MIN_PX = 6;
+
 function paperBackground(paper: PaperStyle, cam: { x: number; y: number; z: number }): React.CSSProperties {
-  const step = (paper === "lines" ? 28 : 22) * cam.z;
-  if (paper === "blank" || step < 6) return { backgroundImage: "none" };
+  const step = foldPatternStep(paper) * cam.z;
+  if (paper === "blank" || step < PATTERN_MIN_PX) return { backgroundImage: "none" };
   const line = "var(--canvas-line)";
   if (paper === "lines") {
     return {
@@ -181,23 +219,27 @@ function paperBackground(paper: PaperStyle, cam: { x: number; y: number; z: numb
  * Pattern inside a fold. The page pattern is locked to the note; a fold's pattern
  * is locked to its collapse chevron (8px right of the frame, 8px above it) so the
  * dots travel with the fold.
+ * Spacing is in note units, so it zooms like the page pattern. Dots and lines are kept at
+ * the page pattern's screen size by `--fold-ink` (1 / zoom), which `paintZoomVars` sets.
  */
 function foldPaperStyle(g: GroupObject): React.CSSProperties {
   const wash = `color-mix(in srgb, var(--paper) ${Math.round((g.fill ?? 0.88) * 100)}%, transparent)`;
   const paper = g.paper ?? "blank";
   if (paper === "blank") return { background: wash };
-  const step = paper === "lines" ? 28 : 22;
+  const step = foldPatternStep(paper);
   const line = "var(--canvas-line)";
   const dot = "var(--canvas-dot)";
+  const w = "calc(1px * var(--fold-ink, 1))";
+  const r = "calc(1.2px * var(--fold-ink, 1))";
   // Chevron center, in the field's own coordinates.
   const anchorX = 8;
   const anchorY = -8;
   const image =
     paper === "lines"
-      ? `linear-gradient(to bottom, ${line} 1px, transparent 1px)`
+      ? `linear-gradient(to bottom, ${line} ${w}, transparent ${w})`
       : paper === "grid"
-        ? `linear-gradient(to right, ${line} 1px, transparent 1px), linear-gradient(to bottom, ${line} 1px, transparent 1px)`
-        : `radial-gradient(${dot} 1.2px, transparent 1.2px)`;
+        ? `linear-gradient(to right, ${line} ${w}, transparent ${w}), linear-gradient(to bottom, ${line} ${w}, transparent ${w})`
+        : `radial-gradient(${dot} ${r}, transparent ${r})`;
   // A dot sits in the middle of its tile; a grid line sits on the tile's edge.
   const oy = paper === "dots" ? anchorY - step / 2 : anchorY;
   const ox = paper === "dots" ? anchorX - step / 2 : anchorX;
@@ -215,7 +257,7 @@ type Props = {
   /** Functional update so rapid changes in the same tick never stomp each other. */
   onUpdate: (fn: (n: NotePayload) => NotePayload) => void;
   /** Push an undo snapshot BEFORE a change. key coalesces rapid same-kind changes. */
-  snapshot: (key: string, coalesceMs?: number) => void;
+  snapshot: (key: string, coalesceMs?: number, base?: (doc: NoteDocument) => NoteDocument) => void;
   tool: Tool;
   drawColor: string;
   drawWidth: number;
@@ -574,8 +616,8 @@ function getSelectedTextTarget(root: HTMLElement, clientX: number, clientY: numb
 
 export function CanvasEditor({
   note,
-  onUpdate,
-  snapshot,
+  onUpdate: onUpdateProp,
+  snapshot: snapshotProp,
   tool,
   drawColor,
   drawWidth,
@@ -607,6 +649,31 @@ export function CanvasEditor({
   canEdit = true,
   dragGhost = null,
 }: Props) {
+  /* ── Pen strokes saved together (inkQueue.ts) ──
+     A pen stroke that ends because the next one begins waits in `inkQueue`, drawn on the
+     pending-ink canvas, and the whole run is saved once the pen pauses. Every other edit made
+     here saves the queue first (these two wrappers), and input elsewhere does too (see the
+     window listeners below), so edits stay in order and undo goes stroke by stroke. */
+  const inkQueue = useRef<PendingStroke[]>([]);
+  /** Strokes sent to the note that it may not show yet; an undo step taken now includes them. */
+  const inkSent = useRef<{ stroke: PendingStroke; at: number }[]>([]);
+  const flushInkRef = useRef<(sync: boolean) => void>(() => {});
+  const growDocRef = useRef<(doc: NoteDocument, yBot: number) => NoteDocument>((d) => d);
+  const onUpdate = useCallback(
+    (fn: (n: NotePayload) => NotePayload) => {
+      flushInkRef.current(false);
+      onUpdateProp(fn);
+    },
+    [onUpdateProp],
+  );
+  const snapshot = useCallback(
+    (key: string, coalesceMs?: number) => {
+      flushInkRef.current(false);
+      const sent = inkSent.current.map((s) => s.stroke);
+      snapshotProp(key, coalesceMs, sent.length ? (doc) => addStrokes(doc, sent, growDocRef.current) : undefined);
+    },
+    [snapshotProp],
+  );
   const wrapRef = useRef<HTMLDivElement>(null);
   const worldRef = useRef<HTMLDivElement>(null);
   const zoomChipRef = useRef<HTMLButtonElement>(null);
@@ -622,12 +689,33 @@ export function CanvasEditor({
   const liveInkRef = useRef<HTMLCanvasElement>(null);
   /** Live canvas box in device pixels, and its sub-pixel offset from the pixel grid. */
   const liveInkGrid = useRef({ fx: 0, fy: 0, x: 0, y: 0, w: 0, h: 0 });
+  /** Last live-ink frame, so the next one repaints only what moved. */
+  const liveInkPrev = useRef<{ d: object | null; key: string; geom: LiveInkGeom | null }>({ d: null, key: "", geom: null });
+  /** Ink of queued pen strokes until they are saved (see inkQueue), in screen pixels like the live canvas. */
+  const pendingInkRef = useRef<HTMLCanvasElement>(null);
+  const pendingInkGrid = useRef<{ fx: number; fy: number; w: number; h: number; cam: Camera | null }>({ fx: 0, fy: 0, w: 0, h: 0, cam: null });
+  const inkSafety = useRef(0);
+  /** Screen origin of the canvas for the stroke in progress, read at most once a frame. */
+  const drawOrigin = useRef<{ d: object | null; t: number; left: number; top: number }>({ d: null, t: 0, left: 0, top: 0 });
   const lastEmptyClick = useRef({ t: 0, x: 0, y: 0 });
   const marqueeRaf = useRef(0);
   /** Shift is the shared "reach through" modifier: pick PDF images, move locked items. */
   const [shiftHeld, setShiftHeld] = useState(false);
   const shiftRef = useRef(false);
   const [hoverLocked, setHoverLocked] = useState<string | null>(null);
+  const hoverLockedRef = useRef<string | null>(null);
+  const hoverBlockedRef = useRef(false);
+  const setHoverLockedIfChanged = (next: string | null) => {
+    if (hoverLockedRef.current === next) return;
+    hoverLockedRef.current = next;
+    setHoverLocked(next);
+  };
+  const setHoverBlockedIfChanged = (next: boolean) => {
+    if (hoverBlockedRef.current === next) return;
+    hoverBlockedRef.current = next;
+    wrapRef.current?.classList.toggle("paged-blocked", next);
+  };
+  const [pageConfirm, setPageConfirm] = useState<ConfirmState>(null);
   /** Last piece dropped out of each joined PDF this session, so the next drop lands below it. */
   const lastDrop = useRef<Map<string, { x: number; y: number; w: number; h: number }>>(new Map());
   useEffect(() => {
@@ -690,6 +778,12 @@ export function CanvasEditor({
   onLiveCamRef.current = onLiveCam;
   const lockedRef = useRef(lockedView);
   lockedRef.current = lockedView;
+  // Keyed on the page settings, not the canvas: a stroke or text edit replaces the canvas object.
+  const pagedRaw = note.doc.canvas.paged;
+  const paged = useMemo(() => pagedOf({ paged: pagedRaw } as NoteDocument["canvas"]), [pagedRaw]);
+  const pagedRef = useRef<Paged | null>(paged);
+  pagedRef.current = paged;
+  const didInitPagedCam = useRef(false);
   const camRef = useRef(cam);
   const camCullKey = useRef("");
   /** Note-unit box whose strokes are mounted (see nearView). */
@@ -698,6 +792,27 @@ export function CanvasEditor({
   const wheelCamFlush = useRef(0);
   const textSelWheelAcc = useRef(0);
   const textSelWheelTimer = useRef(0);
+  const hoverOriginRef = useRef<{ t: number; left: number; top: number }>({ t: 0, left: 0, top: 0 });
+  const resetViewCam = (): Camera => {
+    const p = pagedRef.current;
+    const wb = wrapBoxRef.current;
+    if (!p || !(wb.w > 0)) return { x: 60, y: 40, z: 1 };
+    const ps = pageSize(p);
+    const z = Math.max(0.15, Math.min(1, (wb.w * 0.9) / ps.w));
+    return { z, x: (wb.w - ps.w * z) / 2, y: 24 };
+  };
+  const clampCam = (c: Camera): Camera => {
+    const p = pagedRef.current;
+    const wb = wrapBoxRef.current;
+    if (!p || lockedRef.current || !(wb.w > 0) || !(c.z > 0)) return c;
+    const ps = pageSize(p);
+    const bounds = pagesBounds(p);
+    const vcx = (wb.w / 2 - c.x) / c.z;
+    const vcy = (wb.h / 2 - c.y) / c.z;
+    const cx = Math.max(-ps.w, Math.min(2 * ps.w, vcx));
+    const cy = Math.max(-ps.h / 2, Math.min(bounds.h + ps.h / 2, vcy));
+    return { x: wb.w / 2 - cx * c.z, y: wb.h / 2 - cy * c.z, z: c.z };
+  };
   /** Apply camera to the world/paper/chrome without React. Pan and zoom stay smooth on big notes. */
   const paintCam = (c: Camera) => {
     camRef.current = c;
@@ -705,10 +820,18 @@ export function CanvasEditor({
     if (world) world.style.transform = `translate(${c.x}px, ${c.y}px) scale(${c.z})`;
     const wrap = wrapRef.current;
     if (wrap) {
-      const bg = paperBackground(paperRef.current, c);
-      wrap.style.backgroundImage = typeof bg.backgroundImage === "string" ? bg.backgroundImage : "";
-      wrap.style.backgroundSize = typeof bg.backgroundSize === "string" ? bg.backgroundSize : "";
-      wrap.style.backgroundPosition = typeof bg.backgroundPosition === "string" ? bg.backgroundPosition : "";
+      if (pagedRef.current) {
+        if (wrap.style.backgroundImage) {
+          wrap.style.backgroundImage = "";
+          wrap.style.backgroundSize = "";
+          wrap.style.backgroundPosition = "";
+        }
+      } else {
+        const bg = paperBackground(paperRef.current, c);
+        wrap.style.backgroundImage = typeof bg.backgroundImage === "string" ? bg.backgroundImage : "";
+        wrap.style.backgroundSize = typeof bg.backgroundSize === "string" ? bg.backgroundSize : "";
+        wrap.style.backgroundPosition = typeof bg.backgroundPosition === "string" ? bg.backgroundPosition : "";
+      }
     }
     if (zoomChipRef.current) zoomChipRef.current.textContent = `${Math.round(c.z * 100)}%`;
     const mm = mmLayoutRef.current;
@@ -720,6 +843,31 @@ export function CanvasEditor({
       viewEl.style.width = `${view.w * mm.s}px`;
       viewEl.style.height = `${view.h * mm.s}px`;
     }
+  };
+  /**
+   * Zoom-dependent sizes, set on the few elements that need them. A variable on the world
+   * would restyle every object, so it is never set there. Runs when the camera settles and
+   * after renders; mid-gesture the world moves as one image.
+   * - Fold patterns keep the page pattern's screen size: `--fold-ink` (1 / zoom), and the
+   *   pattern off where it would be denser than the page's cut-off.
+   * - Selection chrome on drawings (`.zk`) keeps its screen size zoomed in: `--zk` (1 / zoom, at most 1).
+   */
+  const paintZoomVars = (z: number) => {
+    const world = worldRef.current;
+    if (!world || !(z > 0)) return;
+    const zk = String(Math.round((1 / Math.max(1, z)) * 1e4) / 1e4);
+    world.querySelectorAll<HTMLElement>(".zk").forEach((el) => {
+      if (el.style.getPropertyValue("--zk") !== zk) el.style.setProperty("--zk", zk);
+    });
+    const k = String(Math.round((1 / z) * 1e4) / 1e4);
+    world.querySelectorAll<HTMLElement>(".fold-field[data-paper]").forEach((el) => {
+      if (el.style.getPropertyValue("--fold-ink") !== k) el.style.setProperty("--fold-ink", k);
+      const off = foldPatternStep(el.dataset.paper as PaperStyle) * z < PATTERN_MIN_PX;
+      if ((el.dataset.patternOff === "1") !== off) {
+        if (off) el.dataset.patternOff = "1";
+        else delete el.dataset.patternOff;
+      }
+    });
   };
   const cullKeyOf = (c: Camera) => {
     const wb = wrapBoxRef.current;
@@ -742,7 +890,7 @@ export function CanvasEditor({
    * repainting the note; it is drawn sharp again at the new zoom once it stops.
    */
   const nudgeCam = (next: Camera | ((c: Camera) => Camera)) => {
-    const c = typeof next === "function" ? next(camRef.current) : next;
+    const c = clampCam(typeof next === "function" ? next(camRef.current) : next);
     paintCam(c);
     publishLiveCam(c);
     canvasMoved();
@@ -751,6 +899,7 @@ export function CanvasEditor({
     window.clearTimeout(camSettle.current);
     camSettle.current = window.setTimeout(() => {
       worldRef.current?.classList.remove("moving");
+      paintZoomVars(camRef.current.z);
       if (cullKeyOf(camRef.current) !== camCullKey.current) flushCamRef.current();
     }, 140);
     const key = cullKeyOf(c);
@@ -771,8 +920,13 @@ export function CanvasEditor({
   };
   /** Commit camera to React (fit, reset, pan end, cull). */
   const flushCam = (next?: Camera | ((c: Camera) => Camera)) => {
-    const c = next === undefined ? camRef.current : typeof next === "function" ? next(camRef.current) : next;
+    const c = clampCam(
+      next === undefined ? camRef.current : typeof next === "function" ? next(camRef.current) : next,
+    );
+    window.clearTimeout(camSettle.current);
+    worldRef.current?.classList.remove("moving");
     paintCam(c);
+    paintZoomVars(c.z);
     camCullKey.current = cullKeyOf(c);
     publishLiveCam(c);
     canvasMoved();
@@ -789,12 +943,26 @@ export function CanvasEditor({
     camCullKey.current = cullKeyOf(camRef.current);
     publishLiveCam(camRef.current);
   }, [paper, cam]);
+  // A fold added, opened or given a pattern since the camera last settled. Skipped mid-gesture.
+  useLayoutEffect(() => {
+    if (!worldRef.current?.classList.contains("moving")) paintZoomVars(camRef.current.z);
+  });
   useEffect(() => () => {
     window.clearTimeout(wheelCamFlush.current);
     window.clearTimeout(camSettle.current);
     window.clearTimeout(textSelWheelTimer.current);
   }, []);
   const notePathForAnchor = note.path;
+  useEffect(() => {
+    didInitPagedCam.current = false;
+  }, [notePathForAnchor]);
+  useLayoutEffect(() => {
+    if (!didInitPagedCam.current && paged && !lockedView && !initialCam && wrapBox.w > 0) {
+      didInitPagedCam.current = true;
+      flushCam(resetViewCam());
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- fit paged note width once when container opens
+  }, [notePathForAnchor, paged, lockedView, initialCam, wrapBox.w]);
   useEffect(() => {
     const wrap = wrapRef.current;
     if (!wrap) return;
@@ -942,6 +1110,7 @@ export function CanvasEditor({
   const spawnedTextRef = useRef({ t: 0, x: 0, y: 0 });
   /** Bumps when a paste event is handled, so a keydown fallback does not paste twice. */
   const pasteGenRef = useRef(0);
+  const placePastedImageRef = useRef<(stored: { key: string; mime: string; size: number }) => Promise<void>>(async () => {});
   /** Last pointer-down on this canvas, in note units: object pastes land there (and in its
    *  fold, or on the open canvas), whatever the copy came from. `n` counts pastes since. */
   const pasteAtRef = useRef<{ x: number; y: number; n: number } | null>(null);
@@ -949,12 +1118,21 @@ export function CanvasEditor({
   const createTextAtRef = useRef<(x: number, y: number, initial?: string) => void>(() => {});
   /** Suppress the browser context menu after a right-button pan. */
   const suppressCtxMenu = useRef(false);
-  const [objMenu, setObjMenu] = useState<{ x: number; y: number; ids: string[] } | null>(null);
+  const [objMenu, setObjMenu] = useState<{ x: number; y: number; ids: string[]; pageIdx?: number } | null>(null);
   const openObjMenu = useRef<(e: MouseEvent) => void>(() => {});
   const [panning, setPanning] = useState(false);
 
   const objects = note.doc.canvas.objects;
-  const sorted = useMemo(() => [...objects].sort(paintOrder), [objects]);
+  // Saving a stroke only appends it. These caches let the sort, the mounted-stroke set and the
+  // content box take in just the new objects instead of walking the whole note on every stroke.
+  const sortCache = useRef<{ objects: CanvasObject[]; sorted: CanvasObject[] } | null>(null);
+  const sorted = useMemo(() => {
+    const c = sortCache.current;
+    const tail = c ? appendedTail(c.objects, objects) : null;
+    const next = (c && tail && sortedAppend(c.sorted, tail, paintOrder)) || [...objects].sort(paintOrder);
+    sortCache.current = { objects, sorted: next };
+    return next;
+  }, [objects]);
   // Per-document lookups for rendering, so a camera or hover re-render does
   // not rescan every fold's children for every object.
   const scene = useMemo(() => {
@@ -1004,29 +1182,45 @@ export function CanvasEditor({
     x2: (cullX + 3) * cullCell,
     y2: (cullY + 3) * cullCell,
   };
+  const nearCache = useRef<{ sorted: CanvasObject[]; key: string; ids: Set<string> } | null>(null);
   const nearView = useMemo(() => {
     const x1 = (cullX - 1) * cullCell, y1 = (cullY - 1) * cullCell;
     const x2 = (cullX + 3) * cullCell, y2 = (cullY + 3) * cullCell;
-    const ids = new Set<string>();
-    for (const o of sorted) {
+    const key = `${cullX}|${cullY}|${cullCell}`;
+    const c = nearCache.current;
+    const tail = c && c.key === key ? appendedTail(c.sorted, sorted) : null;
+    const ids = tail && c ? new Set(c.ids) : new Set<string>();
+    for (const o of tail ?? sorted) {
       if (o.type !== "drawing") continue;
       const b = objectBBox(o, heightsRef.current);
       if (b.x <= x2 && b.x + b.w >= x1 && b.y <= y2 && b.y + b.h >= y1) ids.add(o.id);
     }
+    nearCache.current = { sorted, key, ids };
     return ids;
   }, [sorted, cullX, cullY, cullCell, heightsRef]);
   /** Extent of everything on the note, for the minimap. */
+  const boxCache = useRef<{ objects: CanvasObject[]; box: { x: number; y: number; w: number; h: number } | null } | null>(null);
   const contentBox = useMemo(() => {
     if (!objects.length) return null;
+    const c = boxCache.current;
+    const tail = c?.box ? appendedTail(c.objects, objects) : null;
     let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
-    for (const o of objects) {
+    if (tail && c?.box) {
+      x1 = c.box.x;
+      y1 = c.box.y;
+      x2 = c.box.x + c.box.w;
+      y2 = c.box.y + c.box.h;
+    }
+    for (const o of tail ?? objects) {
       const b = objectBBox(o, heightsRef.current);
       x1 = Math.min(x1, b.x);
       y1 = Math.min(y1, b.y);
       x2 = Math.max(x2, b.x + b.w);
       y2 = Math.max(y2, b.y + b.h);
     }
-    return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+    const box = { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+    boxCache.current = { objects, box };
+    return box;
   }, [objects, heightsRef]);
   /** While dragging in the minimap its scale stays put, so the view follows the pointer. */
   const mmDrag = useRef<{ ux: number; uy: number; s: number; w: number; h: number } | null>(null);
@@ -1152,6 +1346,36 @@ export function CanvasEditor({
       }
       return moved;
     });
+    const pagedCur = pagedRef.current;
+    if (pagedCur && clones.length) {
+      let cMinX = Infinity, cMinY = Infinity, cMaxX = -Infinity, cMaxY = -Infinity;
+      for (const o of clones) {
+        const b = objectBBox(o, heightsRef.current);
+        cMinX = Math.min(cMinX, b.x);
+        cMinY = Math.min(cMinY, b.y);
+        cMaxX = Math.max(cMaxX, b.x + b.w);
+        cMaxY = Math.max(cMaxY, b.y + b.h);
+      }
+      if (Number.isFinite(cMinX)) {
+        const cx = (cMinX + cMaxX) / 2;
+        const cy = (cMinY + cMaxY) / 2;
+        if (pageAt(pagedCur, cx, cy) === -1) {
+          const { rect: pr } = nearestPage(pagedCur, cx, cy);
+          const sdx = Math.max(pr.x - cMinX, Math.min(pr.x + pr.w - cMaxX, 0));
+          const sdy = Math.max(pr.y - cMinY, Math.min(pr.y + pr.h - cMaxY, 0));
+          const sx = cMaxX + sdx < pr.x + 16 ? pr.x - cMinX : cMinX + sdx > pr.x + pr.w - 16 ? pr.x + pr.w - cMaxX : sdx;
+          const sy = cMaxY + sdy < pr.y + 16 ? pr.y - cMinY : cMinY + sdy > pr.y + pr.h - 16 ? pr.y + pr.h - cMaxY : sdy;
+          for (const m of clones) {
+            m.x += sx;
+            m.y += sy;
+            if (m.type === "group") {
+              if (m.marker_x != null) m.marker_x += sx;
+              if (m.marker_y != null) m.marker_y += sy;
+            }
+          }
+        }
+      }
+    }
     snapshot("paste");
     const tops = clones.filter((o) => !clones.some((g) => g.type === "group" && g.children.includes(o.id))).map((o) => o.id);
     onUpdate((n) => {
@@ -1227,8 +1451,16 @@ export function CanvasEditor({
     const cur = selectedRef.current;
     const ids = id ? (cur.includes(id) ? cur : [id]) : [];
     if (id && !cur.includes(id)) setSelected([id]);
+    const pageIdx =
+      !id && pagedRef.current
+        ? (() => {
+            const pt = toCanvas(e.clientX, e.clientY);
+            const idx = pageAt(pagedRef.current!, pt.x, pt.y);
+            return idx >= 0 ? idx : undefined;
+          })()
+        : undefined;
     // Always a menu: the Study entries are there even on empty paper.
-    setObjMenu({ x: e.clientX, y: e.clientY, ids: id && !cur.includes(id) ? [id] : ids });
+    setObjMenu({ x: e.clientX, y: e.clientY, ids: id && !cur.includes(id) ? [id] : ids, pageIdx });
   };
 
   const toCanvas = useCallback((clientX: number, clientY: number) => {
@@ -1259,7 +1491,8 @@ export function CanvasEditor({
     }
     const w = Math.abs(d.cx - d.sx);
     const h = Math.abs(d.cy - d.sy);
-    if (w < 2 && h < 2) {
+    const z = camRef.current.z || 1;
+    if (w * z < 2 && h * z < 2) {
       el.style.display = "none";
       return;
     }
@@ -1972,7 +2205,7 @@ export function CanvasEditor({
         pendingTypeAt.current = null;
       }
       if (isMod(e) && e.key === "0" && !lockedRef.current) {
-        flushCam({ x: 60, y: 40, z: 1 });
+        flushCam(resetViewCam());
       }
       // Ctrl+A: when not editing text, select every object on the canvas
       if (isMod(e) && (e.key === "a" || e.key === "A") && !inEditable()) {
@@ -1986,10 +2219,20 @@ export function CanvasEditor({
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === "v" || e.key === "V") && !inEditable()) {
         const gen = ++pasteGenRef.current;
         window.setTimeout(() => {
-          if (pasteGenRef.current !== gen || !objectClip) return;
+          if (pasteGenRef.current !== gen || !canEdit || pasteBusy) return;
           const ae = document.activeElement as HTMLElement | null;
           if (ae && (ae.isContentEditable || ae.tagName === "INPUT" || ae.tagName === "TEXTAREA")) return;
-          pasteObjects();
+          pasteBusy = true;
+          void clipboardImage()
+            .catch(() => null)
+            .then(async (stored) => {
+              if (pasteGenRef.current !== gen) return;
+              if (stored) await placePastedImageRef.current(stored);
+              else if (objectClip) pasteObjects();
+            })
+            .finally(() => {
+              pasteBusy = false;
+            });
         }, 60);
       }
       if ((e.key === "Delete" || e.key === "Backspace") && selected.length) {
@@ -2023,7 +2266,8 @@ export function CanvasEditor({
         (selected.length > 1 || !!highlightedTextId || !inEditable())
       ) {
         e.preventDefault();
-        const d = e.shiftKey ? 10 : 1;
+        const z = Math.max(1, camRef.current.z);
+        const d = Math.round(((e.shiftKey ? 10 : 1) / z) * 1000) / 1000;
         const dx = e.key === "ArrowLeft" ? -d : e.key === "ArrowRight" ? d : 0;
         const dy = e.key === "ArrowUp" ? -d : e.key === "ArrowDown" ? d : 0;
         const free = new Set(
@@ -2125,7 +2369,8 @@ export function CanvasEditor({
       window.clearTimeout(penLiftRef.current);
       open.closing = true;
       open.pointerId = e.pointerId;
-      endStrokeRef.current(e);
+      // Saving here would make this stroke's first ink wait for the whole note to re-render.
+      if (!queueOpenStroke(open)) endStrokeRef.current(e);
     }
     e.preventDefault();
     e.stopPropagation();
@@ -2133,6 +2378,7 @@ export function CanvasEditor({
     if (!r) return;
     const c = camRef.current;
     const pt = { x: (e.clientX - r.left - c.x) / c.z, y: (e.clientY - r.top - c.y) / c.z };
+    if (pagedRef.current && pageAt(pagedRef.current, pt.x, pt.y) === -1) return;
     const hl = lastInk.current.hl;
     const recordPressure = penSettingsRef.current.pen_pressure && !hl;
     // The stroke paints on its own canvas. Rebuilding the page now would only
@@ -2199,13 +2445,24 @@ export function CanvasEditor({
       }
     }
 
+    const isCreateTool =
+      tool === "pen" ||
+      tool === "highlighter" ||
+      tool === "smart" ||
+      (penSettingsRef.current.pen_enabled && e.pointerType === "pen" && penSettingsRef.current.pen_always_draws) ||
+      tool === "rect" ||
+      tool === "ellipse" ||
+      tool === "line" ||
+      tool === "arrow";
+    if (pagedRef.current && isCreateTool && pageAt(pagedRef.current, pt.x, pt.y) === -1) return;
+
     if (tool === "pen" || tool === "highlighter" || tool === "smart" || (penSettingsRef.current.pen_enabled && e.pointerType === "pen" && penSettingsRef.current.pen_always_draws)) {
       const open = dragRef.current;
       if (open?.mode === "draw" && open.pen && !open.closing) {
         window.clearTimeout(penLiftRef.current);
         open.closing = true;
         open.pointerId = e.pointerId;
-        endStrokeRef.current(e.nativeEvent);
+        if (!queueOpenStroke(open)) endStrokeRef.current(e.nativeEvent);
       }
       const inkTool = tool === "pen" || tool === "highlighter" || tool === "smart";
       const hl = tool === "highlighter" || (!inkTool && lastInk.current.hl);
@@ -2224,7 +2481,7 @@ export function CanvasEditor({
         sx: pt.x,
         sy: pt.y,
         hl,
-        groupId: groupAtPoint(objects, pt.x, pt.y, boxOf),
+        groupId: groupAtPoint(objectsRef.current, pt.x, pt.y, boxOf),
         pen: penOn && tool !== "smart",
         pointerId: e.pointerId,
         ...(hl ? { opacity: hlOpacity } : {}),
@@ -2266,7 +2523,7 @@ export function CanvasEditor({
         sy: pt.y,
         cx: pt.x,
         cy: pt.y,
-        groupId: groupAtPoint(objects, pt.x, pt.y, boxOf),
+        groupId: groupAtPoint(objectsRef.current, pt.x, pt.y, boxOf),
       };
       forceRender((n) => n + 1);
       return;
@@ -2282,7 +2539,7 @@ export function CanvasEditor({
         sy: pt.y,
         cx: pt.x,
         cy: pt.y,
-        groupId: groupAtPoint(objects, pt.x, pt.y, boxOf),
+        groupId: groupAtPoint(objectsRef.current, pt.x, pt.y, boxOf),
         ...(free ? { free: true, pts: [[pt.x, pt.y] as [number, number]] } : {}),
       };
       forceRender((n) => n + 1);
@@ -2302,7 +2559,8 @@ export function CanvasEditor({
     // stays 1 and a double-click never opened a box. Time the two presses.
     const now = performance.now();
     const prevClick = lastEmptyClick.current;
-    const repeated = now - prevClick.t < 500 && Math.hypot(pt.x - prevClick.x, pt.y - prevClick.y) < 14;
+    const dblTol = 14 / Math.max(1, camRef.current.z);
+    const repeated = now - prevClick.t < 500 && Math.hypot(pt.x - prevClick.x, pt.y - prevClick.y) < dblTol;
     if (!additive) lastEmptyClick.current = { t: now, x: pt.x, y: pt.y };
     const spawned =
       now - spawnedTextRef.current.t < 600 &&
@@ -2329,6 +2587,14 @@ export function CanvasEditor({
   onPointerDownRef.current = onPointerDown;
 
   const createTextAt = (x: number, y: number, initial = "", history = true) => {
+    const p = pagedRef.current;
+    if (p) {
+      const idx = pageAt(p, x, y);
+      if (idx === -1) return;
+      const pr = pageRect(p, idx);
+      const maxX = pr.x + pr.w - 136;
+      if (x > maxX) x = Math.max(pr.x + 16, maxX);
+    }
     pendingTypeAt.current = null;
     spawnedTextRef.current = { t: performance.now(), x, y };
     const id = newId("t");
@@ -2395,7 +2661,8 @@ export function CanvasEditor({
       } else if (o.type === "drawing") {
         // Hit the ink, not the padded selection frame. Overlapping frames made
         // a click land on a neighbour when many small strokes were selected.
-        hit = drawingTouchesRect(o, x - 2, y - 2, x + 2, y + 2);
+        const pad = 2 / Math.max(1, camRef.current.z);
+        hit = drawingTouchesRect(o, x - pad, y - pad, x + pad, y + pad);
       } else {
         const b = objectBBox(o, heightsRef.current);
         hit = x >= b.x && y >= b.y && x <= b.x + b.w && y <= b.y + b.h;
@@ -2508,34 +2775,69 @@ export function CanvasEditor({
     }
     cv.style.display = "block";
     cv.classList.toggle("hl", !!d.hl);
+    const marker = d.hl && pts.length >= 2 ? strokeOutlineSides(pts, undefined, width, false) : null;
+    const outlined =
+      !marker && !d.hl && live.pressure && live.pressure.length === pts.length && pts.length >= 2
+        ? strokeOutlineSides(pts, live.pressure, width)
+        : null;
+    const sides = marker ?? outlined;
+    // Marker: opaque ink; strength is the canvas opacity so multiply matches the saved SVG
+    // fill-opacity path (globalAlpha on the pixels made the live stroke look darker).
+    cv.style.opacity = marker ? String(d.opacity ?? hlOpacity) : "";
+    const dot = !sides && pts.length < 2;
+    const tx = ox - g.x + g.fx;
+    const ty = oy - g.y + g.fy;
+    const geom: LiveInkGeom = sides
+      ? { kind: "fill", sides }
+      : { kind: "line", pts: pts === d.pts ? pts.slice() : pts, cap: dot || !d.hl ? "round" : "butt" };
+    const key = `${geom.kind}|${geom.kind === "line" ? geom.cap : ""}|${k}|${tx}|${ty}|${color}|${width}|${g.x}|${g.y}|${g.w}|${g.h}`;
+    // Only the tail of a stroke changes from one frame to the next (smoothing, the end taper).
+    // Repaint just that box: the whole path is drawn again, but clipped, so the pixels match a
+    // full repaint while each frame touches a small area however long the stroke gets.
+    const prev = liveInkPrev.current;
+    const box = prev.d === d && prev.key === key && prev.geom ? liveInkDirty(prev.geom, geom) : "all";
+    liveInkPrev.current = { d, key, geom };
+    if (box === null) return;
+    ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, cv.width, cv.height);
-    ctx.setTransform(k, 0, 0, k, ox - g.x + g.fx, oy - g.y + g.fy);
+    if (box === "all") {
+      ctx.clearRect(0, 0, cv.width, cv.height);
+    } else {
+      const pad = (geom.kind === "line" ? width / 2 : 0) * k + 2;
+      const x1 = Math.max(0, Math.floor(box.x1 * k + tx - pad));
+      const y1 = Math.max(0, Math.floor(box.y1 * k + ty - pad));
+      const x2 = Math.min(cv.width, Math.ceil(box.x2 * k + tx + pad));
+      const y2 = Math.min(cv.height, Math.ceil(box.y2 * k + ty + pad));
+      if (x2 <= x1 || y2 <= y1) {
+        ctx.restore();
+        return;
+      }
+      ctx.beginPath();
+      ctx.rect(x1, y1, x2 - x1, y2 - y1);
+      ctx.clip();
+      ctx.clearRect(x1, y1, x2 - x1, y2 - y1);
+    }
+    ctx.setTransform(k, 0, 0, k, tx, ty);
+    ctx.globalAlpha = 1;
     ctx.fillStyle = color;
     ctx.strokeStyle = color;
-    const marker = d.hl && pts.length >= 2 ? strokeOutline(pts, undefined, width, false) : [];
-    const outlined =
-      !d.hl && live.pressure && live.pressure.length === pts.length && pts.length >= 2
-        ? strokeOutline(pts, live.pressure, width)
-        : [];
-    if (marker.length >= 3) {
-      // Paint opaque ink; strength is the canvas opacity so multiply matches the saved SVG
-      // fill-opacity path (globalAlpha on the pixels made the live stroke look darker).
-      ctx.globalAlpha = 1;
-      ctx.fill(new Path2D(outlinePath(marker)));
-      cv.style.opacity = String(d.opacity ?? hlOpacity);
-      return;
+    ctx.beginPath();
+    if (geom.kind === "fill") {
+      traceOutline(ctx, geom.sides);
+      ctx.fill();
+    } else {
+      ctx.lineWidth = width;
+      ctx.lineCap = geom.cap;
+      ctx.lineJoin = "round";
+      if (dot) {
+        ctx.moveTo(0, 0);
+        ctx.lineTo(0.01, 0);
+      } else {
+        traceStrokePath(ctx, geom.pts);
+      }
+      ctx.stroke();
     }
-    cv.style.opacity = "";
-    if (outlined.length >= 3) {
-      ctx.fill(new Path2D(outlinePath(outlined)));
-      return;
-    }
-    const dot = pts.length < 2;
-    ctx.lineWidth = width;
-    ctx.lineCap = dot || !d.hl ? "round" : "butt";
-    ctx.lineJoin = "round";
-    ctx.stroke(new Path2D(dot ? "M 0 0 L 0.01 0" : strokePath(pts)));
+    ctx.restore();
   };
 
   /** Raw pointer samples can arrive far faster than the screen refreshes. Ink is
@@ -2573,10 +2875,22 @@ export function CanvasEditor({
       d.pointerId = e.pointerId;
       window.clearTimeout(penLiftRef.current);
     } else if (e.pointerId !== d.pointerId) return;
+    // pointerrawupdate can fire many times a frame; the canvas does not move in between.
+    const origin = drawOrigin.current;
+    const now = performance.now();
+    if (origin.d !== d || now - origin.t > 16) {
+      const wrap = wrapRef.current;
+      if (!wrap) return;
+      const r = wrapOrigin(wrap);
+      drawOrigin.current = { d, t: now, left: r.left, top: r.top };
+    }
+    const { left, top } = drawOrigin.current;
+    const camNow = camRef.current;
+    const toPt = (cx: number, cy: number) => ({ x: (cx - left - camNow.x) / camNow.z, y: (cy - top - camNow.y) / camNow.z });
     if (d.pen && !e.shiftKey) {
       let grew = false;
       for (const ev of freshSamples(d, e)) {
-        const c = toCanvas(ev.clientX, ev.clientY);
+        const c = toPt(ev.clientX, ev.clientY);
         const x = c.x - d.sx;
         const y = c.y - d.sy;
         const tip = d.pts[d.pts.length - 1];
@@ -2587,7 +2901,7 @@ export function CanvasEditor({
       if (grew) queueLiveInk(d);
       return;
     }
-    const pt = toCanvas(e.clientX, e.clientY);
+    const pt = toPt(e.clientX, e.clientY);
     let p: [number, number] = [pt.x - d.sx, pt.y - d.sy];
     if (e.shiftKey) {
       const len = Math.hypot(p[0], p[1]);
@@ -2603,7 +2917,7 @@ export function CanvasEditor({
     // Every sample since the last event, not just the latest, so fast strokes stay round.
     let grew = false;
     for (const ev of freshSamples(d, e)) {
-      const c = toCanvas(ev.clientX, ev.clientY);
+      const c = toPt(ev.clientX, ev.clientY);
       const q: [number, number] = [c.x - d.sx, c.y - d.sy];
       const prev = d.pts[d.pts.length - 1];
       if (Math.hypot(q[0] - prev[0], q[1] - prev[1]) * camRef.current.z < 0.45) continue;
@@ -2640,17 +2954,65 @@ export function CanvasEditor({
     if (!d) {
       // Padlock badge on a locked object under the pointer (select tool only).
       let hit: string | null = null;
-      if (tool === "select" && !shiftRef.current && objects.some((o) => o.locked)) {
-        const p = toCanvas(e.clientX, e.clientY);
-        for (const o of sorted) {
-          if (!o.locked) continue;
-          const b = boxOf(o);
-          if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) hit = o.id;
+      let blocked = false;
+      const needCanvasPt =
+        (tool === "select" && !shiftRef.current && objects.some((o) => o.locked)) ||
+        (!!pagedRef.current &&
+          canEdit &&
+          !spaceRef.current &&
+          (tool === "pen" ||
+            tool === "highlighter" ||
+            tool === "smart" ||
+            tool === "rect" ||
+            tool === "ellipse" ||
+            tool === "line" ||
+            tool === "arrow"));
+      if (needCanvasPt) {
+        const now = performance.now();
+        if (now - hoverOriginRef.current.t > 120 && wrapRef.current) {
+          const r = wrapOrigin(wrapRef.current);
+          hoverOriginRef.current = { t: now, left: r.left, top: r.top };
+        }
+        const c = camRef.current;
+        const p = {
+          x: (e.clientX - hoverOriginRef.current.left - c.x) / c.z,
+          y: (e.clientY - hoverOriginRef.current.top - c.y) / c.z,
+        };
+        if (tool === "select" && !shiftRef.current) {
+          for (const o of sorted) {
+            if (!o.locked) continue;
+            const b = boxOf(o);
+            if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) hit = o.id;
+          }
+        }
+        if (
+          pagedRef.current &&
+          canEdit &&
+          !spaceRef.current &&
+          (tool === "pen" ||
+            tool === "highlighter" ||
+            tool === "smart" ||
+            tool === "rect" ||
+            tool === "ellipse" ||
+            tool === "line" ||
+            tool === "arrow") &&
+          pageAt(pagedRef.current, p.x, p.y) === -1
+        ) {
+          blocked = true;
         }
       }
-      setHoverLocked((cur) => (cur === hit ? cur : hit));
+      setHoverLockedIfChanged(hit);
+      setHoverBlockedIfChanged(blocked);
       return;
-    }    if (d.mode === "pan") {
+    }
+    if (hoverBlockedRef.current) setHoverBlockedIfChanged(false);
+    if (d.mode === "draw") {
+      if (d.pen) return;
+      if (d.pointerId >= 0 && e.pointerId !== d.pointerId) return;
+      followDraw(e.nativeEvent);
+      return;
+    }
+    if (d.mode === "pan") {
       const dx = e.clientX - d.sx;
       const dy = e.clientY - d.sy;
       d.moved += Math.hypot(dx, dy);
@@ -2684,7 +3046,7 @@ export function CanvasEditor({
       const dx = pt.x - d.sx;
       const dy = pt.y - d.sy;
       if (!d.snapped) {
-        if (Math.hypot(dx, dy) < 1.5) return;
+        if (Math.hypot(dx, dy) * camRef.current.z < 1.5) return;
         snapshot("move");
         d.snapped = true;
       }
@@ -2841,12 +3203,6 @@ export function CanvasEditor({
       if (pushLassoPoint(d.pts, pt.x, pt.y)) forceRender((n) => n + 1);
       return;
     }
-    if (d.mode === "draw") {
-      if (d.pen) return;
-      if (d.pointerId >= 0 && e.pointerId !== d.pointerId) return;
-      followDraw(e.nativeEvent);
-      return;
-    }
     if (d.mode === "arrow" && d.free && d.pts) {
       const prev = d.pts[d.pts.length - 1];
       if (Math.hypot(pt.x - prev[0], pt.y - prev[1]) * camRef.current.z >= 1.1) d.pts.push([pt.x, pt.y]);
@@ -2955,6 +3311,257 @@ export function CanvasEditor({
   };
   onPointerMoveRef.current = onPointerMove;
 
+  const maybeAutoGrowDoc = (doc: NoteDocument, yBottom: number): NoteDocument => {
+    const p = pagedOf(doc.canvas);
+    if (!p || !p.autoGrow) return doc;
+    const last = pageRect(p, p.count - 1);
+    if (yBottom >= last.y + last.h * 0.9 && yBottom <= last.y + last.h + p.gap) {
+      return appendPages(doc, 1);
+    }
+    return doc;
+  };
+
+  const snapMovedObjectsToPage = (ids: string[], grow = false) => {
+    const p = pagedRef.current;
+    if (!p || !ids.length) return;
+    const set = new Set(ids);
+    onUpdate((n) => {
+      let changed = false;
+      let maxBottom = 0;
+      const next = n.doc.canvas.objects.map((o) => {
+        if (!set.has(o.id)) return o;
+        const b = boxOf(o);
+        const c = objectCenter(o, heightsRef.current);
+        if (pageAt(p, c.x, c.y) !== -1) {
+          maxBottom = Math.max(maxBottom, b.y + b.h);
+          return o;
+        }
+        changed = true;
+        const clamped = clampObjectToPage(o, b, p, nearestPage(p, c.x, c.y).index);
+        const cb = boxOf(clamped);
+        maxBottom = Math.max(maxBottom, cb.y + cb.h);
+        return clamped;
+      });
+      let doc = changed ? { ...n.doc, canvas: { ...n.doc.canvas, objects: pruneGroups(next) } } : n.doc;
+      if (grow && maxBottom > 0) doc = maybeAutoGrowDoc(doc, maxBottom);
+      return doc === n.doc ? n : { ...n, doc };
+    });
+  };
+
+  growDocRef.current = maybeAutoGrowDoc;
+
+  /** z for a new stroke: above the note and above strokes it does not show yet. */
+  const nextZ = () => {
+    let z = maxZ();
+    for (const s of inkQueue.current) z = Math.max(z, s.obj.z);
+    for (const s of inkSent.current) z = Math.max(z, s.stroke.obj.z);
+    return z + 1;
+  };
+
+  /** The saved stroke for a Pen or Marker drag (Smart strokes are refined separately). */
+  const penStroke = (d: Extract<Drag, { mode: "draw" }>): PendingStroke => {
+    const width = d.width ?? drawWidth;
+    const color = d.color ?? drawColor;
+    const smoothed = d.pen
+      ? d.pts.length > 1
+        ? smoothInk(d.pts, d.pressure)
+        : { pts: d.pts, pressure: d.pressure }
+      : { pts: d.pts.length > 1 ? smoothPoints(d.pts) : d.pts, pressure: undefined };
+    const raw = smoothed.pts.length > 1 ? smoothed.pts : null;
+    const rawPressure =
+      raw && !d.hl && smoothed.pressure && smoothed.pressure.length === raw.length ? smoothed.pressure : undefined;
+    let minX = Infinity, minY = Infinity;
+    for (const p of raw ?? []) {
+      minX = Math.min(minX, p[0]);
+      minY = Math.min(minY, p[1]);
+    }
+    // A plain click leaves a dot (i-dots, decimal points, vector dots).
+    const dot = dotPoints(width);
+    const dotR = dot[0][0] / 2;
+    const pts = raw ? raw.map((p) => [p[0] - minX, p[1] - minY] as [number, number]) : dot;
+    const off = raw ? [minX, minY] : [-dotR, -dotR];
+    const obj: DrawingObject = {
+      type: "drawing",
+      id: newId("d"),
+      x: d.sx + off[0],
+      y: d.sy + off[1],
+      z: nextZ(),
+      item: {
+        kind: "stroke",
+        points: pts,
+        width,
+        color,
+        ...(d.hl ? { highlighter: true, opacity: d.opacity ?? hlOpacity } : {}),
+        ...(rawPressure ? { pressure: rawPressure } : {}),
+      },
+    };
+    const yBot = pagedRef.current?.autoGrow ? obj.y + pts.reduce((m, p) => Math.max(m, p[1]), 0) : 0;
+    return { obj, groupId: d.groupId, yBot };
+  };
+
+  /** Save strokes in one update, one undo step each. */
+  const commitInk = (batch: PendingStroke[]) => {
+    if (!batch.length) return;
+    const sent = inkSent.current.map((s) => s.stroke);
+    for (const base of undoBases(sent, batch, maybeAutoGrowDoc)) snapshotProp("stroke", 0, base);
+    const path = note.path;
+    // Checked against the note at the time, so a late save never lands in another note.
+    onUpdateProp((n) => (n.path === path ? { ...n, doc: addStrokes(n.doc, batch, maybeAutoGrowDoc) } : n));
+    const at = performance.now();
+    inkSent.current = [...inkSent.current, ...batch.map((stroke) => ({ stroke, at }))];
+    onLiveDrawRef.current?.(batch[batch.length - 1].obj.id);
+  };
+
+  const takeInkQueue = () => {
+    window.clearTimeout(inkSafety.current);
+    const q = inkQueue.current;
+    inkQueue.current = [];
+    return q;
+  };
+
+  /** Save the queued strokes now. `sync` renders them before returning, for input that will
+   *  read the note right away (undo, a click elsewhere). Not from inside a React render or effect. */
+  const flushInk = (sync: boolean) => {
+    if (!inkQueue.current.length) return;
+    const q = takeInkQueue();
+    if (sync) flushSync(() => commitInk(q));
+    else commitInk(q);
+  };
+  flushInkRef.current = flushInk;
+
+  const hidePendingInk = () => {
+    const pend = pendingInkRef.current;
+    if (!pend || pend.style.display === "none") return;
+    pend.getContext("2d")?.clearRect(0, 0, pend.width, pend.height);
+    pend.style.display = "none";
+  };
+
+  /**
+   * Queue the open pen stroke instead of saving it, because the next stroke is starting: its
+   * ink moves to the pending-ink canvas and the live canvas is free for the new stroke.
+   * False when it has to be saved the usual way (marker, Smart, or the canvas moved).
+   */
+  const queueOpenStroke = (d: Extract<Drag, { mode: "draw" }>): boolean => {
+    if (!d.pen || d.hl || d.smart || d.chordSmart) return false;
+    const cv = liveInkRef.current;
+    const pend = pendingInkRef.current;
+    const wrap = wrapRef.current;
+    if (!cv || !pend || !wrap || cv.style.display !== "block") return false;
+    if (liveInkRaf.current) {
+      cancelAnimationFrame(liveInkRaf.current);
+      liveInkRaf.current = 0;
+      paintLiveInk(d);
+    }
+    const dpr = window.devicePixelRatio || 1;
+    const g = liveInkGrid.current;
+    const w = Math.ceil(wrap.clientWidth * dpr) + 2;
+    const h = Math.ceil(wrap.clientHeight * dpr) + 2;
+    const pg = pendingInkGrid.current;
+    if (pend.style.display !== "block") {
+      // Covers the view, on the same device-pixel grid as the live canvas.
+      if (pend.width !== w || pend.height !== h) {
+        pend.width = w;
+        pend.height = h;
+      } else {
+        pend.getContext("2d")?.clearRect(0, 0, w, h);
+      }
+      pend.style.width = `${w / dpr}px`;
+      pend.style.height = `${h / dpr}px`;
+      pend.style.transform = `translate(${-g.fx / dpr}px, ${-g.fy / dpr}px)`;
+      pendingInkGrid.current = { fx: g.fx, fy: g.fy, w, h, cam: camRef.current };
+    } else if (pg.w !== w || pg.h !== h || pg.fx !== g.fx || pg.fy !== g.fy || pg.cam !== camRef.current) {
+      return false;
+    }
+    const ctx = pend.getContext("2d");
+    if (!ctx) return false;
+    ctx.drawImage(cv, g.x, g.y);
+    pend.style.display = "block";
+    inkQueue.current.push(penStroke(d));
+    cv.style.display = "none";
+    cv.style.opacity = "";
+    dragRef.current = null;
+    // Saved when this run ends (the last stroke's release saves the lot); this is only a backstop.
+    window.clearTimeout(inkSafety.current);
+    const backstop = () => {
+      if (dragRef.current?.mode === "draw") inkSafety.current = window.setTimeout(backstop, 250);
+      else flushInkRef.current(true);
+    };
+    inkSafety.current = window.setTimeout(backstop, 1000);
+    return true;
+  };
+
+  // Once the note shows what was sent, the pending ink is no longer needed. Runs before paint,
+  // so the saved strokes replace it in the same frame.
+  useLayoutEffect(() => {
+    const now = performance.now();
+    inkSent.current = inkSent.current.filter((s) => !scene.byId.has(s.stroke.obj.id) && now - s.at < 2000);
+    if (!inkQueue.current.length && !inkSent.current.length) hidePendingInk();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- runs when the objects change
+  }, [objects]);
+
+  // Input that does not go through this editor saves the queue first: undo, ribbon, other notes.
+  // A pen touching the canvas is the next stroke, which joins the queue.
+  useEffect(() => {
+    const flushNow = () => flushInkRef.current(true);
+    /** The pen stroke whose pen has lifted, waiting to see whether Windows continues it as mouse. */
+    const liftedPenStroke = () => {
+      const d = dragRef.current;
+      return d?.mode === "draw" && d.pen && !d.closing && d.pointerId < 0 ? d : null;
+    };
+    /** Save that stroke too, so an undo right after writing takes back the newest stroke. */
+    const closeLiftedPen = (): boolean => {
+      const d = liftedPenStroke();
+      if (!d) return false;
+      window.clearTimeout(penLiftRef.current);
+      d.closing = true;
+      // Saves the queue with it (onPointerUp).
+      flushSync(() => endStrokeRef.current(new PointerEvent("pointerup", { pointerType: "pen", pointerId: -1 })));
+      return true;
+    };
+    const onDown = (e: PointerEvent) => {
+      const inCanvas = !!wrapRef.current?.contains(e.target as Node);
+      if (!inCanvas) {
+        if (!closeLiftedPen()) flushNow();
+        return;
+      }
+      if (!inkQueue.current.length || e.button !== 0) {
+        if (inkQueue.current.length) flushNow();
+        return;
+      }
+      // The next pen stroke joins the queue. Windows also sends a mouse press at the pen
+      // (the compatibility click on a lift), which is not the user clicking elsewhere.
+      if (e.pointerType === "pen") return;
+      const penRecent = penHoverRef.current || performance.now() - lastPenAt.current < PEN_PALM_MS;
+      if (e.pointerType === "mouse" && penRecent) return;
+      flushNow();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "Meta") return;
+      if (!closeLiftedPen()) flushNow();
+    };
+    const onAny = () => {
+      if (inkQueue.current.length) flushNow();
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("wheel", onAny, { capture: true, passive: true });
+    window.addEventListener("dragenter", onAny, true);
+    window.addEventListener("resize", onAny);
+    window.addEventListener("blur", onAny);
+    document.addEventListener("visibilitychange", onAny);
+    return () => {
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("wheel", onAny, { capture: true });
+      window.removeEventListener("dragenter", onAny, true);
+      window.removeEventListener("resize", onAny);
+      window.removeEventListener("blur", onAny);
+      document.removeEventListener("visibilitychange", onAny);
+      window.clearTimeout(inkSafety.current);
+      flushInkRef.current(false);
+    };
+  }, []);
+
   const onPointerUp = (e: React.PointerEvent) => {
     const dismissMenu = menuDismissRef.current;
     menuDismissRef.current = false;
@@ -2997,6 +3604,7 @@ export function CanvasEditor({
     }
     if (d.mode === "move") {
       setMovingIds([]);
+      if (d.snapped) snapMovedObjectsToPage(d.ids, true);
       if (!d.snapped && d.toggleGroup) {
         const id = d.toggleGroup;
         snapshot("fold");
@@ -3013,6 +3621,7 @@ export function CanvasEditor({
     }
     if (d.mode === "resize-text") {
       setResizingId(null);
+      snapMovedObjectsToPage([d.id]);
       return;
     }
     if (d.mode === "marquee") {
@@ -3085,7 +3694,9 @@ export function CanvasEditor({
       return;
     }
     if (d.mode === "draw") {
+      // Strokes queued while this one was written are saved with it, in one update.
       if (d.hl && d.pts.length < 2) {
+        commitInk(takeInkQueue());
         forceRender((n) => n + 1);
         return;
       }
@@ -3104,7 +3715,7 @@ export function CanvasEditor({
           id: newId("d"),
           x: minX,
           y: minY,
-          z: maxZ() + 1,
+          z: nextZ(),
           item: {
             kind: "stroke",
             points: refined.points.map((p) => [p[0] - minX, p[1] - minY]),
@@ -3112,50 +3723,14 @@ export function CanvasEditor({
             color,
           },
         };
-        snapshot("stroke");
-        updateObjects((objs) => [...(d.groupId ? withChild(objs, obj.id, d.groupId) : objs), obj]);
-        onLiveDrawRef.current?.(obj.id);
+        const yBot = pagedRef.current?.autoGrow
+          ? obj.y + refined.points.reduce((m, p) => Math.max(m, p[1] - minY), 0)
+          : 0;
+        commitInk([...takeInkQueue(), { obj, groupId: d.groupId, yBot }]);
         forceRender((n) => n + 1);
         return;
       }
-      const width = d.width ?? drawWidth;
-      const color = d.color ?? drawColor;
-      const smoothed = d.pen
-        ? d.pts.length > 1
-          ? smoothInk(d.pts, d.pressure)
-          : { pts: d.pts, pressure: d.pressure }
-        : { pts: d.pts.length > 1 ? smoothPoints(d.pts) : d.pts, pressure: undefined };
-      const raw = smoothed.pts.length > 1 ? smoothed.pts : null;
-      const rawPressure =
-        raw && !d.hl && smoothed.pressure && smoothed.pressure.length === raw.length ? smoothed.pressure : undefined;
-      let minX = Infinity, minY = Infinity;
-      for (const p of raw ?? []) {
-        minX = Math.min(minX, p[0]);
-        minY = Math.min(minY, p[1]);
-      }
-      // A plain click leaves a dot (i-dots, decimal points, vector dots).
-      const dot = dotPoints(width);
-      const dotR = dot[0][0] / 2;
-      const pts = raw ? raw.map((p) => [p[0] - minX, p[1] - minY] as [number, number]) : dot;
-      const off = raw ? [minX, minY] : [-dotR, -dotR];
-      const obj: DrawingObject = {
-        type: "drawing",
-        id: newId("d"),
-        x: d.sx + off[0],
-        y: d.sy + off[1],
-        z: maxZ() + 1,
-        item: {
-          kind: "stroke",
-          points: pts,
-          width,
-          color,
-          ...(d.hl ? { highlighter: true, opacity: d.opacity ?? hlOpacity } : {}),
-          ...(rawPressure ? { pressure: rawPressure } : {}),
-        },
-      };
-      snapshot("stroke");
-      updateObjects((objs) => [...(d.groupId ? withChild(objs, obj.id, d.groupId) : objs), obj]);
-      onLiveDrawRef.current?.(obj.id);
+      commitInk([...takeInkQueue(), penStroke(d)]);
       forceRender((n) => n + 1);
       return;
     }
@@ -3234,6 +3809,19 @@ export function CanvasEditor({
       }
       forceRender((n) => n + 1);
       return;
+    }
+    if (pagedRef.current) {
+      if (d.mode === "resize-draw") snapMovedObjectsToPage(d.orig.map((o) => o.id));
+      else if (
+        d.mode === "resize-img" ||
+        d.mode === "resize-group" ||
+        d.mode === "resize-pdf" ||
+        d.mode === "resize-audio" ||
+        d.mode === "resize-shape" ||
+        d.mode === "ctrl-pt"
+      ) {
+        snapMovedObjectsToPage([d.id]);
+      }
     }
   };
   onPointerUpRef.current = onPointerUp;
@@ -3814,17 +4402,26 @@ export function CanvasEditor({
       onCollapsed={isAudioName(o.name) ? (collapsed) => setAudioCollapsed(o, collapsed) : undefined}
     />
   );
-  /** Overview: zoom out (never in past 100%) until every object fits, centered. */
+  /** Overview: zoom out (never in past 100%) until every object (or all pages) fits, centered. */
   const fitAll = () => {
     const el = wrapRef.current;
-    if (!el || !objects.length) return;
+    const p = pagedRef.current;
+    if (!el || (!objects.length && !p)) return;
     let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
-    for (const o of objects) {
-      const b = objectBBox(o, heightsRef.current);
-      x1 = Math.min(x1, b.x);
-      y1 = Math.min(y1, b.y);
-      x2 = Math.max(x2, b.x + b.w);
-      y2 = Math.max(y2, b.y + b.h);
+    if (p) {
+      const b = pagesBounds(p);
+      x1 = b.x;
+      y1 = b.y;
+      x2 = b.x + b.w;
+      y2 = b.y + b.h;
+    } else {
+      for (const o of objects) {
+        const b = objectBBox(o, heightsRef.current);
+        x1 = Math.min(x1, b.x);
+        y1 = Math.min(y1, b.y);
+        x2 = Math.max(x2, b.x + b.w);
+        y2 = Math.max(y2, b.y + b.h);
+      }
     }
     const pad = 40;
     const W = el.clientWidth, H = el.clientHeight;
@@ -3971,6 +4568,58 @@ export function CanvasEditor({
     onWindowSelect?.(id);
   };
 
+  /** A stored picture, placed at the last click (and in its fold), like pasted objects; else mid-view. */
+  const placePastedImage = async (stored: { key: string; mime: string; size: number }) => {
+    const media = stored.key;
+    const natural = await imageSizeOf(mediaUrl(media));
+    const { width, height } = fitImage(natural.width, natural.height);
+    const at = pasteAtRef.current;
+    const r = wrapRef.current!.getBoundingClientRect();
+    const mid = toCanvas(r.left + r.width / 2, r.top + r.height / 2);
+    const step = at ? 24 * at.n++ : 0;
+    const corner = at ? { x: at.x + step, y: at.y + step } : { x: mid.x - width / 2, y: mid.y - height / 2 };
+    const p = pagedRef.current;
+    const img: ImageObject = {
+      type: "image",
+      id: newId("i"),
+      x: corner.x,
+      y: corner.y,
+      z: maxZ() + 1,
+      media,
+      width,
+      height,
+    };
+    const placed = p
+      ? clampObjectToPage(
+          img,
+          { x: img.x, y: img.y, w: img.width, h: img.height },
+          p,
+          nearestPage(p, img.x + img.width / 2, img.y + img.height / 2).index,
+        )
+      : img;
+    snapshot("paste-image");
+    onUpdate((n) => ({
+      ...n,
+      media: { ...n.media, [media]: { mime: stored.mime, size: stored.size } },
+      doc: {
+        ...n.doc,
+        canvas: {
+          ...n.doc.canvas,
+          objects: placeNew(
+            n.doc.canvas.objects,
+            placed,
+            at && !p ? at.x : placed.x + placed.width / 2,
+            at && !p ? at.y : placed.y + placed.height / 2,
+            boxOf,
+          ),
+        },
+      },
+    }));
+    setSelected([img.id]);
+  };
+
+  placePastedImageRef.current = placePastedImage;
+
   /* ── paste image or copied objects ── */
   const onPaste = async (e: ClipboardEvent | React.ClipboardEvent) => {
     if (!canEdit) return;
@@ -3996,7 +4645,8 @@ export function CanvasEditor({
       const imageOnly =
         !!data &&
         !(data.getData("text/plain") ?? "").trim() &&
-        Array.from(data.items).some((it) => it.kind === "file" && it.type.startsWith("image/"));
+        (Array.from(data.items).some((it) => it.kind === "file" && it.type.startsWith("image/")) ||
+          (!data.items.length && !(data.getData("text/html") ?? "").trim()));
       if (!inTextBox || !imageOnly) return;
       ae.blur();
       window.getSelection()?.removeAllRanges();
@@ -4021,43 +4671,26 @@ export function CanvasEditor({
           onPasteFiles(files);
           return;
         }
-        for (const item of Array.from(items)) {
-          if (!item.type.startsWith("image/")) continue;
-          const file = item.getAsFile();
-          if (!file) continue;
-          e.preventDefault();
-          e.stopPropagation();
-          const ext = item.type.split("/")[1] || "png";
-          const stored = await putMedia(new Uint8Array(await file.arrayBuffer()), ext);
-          const media = stored.key;
-          const natural = await imageSizeOf(mediaUrl(media));
-          const { width, height } = fitImage(natural.width, natural.height);
-          // At the last click (and in its fold), like pasted objects; else mid-view.
-          const at = pasteAtRef.current;
-          const r = wrapRef.current!.getBoundingClientRect();
-          const mid = toCanvas(r.left + r.width / 2, r.top + r.height / 2);
-          const step = at ? 24 * at.n++ : 0;
-          const corner = at ? { x: at.x + step, y: at.y + step } : { x: mid.x - width / 2, y: mid.y - height / 2 };
-          const img: ImageObject = {
-            type: "image",
-            id: newId("i"),
-            x: corner.x,
-            y: corner.y,
-            z: maxZ() + 1,
-            media,
-            width,
-            height,
-          };
-          snapshot("paste-image");
-          onUpdate((n) => ({
-            ...n,
-            media: { ...n.media, [media]: { mime: stored.mime, size: stored.size } },
-            doc: {
-              ...n.doc,
-              canvas: { ...n.doc.canvas, objects: placeNew(n.doc.canvas.objects, img, at ? at.x : img.x + img.width / 2, at ? at.y : img.y + img.height / 2, boxOf) },
-            },
-          }));
-          setSelected([img.id]);
+      }
+      // A picture: Rust reads it off the system clipboard first (the webview's copy of it is
+      // missing for some apps); the pasted bytes are the fallback.
+      const imageItem = items ? Array.from(items).find((it) => it.type.startsWith("image/")) : undefined;
+      const noFiles = !items || !Array.from(items).some((it) => it.kind === "file");
+      if (text !== OBJECT_CLIP_MARKER && (imageItem || (!text.trim() && noFiles))) {
+        e.preventDefault();
+        e.stopPropagation();
+        try {
+          let stored = await clipboardImage().catch(() => null);
+          if (!stored && imageItem) {
+            const file = imageItem.getAsFile();
+            if (file) stored = await putMedia(new Uint8Array(await file.arrayBuffer()), imageItem.type.split("/")[1] || "png");
+          }
+          if (stored) {
+            await placePastedImage(stored);
+            return;
+          }
+        } catch (err) {
+          onToast?.(`Couldn't paste the picture: ${String(err)}`);
           return;
         }
       }
@@ -4096,15 +4729,32 @@ export function CanvasEditor({
         tableMin = Math.max(tableMin, tableOuterWidth(t as HTMLTableElement) + TABLE_BOX_PAD);
       });
       snapshot(`text:${id}`, 1200);
-      updateObjects((objs) =>
-        objs.map((o) => {
-          if (o.id !== id || o.type !== "text") return o;
-          const width = tableMin > o.width ? Math.ceil(tableMin) : o.width;
-          return { ...o, blocks, width };
-        }),
-      );
+      if (pagedRef.current?.autoGrow) {
+        const measuredH = heightsRef.current[id] ?? 0;
+        onUpdate((n) => {
+          let bottom = 0;
+          const nextObjs = n.doc.canvas.objects.map((o) => {
+            if (o.id !== id || o.type !== "text") return o;
+            const width = tableMin > o.width ? Math.ceil(tableMin) : o.width;
+            if (measuredH > 0) bottom = o.y + measuredH;
+            return { ...o, blocks, width };
+          });
+          let doc: NoteDocument = { ...n.doc, canvas: { ...n.doc.canvas, objects: pruneGroups(nextObjs) } };
+          if (bottom > 0) doc = maybeAutoGrowDoc(doc, bottom);
+          return { ...n, doc };
+        });
+      } else {
+        updateObjects((objs) =>
+          objs.map((o) => {
+            if (o.id !== id || o.type !== "text") return o;
+            const width = tableMin > o.width ? Math.ceil(tableMin) : o.width;
+            return { ...o, blocks, width };
+          }),
+        );
+      }
     },
-    [updateObjects, snapshot],
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- onUpdate/updateObjects/snapshot are stable helpers
+    [onUpdate, updateObjects, snapshot],
   );
 
   const growTextWidth = useCallback(
@@ -4112,9 +4762,14 @@ export function CanvasEditor({
       updateObjects((objs) =>
         objs.map((o) => {
           if (o.id !== id || o.type !== "text") return o;
+          const p = pagedRef.current;
+          const cap = p ? pageSize(p).w - 80 : Infinity;
           const typing = source === "type" && !!o.fit_width;
-          const width = Math.ceil(typing ? Math.min(552, Math.max(96, needed)) : Math.max(o.width, needed));
-          const fit = typing && width < 548;
+          const typeCap = Math.min(552, cap);
+          const width = Math.ceil(
+            typing ? Math.min(typeCap, Math.max(96, needed)) : Math.min(cap, Math.max(o.width, needed)),
+          );
+          const fit = typing && width < typeCap - 4;
           if (width === o.width && !!o.fit_width === fit) return o;
           return { ...o, width, fit_width: fit || undefined };
         }),
@@ -4147,28 +4802,29 @@ export function CanvasEditor({
     : spaceDown
       ? "grab"
       : tool === "eraser" || tempErasing
-        ? "none"
-        : tool === "select"
-          ? "default"
-          : "crosshair";
+          ? "none"
+          : tool === "select"
+            ? "default"
+            : "crosshair";
 
   return (
     <div
-      className={`canvas-wrap${lockedView ? " locked" : ""}${shiftHeld ? " shift-held" : ""}`}
+      className={`canvas-wrap${lockedView ? " locked" : ""}${shiftHeld ? " shift-held" : ""}${paged ? " paged" : ""}${paged && hoverBlockedRef.current ? " paged-blocked" : ""}`}
       ref={wrapRef}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onDragStart={(e) => e.preventDefault()}
       onPointerLeave={() => {
-        setHoverLocked(null);
+        setHoverLockedIfChanged(null);
+        setHoverBlockedIfChanged(false);
         if (dragRef.current?.mode !== "erase") moveRing(0, 0, false);
       }}
       tabIndex={-1}
       style={{ cursor }}
     >
       <div ref={ringRef} className={`eraser-ring ${eraserMode}`} style={{ display: "none" }} />
-      {!lockedView && objects.length > 0 && (
+      {!lockedView && (objects.length > 0 || !!paged) && (
         <button
           type="button"
           className="zoom-chip zoom-fit"
@@ -4186,7 +4842,7 @@ export function CanvasEditor({
         className="zoom-chip"
         title={keyLabel("Zoom (Ctrl+scroll) — click to reset to 100% (Ctrl+0)")}
         onPointerDown={(e) => e.stopPropagation()}
-        onClick={() => flushCam({ x: 60, y: 40, z: 1 })}
+        onClick={() => flushCam(resetViewCam())}
       >
         {Math.round(cam.z * 100)}%
       </button>}
@@ -4247,6 +4903,46 @@ export function CanvasEditor({
         ref={worldRef}
         className={`canvas-world ${tool === "select" ? "" : "drawing"} ${tool === "lasso" ? "lasso" : ""} ${selected.length > 1 ? "multi" : ""}`}
       >
+        {paged && (() => {
+          const ps = pageSize(paged);
+          const bounds = pagesBounds(paged);
+          const sheetPaper = !lockedView && paper !== "blank" ? paperBackground(paper, { x: 0, y: 0, z: 1 }) : undefined;
+          const y1 = (cullY - 1) * cullCell;
+          const y2 = (cullY + 3) * cullCell;
+          const sheets = [];
+          for (let i = 0; i < paged.count; i++) {
+            const r = pageRect(paged, i);
+            if (!lockedView && (r.y + r.h < y1 || r.y > y2)) continue;
+            sheets.push(
+              <div
+                key={i}
+                className="paged-sheet"
+                style={{ left: r.x, top: r.y, width: r.w, height: r.h, ...sheetPaper }}
+              >
+                {!lockedView && <div className="paged-sheet-label">{`${i + 1} / ${paged.count}`}</div>}
+              </div>,
+            );
+          }
+          return (
+            <>
+              <div className="paged-sheets">{sheets}</div>
+              {!lockedView && canEdit && (
+                <button
+                  type="button"
+                  className="paged-add-btn"
+                  style={{ left: ps.w / 2, top: bounds.h + 20 }}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={() => {
+                    snapshot("pages");
+                    onUpdate((n) => ({ ...n, doc: appendPages(n.doc, 1) }));
+                  }}
+                >
+                  + Page
+                </button>
+              )}
+            </>
+          );
+        })()}
         {dragGhost && (
           <div className="pdf-drag-ghost" style={{ left: dragGhost.x, top: dragGhost.y, width: dragGhost.pageWidth }}>
             {dragGhost.aspects.map((aspect, i) => {
@@ -4272,6 +4968,7 @@ export function CanvasEditor({
               <RichTextWindow
                 key={o.id}
                 obj={o}
+                nearPageTop={!!paged && (() => { const idx = pageAt(paged, o.x + o.width / 2, o.y + 8); return idx >= 0 && o.y - pageRect(paged, idx).y < 18; })()}
                 selected={sel}
                 canvasHighlight={highlightedTextId === o.id}
                 editable={canEdit && selected.length <= 1 && highlightedTextId !== o.id}
@@ -4345,6 +5042,7 @@ export function CanvasEditor({
                 <div
                   className="fold-field"
                   data-oid={g.id}
+                  data-paper={g.paper && g.paper !== "blank" ? g.paper : undefined}
                   style={{
                     left: frame.x,
                     top: frame.y,
@@ -4365,6 +5063,7 @@ export function CanvasEditor({
                       <RichTextWindow
                         key={o.id}
                         obj={o}
+                        nearPageTop={!!paged && (() => { const idx = pageAt(paged, o.x + o.width / 2, o.y + 8); return idx >= 0 && o.y - pageRect(paged, idx).y < 18; })()}
                         selected={sel}
                         canvasHighlight={highlightedTextId === o.id}
                         editable={canEdit && selected.length <= 1 && highlightedTextId !== o.id}
@@ -4530,12 +5229,16 @@ export function CanvasEditor({
               maxY = Math.max(maxY, b.y + b.h);
             }
             if (!Number.isFinite(minX)) return null;
-            const w = Math.max(36, maxX - minX);
-            const bar = Math.max(48, Math.min(160, w / 3));
+            // Centred over the selection, sized in screen pixels (--zk).
             return (
               <div
-                className="sel-move"
-                style={{ left: minX + (w - bar) / 2, top: minY - 18, width: bar }}
+                className="sel-move zk"
+                style={{
+                  left: 0,
+                  top: 0,
+                  width: `clamp(48px * var(--zk, 1), ${(maxX - minX) / 3}px, 160px * var(--zk, 1))`,
+                  transform: `translate(${(minX + maxX) / 2}px, ${minY}px) translate(-50%, calc(-18px * var(--zk, 1)))`,
+                }}
                 onPointerDown={(e) => startMove(e, selected[0])}
               />
             );
@@ -4554,11 +5257,16 @@ export function CanvasEditor({
               maxY = Math.max(maxY, b.y + b.h);
             }
             if (!Number.isFinite(minX)) return null;
+            // Sized in screen pixels (--zk). On a small selection it sits just off the corner,
+            // so it never covers what it adjusts; otherwise it is centred on the corner.
+            const z = Math.max(1, camRef.current.z || 1);
+            const small = Math.min(maxX - minX, maxY - minY) * z < 28;
+            const shift = small ? "calc(3px * var(--zk, 1))" : "calc(-6.5px * var(--zk, 1))";
             return (
               <div
-                className="draw-scale"
+                className="draw-scale zk"
                 title="Resize — Shift for a free scale"
-                style={{ left: maxX - 5, top: maxY - 5 }}
+                style={{ left: 0, top: 0, transform: `translate(${maxX}px, ${maxY}px) translate(${shift}, ${shift})` }}
                 onPointerDown={(e) => startDrawResize(e, "se", { x: minX, y: minY, w: Math.max(8, maxX - minX), h: Math.max(8, maxY - minY) }, drawings)}
               />
             );
@@ -4630,6 +5338,7 @@ export function CanvasEditor({
         )}
       </div>
       {/* live stroke: painted directly, so the first sample does not wait on React */}
+      <canvas ref={pendingInkRef} className="live-ink" style={{ display: "none" }} aria-hidden />
       <canvas ref={liveInkRef} className="live-ink" style={{ display: "none" }} aria-hidden />
       {objMenu && (
         <ContextMenu
@@ -4752,10 +5461,54 @@ export function CanvasEditor({
                 },
               });
             }
+            if (!ids.length && paged && objMenu.pageIdx != null) {
+              const idx = objMenu.pageIdx;
+              const mutatePages = (fn: (d: NoteDocument) => NoteDocument) => {
+                snapshot("pages");
+                onUpdate((n) => ({ ...n, doc: fn(n.doc) }));
+              };
+              if (items.length) items.push("sep");
+              items.push(
+                { label: "Insert page above", onClick: () => mutatePages((d) => insertPage(d, idx, heightsRef.current)) },
+                { label: "Insert page below", onClick: () => mutatePages((d) => insertPage(d, idx + 1, heightsRef.current)) },
+                { label: "Duplicate page", onClick: () => mutatePages((d) => duplicatePage(d, idx, heightsRef.current)) },
+                {
+                  label: "Delete page",
+                  danger: true,
+                  disabled: paged.count <= 1,
+                  onClick: () => {
+                    if (hasObjectsOnPage(note.doc, idx, heightsRef.current)) {
+                      setPageConfirm({
+                        title: "Delete page?",
+                        message: `Page ${idx + 1} contains objects that will be removed.`,
+                        okLabel: "Delete page",
+                        danger: true,
+                        onOk: () => {
+                          setSelected([]);
+                          mutatePages((d) => deletePage(d, idx, heightsRef.current));
+                        },
+                      });
+                    } else {
+                      mutatePages((d) => deletePage(d, idx, heightsRef.current));
+                    }
+                  },
+                },
+                "sep",
+                {
+                  label: `${paged.autoGrow ? "✓ " : ""}Auto-add page near bottom`,
+                  onClick: () =>
+                    mutatePages((d) => {
+                      const p = pagedOf(d.canvas);
+                      return p ? { ...d, canvas: { ...d.canvas, paged: { ...p, autoGrow: !p.autoGrow } } } : d;
+                    }),
+                },
+              );
+            }
             return withStudy(items);
           })()}
         />
       )}
+      <ConfirmDialog state={pageConfirm} onClose={() => setPageConfirm(null)} />
     </div>
   );
 }
@@ -4764,6 +5517,7 @@ export function CanvasEditor({
 
 const RichTextWindow = memo(function RichTextWindow({
   obj,
+  nearPageTop,
   selected,
   canvasHighlight,
   editable,
@@ -4782,6 +5536,7 @@ const RichTextWindow = memo(function RichTextWindow({
   snapshot,
 }: {
   obj: TextObject;
+  nearPageTop?: boolean;
   selected: boolean;
   canvasHighlight: boolean;
   editable: boolean;
@@ -5275,7 +6030,7 @@ const RichTextWindow = memo(function RichTextWindow({
     // A 16 px / 45% strip covered half of a small single line, so a press on the text
     // dragged the box instead of starting a selection.
     const padTop = (parseFloat(getComputedStyle(e.currentTarget).paddingTop) || 0) * scale;
-    if (!alreadyTyping && y < Math.min(16 * scale, padTop)) {
+    if (!alreadyTyping && y < Math.min(12, padTop)) {
       if (e.button !== 0) return;
       e.preventDefault();
       onDragBar(e);
@@ -5407,6 +6162,7 @@ const RichTextWindow = memo(function RichTextWindow({
   return (
     <div
       data-oid={obj.id}
+      data-near-top={nearPageTop ? "1" : undefined}
       className={`text-window ${selected ? "selected" : ""} ${canvasHighlight ? "canvas-highlight" : ""} ${showResize ? "resizable" : ""} ${moving ? "moving" : ""} ${empty ? "empty" : ""} ${obj.fit_width ? "fit-width" : ""}`}
       style={{
         left: obj.x,
@@ -5650,14 +6406,22 @@ function DrawingView({
   const vy = b.minY - pad;
   const vw = Math.max(12, b.maxX - b.minX + pad * 2);
   const vh = Math.max(12, b.maxY - b.minY + pad * 2);
-  const inkW = Math.max(8, b.maxX - b.minX);
-  const inkH = Math.max(8, b.maxY - b.minY);
+  const inkW = b.maxX - b.minX;
+  const inkH = b.maxY - b.minY;
   const showChrome = selected;
+  // The box sits on whole note pixels and the ink is shifted by the rest inside the SVG.
+  // left/top are rounded to whole note pixels before the zoom, so zoomed in a small drawing
+  // moved in jumps of several screen pixels. A CSS transform per drawing would also do, but
+  // costs a paint node for each of thousands of strokes; the SVG shift is free.
+  const bx = Math.floor(obj.x + vx);
+  const by = Math.floor(obj.y + vy);
+  const fx = obj.x + vx - bx;
+  const fy = obj.y + vy - by;
   return (
     <div
       data-oid={obj.id}
       className={`draw-obj ${hl ? "hl" : ""} ${selected ? "selected" : ""} ${showHandles ? "adjusting" : ""}`}
-      style={{ left: obj.x + vx, top: obj.y + vy, width: vw, height: vh, zIndex: 2 + obj.z }}
+      style={{ left: bx, top: by, width: vw, height: vh, zIndex: 2 + obj.z }}
       onPointerDown={(e) => {
         const t = e.target as Element | null;
         if (t?.closest?.(".ctrl-handle, .shape-hit, .draw-grip")) return;
@@ -5665,7 +6429,7 @@ function DrawingView({
       }}
     >
       <svg className={hl ? "hl" : ""} width={vw} height={vh} style={{ display: "block", overflow: "visible" }}>
-        <g transform={`translate(${-vx} ${-vy})`} onPointerDown={onPointerDown} style={{ cursor: showChrome || showHandles ? "move" : undefined }}>
+        <g transform={`translate(${fx - vx} ${fy - vy})`} onPointerDown={onPointerDown} style={{ cursor: showChrome || showHandles ? "move" : undefined }}>
       {it.kind === "stroke" && (
         <StrokeInk pts={it.points} parts={it.parts} width={it.width} color={it.color} hl={hl} opacity={it.kind === "stroke" ? it.opacity : undefined} pressure={it.pressure} hit />
       )}
@@ -5716,11 +6480,26 @@ function DrawingView({
       </svg>
       {showChrome && (
         <>
-          <div className="ink-frame" style={{ left: pad, top: pad, width: inkW, height: inkH }} />
+          {/* Sized in screen pixels (--zk, see paintZoomVars); a dot's frame is centred on it. */}
           <div
-            className="draw-grip"
+            className="ink-frame zk"
+            style={{
+              left: 0,
+              top: 0,
+              transform: `translate(calc(${fx + pad + inkW / 2}px - max(${inkW}px, 12px * var(--zk, 1)) / 2), calc(${fy + pad + inkH / 2}px - max(${inkH}px, 12px * var(--zk, 1)) / 2))`,
+              width: `max(${inkW}px, 12px * var(--zk, 1))`,
+              height: `max(${inkH}px, 12px * var(--zk, 1))`,
+            }}
+          />
+          <div
+            className="draw-grip zk"
             title="Move"
-            style={{ left: pad, top: pad - 16, width: Math.max(inkW, 36) }}
+            style={{
+              left: 0,
+              top: 0,
+              transform: `translate(calc(${fx + pad + inkW / 2}px - max(${inkW}px, 36px * var(--zk, 1)) / 2), calc(${fy + pad + inkH / 2}px - max(${inkH}px, 12px * var(--zk, 1)) / 2 - 16px * var(--zk, 1)))`,
+              width: `max(${inkW}px, 36px * var(--zk, 1))`,
+            }}
             onPointerDown={(e) => {
               e.stopPropagation();
               onDragBar(e);
@@ -5733,7 +6512,7 @@ function DrawingView({
           <div
             key={k}
             className="shape-hit"
-            style={{ left: it[k][0] - vx - 9, top: it[k][1] - vy - 9, cursor: "grab" }}
+            style={{ left: it[k][0] - vx + fx - 9, top: it[k][1] - vy + fy - 9, cursor: "grab" }}
             onPointerDown={(e) => {
               e.stopPropagation();
               onCtrlPt(e, obj.id, k);

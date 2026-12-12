@@ -174,7 +174,7 @@ mod dl {
                     emit(&app2, None, &name2, "The download did not finish.");
                     return Ok(());
                 }
-                match crate::media::import_path(&dest2, 100 * 1024 * 1024) {
+                match crate::media::import_path(&dest2) {
                     Ok(stored) => emit(&app2, Some(stored), &name2, ""),
                     Err(e) => emit(&app2, None, &name2, &e.to_string()),
                 }

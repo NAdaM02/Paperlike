@@ -74,6 +74,7 @@ fn exit_app(app: tauri::AppHandle) {
 }
 
 fn leave(app: &tauri::AppHandle) {
+    state::clear_scratch_dir();
     // macOS: process::exit below ends Paperlike before RunEvent::Exit, so close the browser kept warm
     // for PDF export here, or it keeps running on its own.
     #[cfg(target_os = "macos")]
@@ -168,6 +169,8 @@ pub fn run() {
             gitsync::install(app.handle());
             render_export::install(app.handle());
             attachments::clean_open_copies();
+            let started = std::time::SystemTime::now();
+            std::thread::spawn(move || state::clean_scratch_before(started));
             commands::clean_chat_cache();
             // Lecture PDFs into the search index, a while after start so the app opens first.
             let handle = app.handle().clone();
@@ -208,6 +211,7 @@ pub fn run() {
             gitsync::git_sync_resolve,
             attachments::media_import,
             attachments::media_put,
+            attachments::clipboard_image,
             attachments::media_open,
             attachments::media_save_as,
             commands::save_settings,
@@ -249,6 +253,10 @@ pub fn run() {
             commands::recover_note,
             commands::discard_recovery,
             commands::create_blank_note,
+            commands::convert_note_kind,
+            commands::create_scratch_note,
+            commands::keep_scratch_note,
+            commands::discard_scratch_note,
             commands::record_update_note,
             commands::take_update_announcement,
             commands::update_note_history,
@@ -355,6 +363,7 @@ pub fn run() {
         .run(|_app, event| {
             // A browser kept warm for PDF export must not outlive the app.
             if matches!(event, tauri::RunEvent::Exit) {
+                state::clear_scratch_dir();
                 render_export::shutdown();
             }
             #[cfg(target_os = "macos")]

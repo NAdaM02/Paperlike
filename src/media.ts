@@ -20,7 +20,7 @@ export function mediaUrl(key: string): string {
   return convertFileSrc(name, "plmedia");
 }
 
-/** A file from disk (picked or dropped) into the store; errors are codes like "file-too-large". */
+/** A file from disk (picked or dropped) into the store; errors are codes like "file-missing". */
 export function importMedia(path: string): Promise<Imported> {
   return invoke<Imported>("media_import", { path });
 }
@@ -48,6 +48,11 @@ export async function pickMedia(kind: "image" | "pdf", multiple: boolean): Promi
 /** Bytes made here (a pasted picture, joined PDF pages). Sent raw, not as text. */
 export function putMedia(bytes: Uint8Array, ext: string): Promise<Imported> {
   return invoke<Imported>("media_put", bytes, { headers: { "x-ext": ext } });
+}
+
+/** A picture on the system clipboard the webview didn't hand over, or null. */
+export function clipboardImage(): Promise<Imported | null> {
+  return invoke<Imported | null>("clipboard_image");
 }
 
 /** All bytes of a key; only for work that needs them in the page (pdf-lib joins). */

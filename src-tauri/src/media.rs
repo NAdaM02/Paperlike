@@ -282,6 +282,30 @@ fn inflate(note: &Path, name: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Copies `key`'s bytes to `out` without holding the whole file in memory.
+pub fn copy_to_writer<W: std::io::Write>(key: &str, out: &mut W) -> Result<()> {
+    let loc = resolve(key).with_context(|| format!("media-missing: {key}"))?;
+    match loc {
+        Located::Zip { note, entry } => match entry.offset {
+            Some(off) => {
+                let mut f = File::open(&note)?;
+                f.seek(SeekFrom::Start(off))?;
+                std::io::copy(&mut f.take(entry.size), out)?;
+            }
+            None => {
+                let mut zip = ZipArchive::new(BufReader::new(File::open(&note)?))?;
+                let mut entry = zip.by_name(&entry.name)?;
+                std::io::copy(&mut entry, out)?;
+            }
+        },
+        Located::Staged(p) => {
+            let mut f = File::open(&p)?;
+            std::io::copy(&mut f, out)?;
+        }
+    }
+    Ok(())
+}
+
 /// All of `key`'s bytes.
 pub fn read_all(key: &str) -> Result<Vec<u8>> {
     read_range(key, 0, u64::MAX)
@@ -317,15 +341,18 @@ pub fn put_bytes(bytes: &[u8], ext: &str) -> Result<(String, MediaInfo)> {
 }
 
 /// Brings a file from disk into the store (read in pieces, never whole in memory).
-pub fn import_path(path: &Path, max: u64) -> Result<(String, MediaInfo)> {
+pub fn import_path(path: &Path) -> Result<(String, MediaInfo)> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    import_path_as(path, ext)
+}
+
+/// Brings a file from disk into the store under `ext` (read in pieces, never whole in memory).
+pub fn import_path_as(path: &Path, ext: &str) -> Result<(String, MediaInfo)> {
     let meta = fs::metadata(path).with_context(|| format!("read {}", path.display()))?;
     if !meta.is_file() {
         bail!("not a file");
     }
-    if meta.len() > max {
-        bail!("file-too-large");
-    }
-    let ext = clean_ext(path.extension().and_then(|e| e.to_str()).unwrap_or(""));
+    let ext = clean_ext(ext);
     let mut f = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut head = Vec::new();
@@ -563,5 +590,22 @@ mod tests {
         assert_eq!(parse_range("bytes=100-", 100), None);
         assert_eq!(parse_range("bytes=0-1,4-5", 100), None);
         assert_eq!(parse_range("items=0-1", 100), None);
+    }
+
+    #[test]
+    fn import_path_as_uses_given_ext_and_streams_copy() {
+        let dir = temp_dir("import-as");
+        let src = dir.join("chunk-0.bin");
+        let bytes = b"%PDF-1.7\nhello-stream".to_vec();
+        fs::write(&src, &bytes).unwrap();
+        let (key, info) = import_path_as(&src, "pdf").unwrap();
+        assert!(key.ends_with(".pdf"));
+        assert_eq!(info.size, bytes.len() as u64);
+        assert_eq!(info.mime, "application/pdf");
+        let mut out = Vec::new();
+        copy_to_writer(&key, &mut out).unwrap();
+        assert_eq!(out, bytes);
+        let _ = fs::remove_file(staged_path(&key));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

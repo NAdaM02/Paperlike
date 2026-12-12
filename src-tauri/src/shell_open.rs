@@ -128,7 +128,7 @@ fn is_openable(arg: &str) -> bool {
         return false;
     }
     let path = Path::new(arg);
-    if file_name_is(path, ".notebook_data") || ext_is(path, "note") {
+    if file_name_is(path, ".notebook_data") || crate::note::is_note_path(path) {
         return true;
     }
     path.is_dir() && path.join(".notebook_data").is_file()
@@ -138,12 +138,6 @@ fn file_name_is(path: &Path, name: &str) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.eq_ignore_ascii_case(name))
-}
-
-fn ext_is(path: &Path, ext: &str) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
 #[tauri::command]
@@ -203,6 +197,8 @@ fn write_note_association() -> Result<()> {
 
     set_classes_sz("Software\\Classes\\.note", "Paperlike.Note")
         .context("Could not map .note files to Paperlike")?;
+    set_classes_sz("Software\\Classes\\.notp", "Paperlike.Note")
+        .context("Could not map .notp files to Paperlike")?;
     set_classes_sz("Software\\Classes\\Paperlike.Note", "Paperlike Note")
         .context("Could not create the Paperlike note type")?;
     set_classes_sz("Software\\Classes\\Paperlike.Note\\DefaultIcon", &icon)

@@ -52,7 +52,7 @@ import { fail, finish, track, update } from "./activity";
 import { relativeDay, useToday } from "./relativeDate";
 import { pdfAspects, pdfPlacement } from "./pdfDoc";
 import { pdfSize } from "./pdfLayout";
-import { LazyPdfStatic, type PageOnly } from "./render/pdfStatic";
+import { FoldSections, LazyPdfStatic, type FoldSection, type PageOnly } from "./render/pdfStatic";
 import { imageSizeOf, importMedia, Imported, MediaInfo, mediaUrl, pickMedia, putMedia } from "./media";
 
 /** An imported PDF and its page shapes, ready to place. */
@@ -109,6 +109,13 @@ import {
   IcAttach,
   IcEllipse,
   IcLine,
+  IcArrowFree,
+  IcArrowStraight,
+  IcTipDrawn,
+  IcTipOpen,
+  IcTipFull,
+  IcBodySingle,
+  IcBodyDouble,
   IcRect,
   IcAsk,
   IcBook,
@@ -120,7 +127,9 @@ import {
   IcCollapse,
   IcCursor,
   IcDoc,
+  IcEraseArea,
   IcEraser,
+  IcEraseShape,
   IcExport,
   IcExportMulti,
   IcFullscreen,
@@ -155,9 +164,11 @@ import {
   getNotebookSession,
   recordNotebookSession,
 } from "./session";
-import { FILE_CHIP_H, FILE_MAX_BYTES, IMAGE_EXTS, fileExt, makeFileObject } from "./fileChip";
+import { FILE_CHIP_H, IMAGE_EXTS, fileExt, makeFileObject } from "./fileChip";
 import { IS_MAC, isMod, keyLabel } from "./platform";
 import { quitCancel, quitStep } from "./quitSteps";
+import { A4_LANDSCAPE, sheetOf } from "./pageSheet";
+import { appendPages, clampObjectToPage, defaultPaged, nearestPage, pagedOf, pageRect, pageSize, type Paged } from "./paged";
 
 type Ribbon = "File" | "Edit" | "Draw" | "View";
 const RIBBON_ORDER: Ribbon[] = ["File", "Edit", "Draw", "View"];
@@ -228,10 +239,6 @@ export function getTopContentCam(
   };
 }
 
-const A4 = { w: 794, h: 1123, margin: 40 };
-const A4_LANDSCAPE = { w: 1123, h: 794, margin: 40 };
-/** Export sheet of a note: A4, turned sideways when the note asks for landscape pages. */
-const sheetOf = (n: NotePayload | null | undefined) => (n?.doc.canvas.page_orientation === "landscape" ? A4_LANDSCAPE : A4);
 const PDF_ZOOM_MIN = 0.4;
 const PDF_ZOOM_MAX = 10;
 
@@ -283,8 +290,8 @@ const DRAW_PREFS_KEY = "paperlike-draw-prefs";
 const LAST_TOOL_COLORS_KEY = "pl.tool.lastColors";
 const DRAW_WIDTHS = [0.5, 1, 2, 4, 8];
 
-/** A note's name without the folder and the `.note` ending. */
-const noteStem = (p: string) => p.replace(/^.*[\\/]/, "").replace(/\.note$/i, "");
+/** A note's name without the folder and the `.note`/`.notp` ending. */
+const noteStem = (p: string) => p.replace(/^.*[\\/]/, "").replace(/\.(note|notp)$/i, "");
 
 /** Where a note was last looked at, from the saved UI state of its notebook. */
 function savedCam(ui: { cams?: Record<string, [number, number, number]> } | undefined, notePath: string): { x: number; y: number; z: number } | null {
@@ -294,7 +301,7 @@ function savedCam(ui: { cams?: Record<string, [number, number, number]> } | unde
 /** Button label for a stroke width (0.5 reads as a half). */
 const widthLabel = (w: number) => (w === 0.5 ? "½" : String(w));
 /** null = theme ink (dark on light paper, light on dark paper). */
-const PEN_QUICK_COLORS: (string | null)[] = [null, "#d64545", "#3f7fd6", "#2f9e5a", "#e8853d"];
+const PEN_QUICK_COLORS: (string | null)[] = [null, "#d64545", "#3f7fd6", "#4caf6d", "#e8853d"];
 
 const HL_WIDTHS = [8, 14, 22];
 const HL_COLORS = ["#ffe066", "#9be38f", "#8ccfff", "#ffadd6", "#ffc078"];
@@ -332,6 +339,65 @@ type DrawPrefs = {
   arrowHead: "drawn" | "open" | "full";
   arrowBody: "single" | "double";
 };
+
+type ArrowPrefs = Pick<DrawPrefs, "arrowMode" | "arrowHead" | "arrowBody">;
+const ARROW_CHOICES: { [K in keyof ArrowPrefs]: [ArrowPrefs[K], ReactNode, string][] } = {
+  arrowMode: [
+    ["free", <IcArrowFree key="f" />, "Free: follows your stroke"],
+    ["straight", <IcArrowStraight key="s" />, "Straight: a dragged line"],
+  ],
+  arrowHead: [
+    ["drawn", <IcTipDrawn key="d" />, "Hand-drawn tip"],
+    ["open", <IcTipOpen key="o" />, "Open tip"],
+    ["full", <IcTipFull key="f" />, "Filled tip"],
+  ],
+  arrowBody: [
+    ["single", <IcBodySingle key="s" />, "Single line"],
+    ["double", <IcBodyDouble key="d" />, "Double line, like ⇒"],
+  ],
+};
+
+/** Area / Shape eraser, as icons. Also shown with the ink tools: the pen's eraser end and a
+ *  held right-click erase from them too. */
+function EraserModeSeg({ mode, pick }: { mode: EraserMode; pick: (mode: EraserMode) => void }) {
+  const opts: [EraserMode, React.ReactNode, string][] = [
+    ["area", <IcEraseArea key="a" size={16} />, "Area: erase only what is under the eraser ring"],
+    ["shape", <IcEraseShape key="s" size={16} />, "Shape: remove every whole stroke or shape the eraser touches"],
+  ];
+  return (
+    <div className="seg" title="Eraser mode (Shift+E toggles)">
+      {opts.map(([m, icon, hint]) => (
+        <button
+          key={m}
+          type="button"
+          className={`btn icon ${mode === m ? "active" : ""}`}
+          title={hint}
+          aria-label={hint}
+          aria-pressed={mode === m}
+          onClick={() => pick(m)}
+        >
+          {icon}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function ArrowOptions({ prefs, pick }: { prefs: ArrowPrefs; pick: (patch: Partial<ArrowPrefs>) => void }) {
+  return (
+    <>
+      {(Object.keys(ARROW_CHOICES) as (keyof ArrowPrefs)[]).map((k) => (
+        <div key={k} className="seg">
+          {ARROW_CHOICES[k].map(([v, icon, hint]) => (
+            <button key={v} className={`btn icon-opt ${prefs[k] === v ? "active" : ""}`} title={hint} aria-label={hint} onClick={() => pick({ [k]: v })}>
+              {icon}
+            </button>
+          ))}
+        </div>
+      ))}
+    </>
+  );
+}
 
 function loadDrawPrefs(): DrawPrefs {
   const base: DrawPrefs = {
@@ -499,6 +565,10 @@ type Props = {
   moodleDock?: { path: string; n: number } | null;
   /** Detach Moodle for this notebook into the floating window. */
   onFloatMoodle?: (name: string, preservePage: boolean) => void;
+  /** Called after a scratch note is moved into Notes or a notebook. */
+  onScratchKept?: (newPath: string, notebookDir: string | null) => void;
+  /** Called after a note is converted between `.note` and `.notp`. */
+  onNoteConverted?: (newPath: string) => void;
 };
 
 /** chrono strftime patterns offered for "Add today"; the first is the default. */
@@ -527,6 +597,16 @@ function mediaFile(media: string): string {
   return (media.split(/[/\\]/).pop() ?? media).toLowerCase();
 }
 
+function isScratchEmpty(doc: NoteDocument, title: string): boolean {
+  if (title.trim()) return false;
+  for (const o of doc.canvas.objects) {
+    if (o.type !== "text") return false;
+    if (blocksPlainText(o.blocks).trim()) return false;
+    if (o.blocks.some((b) => b.kind === "table" || b.runs.some((r) => Boolean(r.math)))) return false;
+  }
+  return true;
+}
+
 export function NotebookView({
   mode,
   path,
@@ -552,6 +632,8 @@ export function NotebookView({
   moodleHeld = false,
   moodleDock = null,
   onFloatMoodle,
+  onScratchKept,
+  onNoteConverted,
 }: Props) {
   const today = useToday();
   const [info, setInfo] = useState<NotebookInfo | null>(null);
@@ -697,11 +779,13 @@ export function NotebookView({
   const [renaming, setRenaming] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [titleDraft, setTitleDraft] = useState("");
+  const titleDraftRef = useRef(titleDraft);
+  titleDraftRef.current = titleDraft;
   const titleInputRef = useRef<HTMLInputElement>(null);
   const [ctx, setCtx] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState>(null);
   const [prompt, setPrompt] = useState<PromptState>(null);
-  const [guard, setGuard] = useState<{ then: () => void } | null>(null);
+  const [guard, setGuard] = useState<{ then: () => void; scratch?: boolean } | null>(null);
   const [sbDragging, setSbDragging] = useState(false);
 
   // export flow
@@ -735,7 +819,11 @@ export function NotebookView({
       only: PageOnly | null;
       titleBlock: number;
       title?: string;
+      /** A fold appendix sheet (after the note's pages): these folds, read-only. */
+      sections?: FoldSection[];
     }[];
+    /** Collapsed folds' labels (L1, ...), beside their markers. */
+    foldLabels: Record<string, string>;
   } | null>(null);
   const [pdfZoom, setPdfZoom] = useState(1);
   const pdfZoomRef = useRef(1);
@@ -745,7 +833,10 @@ export function NotebookView({
 
   useEffect(() => {
     if (!pdf || !note) return;
-    const last = pdf.pages[pdf.pages.length - 1];
+    // Fold appendix sheets come last; pages for grown content go before them.
+    const mainCount = pdf.pages.findIndex((p) => p.sections);
+    const mainEnd = mainCount < 0 ? pdf.pages.length : mainCount;
+    const last = pdf.pages[mainEnd - 1];
     // Slide pages already cover everything (Rust adds pages for loose notes too).
     if (!last || last.clip) return;
     const span = (sheet.h - 2 * sheet.margin - last.titleBlock) / last.scale;
@@ -770,7 +861,7 @@ export function NotebookView({
       extra.push({ ...last, y, h: full, titleBlock: 0, title: undefined });
       y += full;
     }
-    if (extra.length) setPdf((p) => (p ? { ...p, pages: [...p.pages, ...extra] } : p));
+    if (extra.length) setPdf((p) => (p ? { ...p, pages: [...p.pages.slice(0, mainEnd), ...extra, ...p.pages.slice(mainEnd)] } : p));
   }, [note, pdf]);
 
   // undo/redo
@@ -797,6 +888,8 @@ export function NotebookView({
   expiredRef.current = expired;
   const savingRef = useRef(false);
   const saveAgainRef = useRef(false);
+  /** Set while the open note's file is renamed or deleted: a save then would write the old path. */
+  const holdSaveRef = useRef(false);
 
   const patchSettings = (partial: Partial<Settings>) => {
     const next = { ...settingsRef.current, ...partial };
@@ -1006,7 +1099,9 @@ export function NotebookView({
   /** True while undo/redo is writing the document, so the blur-commit cannot clobber it or clear redo. */
   const applyingHist = useRef(false);
 
-  const snapshot = useCallback((key: string, coalesceMs = 0) => {
+  /** `base`: the document to keep instead of the current one, for edits sent before this one
+   *  that the note does not show yet (pen strokes saved together; see inkQueue.ts). */
+  const snapshot = useCallback((key: string, coalesceMs = 0, base?: (doc: NoteDocument) => NoteDocument) => {
     if (applyingHist.current) return;
     const n = noteRef.current;
     if (!n) return;
@@ -1018,7 +1113,7 @@ export function NotebookView({
     // Edits replace objects instead of changing them, so the old document
     // stays intact and history can hold it by reference. A deep copy of a large
     // note took tens of milliseconds and megabytes on every stroke.
-    past.current.push(n.doc);
+    past.current.push(base ? base(n.doc) : n.doc);
     if (past.current.length > 200) past.current.shift();
     future.current = [];
     lastSnap.current = { t: now, key };
@@ -1073,7 +1168,9 @@ export function NotebookView({
       past.current = [];
       future.current = [];
       heightsRef.current = {};
-      const targetCam = cameraTarget ?? getTopContentCam(n.doc.canvas.objects, heightsRef.current);
+      const targetCam =
+        cameraTarget ??
+        (pagedOf(n.doc.canvas) ? null : getTopContentCam(n.doc.canvas.objects, heightsRef.current));
       restoreCamRef.current = targetCam;
       loadedAtRef.current = Date.now();
       setNote(n);
@@ -1265,7 +1362,7 @@ export function NotebookView({
 
   /** Immediate autosave with in-flight coalescing (no 5s wait). */
   const flushSave = useCallback(async () => {
-    if (savingRef.current) {
+    if (savingRef.current || holdSaveRef.current) {
       saveAgainRef.current = true;
       return;
     }
@@ -1274,11 +1371,23 @@ export function NotebookView({
       do {
         saveAgainRef.current = false;
         await save();
-      } while (saveAgainRef.current);
+      } while (saveAgainRef.current && !holdSaveRef.current);
     } finally {
       savingRef.current = false;
     }
   }, [save]);
+
+  /** Holds autosave and waits out a write in flight, so the file can move. */
+  const holdSaves = async () => {
+    holdSaveRef.current = true;
+    while (savingRef.current) await new Promise((r) => setTimeout(r, 25));
+  };
+  const releaseSaves = () => {
+    holdSaveRef.current = false;
+    const again = saveAgainRef.current;
+    saveAgainRef.current = false;
+    if ((again || dirtyRef.current) && settingsRef.current.autosave && !expiredRef.current) void flushSave();
+  };
 
   useEffect(() => {
     onRegisterSave?.(async () => {
@@ -1345,6 +1454,9 @@ export function NotebookView({
   const pointerHeld = useRef(false);
   const lastPointerAt = useRef(0);
   useEffect(() => {
+    const bump = () => {
+      lastPointerAt.current = performance.now();
+    };
     const down = () => {
       pointerHeld.current = true;
       lastPointerAt.current = performance.now();
@@ -1356,10 +1468,14 @@ export function NotebookView({
     window.addEventListener("pointerdown", down, true);
     window.addEventListener("pointerup", up, true);
     window.addEventListener("pointercancel", up, true);
+    window.addEventListener("keydown", bump, true);
+    window.addEventListener("input", bump, true);
     return () => {
       window.removeEventListener("pointerdown", down, true);
       window.removeEventListener("pointerup", up, true);
       window.removeEventListener("pointercancel", up, true);
+      window.removeEventListener("keydown", bump, true);
+      window.removeEventListener("input", bump, true);
     };
   }, []);
 
@@ -1400,7 +1516,7 @@ export function NotebookView({
     };
   }, [settings.autosave, flushSave]);
 
-  /* leave guard: save / discard / cancel */
+  /* leave guard: save / discard / cancel (and Keep / Delete / Cancel for quick notes) */
   const guarded = useCallback(
     (action: () => void, notSaved?: () => void) => {
       if (expiredRef.current) {
@@ -1408,7 +1524,19 @@ export function NotebookView({
         action();
         return;
       }
-      if (!dirtyRef.current || !noteRef.current) {
+      const cur = noteRef.current;
+      if (cur?.scratch) {
+        if (isScratchEmpty(cur.doc, titleDraftRef.current)) {
+          dirtyRef.current = false;
+          setDirty(false);
+          void api.discardScratchNote(cur.path).catch(() => {});
+          action();
+          return;
+        }
+        setGuard({ scratch: true, then: action });
+        return;
+      }
+      if (!dirtyRef.current || !cur) {
         action();
         return;
       }
@@ -1435,9 +1563,15 @@ export function NotebookView({
         e.preventDefault();
         // App's close listener waits while this is set: set it afresh on every close, so a
         // flag left from an earlier close can't hold up this one.
-        const mustSave = !expiredRef.current && !closingRef.current && dirtyRef.current && !!noteRef.current;
-        w.__plCloseForDirty = mustSave;
-        if (!mustSave) return;
+        w.__plCloseForDirty = false;
+        if (expiredRef.current || closingRef.current) return;
+        const cur = noteRef.current;
+        if (!cur) return;
+        const closeWin = () => {
+          w.__plCloseForDirty = false;
+          closingRef.current = true;
+          void win.close().finally(() => window.setTimeout(() => (closingRef.current = false), 300));
+        };
         // Closing hid the window. When Paperlike stays open (a question, or a save that
         // failed), show it again: otherwise the question is invisible and Paperlike keeps
         // running hidden. The flag stays set, so the rest of quitting doesn't go ahead.
@@ -1448,16 +1582,22 @@ export function NotebookView({
             .then(() => win.setFocus())
             .catch(() => {});
         };
+        if (cur.scratch) {
+          if (isScratchEmpty(cur.doc, titleDraftRef.current)) {
+            void api.discardScratchNote(cur.path).catch(() => {});
+            closeWin();
+            return;
+          }
+          w.__plCloseForDirty = true;
+          stay("asking whether to keep the scratch note");
+          setGuard({ scratch: true, then: closeWin });
+          return;
+        }
+        if (!dirtyRef.current) return;
+        w.__plCloseForDirty = true;
         if (settings.autosave) quitStep("page: saving the note");
         else stay("asking whether to save the note");
-        guarded(
-          () => {
-            w.__plCloseForDirty = false;
-            closingRef.current = true;
-            void win.close().finally(() => window.setTimeout(() => (closingRef.current = false), 300));
-          },
-          () => stay("the note could not be saved"),
-        );
+        guarded(closeWin, () => stay("the note could not be saved"));
       })
       .then((u) => (gone ? u() : (off = u)));
     return () => {
@@ -1703,7 +1843,7 @@ export function NotebookView({
 
       await loadNoteAt(p, targetCam);
       if (mode === "notebook") {
-        const stem = p.replace(/^.*[\\/]/, "").replace(/\.note$/i, "");
+        const stem = noteStem(p);
         persistUi({ ...ui, last_note: stem });
         onNoteUserOpen?.(p);
         recordNotebookSession(path, {
@@ -1713,7 +1853,7 @@ export function NotebookView({
       }
     });
 
-  const createNote = () =>
+  const createNote = (paged = false) =>
     guarded(async () => {
       if (expiredRef.current || mode !== "notebook") return;
       if (mode === "notebook" && noteRef.current?.path) {
@@ -1724,7 +1864,7 @@ export function NotebookView({
           noteCams: curCam ? { [noteRef.current.path]: curCam } : undefined,
         });
       }
-      const item = await api.createNote(path);
+      const item = await api.createNote(path, paged);
       await refreshInfo();
       await loadNoteAt(item.path);
       onNoteUserOpen?.(item.path);
@@ -1737,19 +1877,163 @@ export function NotebookView({
       setTimeout(() => document.querySelector<HTMLInputElement>(".note-title-row input.title")?.focus(), 60);
     });
 
-  const commitRename = async (notePath: string, title: string) => {
+  const renameBusyRef = useRef<{ path: string; next: string | null } | null>(null);
+  const commitRename = async (notePath: string, title: string): Promise<void> => {
     setRenaming(null);
+    const label = title || "Untitled";
+    if (renameBusyRef.current?.path === notePath) {
+      renameBusyRef.current.next = label;
+      return;
+    }
+    renameBusyRef.current = { path: notePath, next: null };
+    const open = noteRef.current?.path === notePath;
+    setInfo((prev) => prev && { ...prev, notes: prev.notes.map((x) => (x.path === notePath ? { ...x, display_title: label } : x)) });
+    if (open) await holdSaves();
     try {
-      const newPath = await api.renameNote(notePath, title || "Untitled");
+      const newPath = await api.renameNote(notePath, label);
+      const cur = noteRef.current;
+      if (cur?.path === notePath) {
+        // Point the open note at its new file before any save can run.
+        const moved = { ...cur, path: newPath };
+        noteRef.current = moved;
+        setNote(moved);
+      }
+      if (open) releaseSaves();
+      const queued = renameBusyRef.current?.next;
+      renameBusyRef.current = null;
+      if (queued != null && queued !== label) return commitRename(newPath, queued);
       await refreshInfo();
-      if (noteRef.current?.path === notePath) {
+      if (noteRef.current?.path === newPath) {
         const n = await api.loadNote(newPath);
-        setNote((cur) => (cur ? { ...n, doc: cur.doc, media: cur.media } : n));
+        setNote((c) =>
+          c?.path === newPath ? { ...c, title: n.title, display_title: n.display_title, empty_named: n.empty_named, modified: n.modified, scratch: n.scratch } : c,
+        );
         setTitleDraft(n.display_title);
       }
     } catch (e) {
+      renameBusyRef.current = null;
+      if (open) releaseSaves();
+      onToast(String(e));
+      void refreshInfo().catch(() => {});
+    }
+  };
+
+  const keepScratch = async (destDir: string | null = null): Promise<boolean> => {
+    const cur = noteRef.current;
+    if (!cur?.scratch) return false;
+    try {
+      if (dirtyRef.current) {
+        const ok = await save();
+        if (!ok) return false;
+      }
+      await holdSaves();
+      const newPath = await api.keepScratchNote(cur.path, destDir);
+      if (noteRef.current?.path === cur.path) {
+        const moved = { ...noteRef.current, path: newPath, scratch: false };
+        noteRef.current = moved;
+        setNote(moved);
+      }
+      releaseSaves();
+      onScratchKept?.(newPath, destDir);
+      return true;
+    } catch (e) {
+      releaseSaves();
+      onToast(String(e));
+      return false;
+    }
+  };
+
+  const convertNote = async (targetPath: string, toPaged: boolean) => {
+    if (expiredRef.current) return;
+    const isOpen = noteRef.current?.path === targetPath;
+    try {
+      if (isOpen && dirtyRef.current) {
+        const ok = await save();
+        if (!ok) return;
+      }
+      if (isOpen) await holdSaves();
+      const newPath = await api.convertNoteKind(targetPath, toPaged);
+      if (isOpen && noteRef.current?.path === targetPath) {
+        const cur = noteRef.current;
+        const nextPaged = toPaged ? pagedOf(cur.doc.canvas) ?? defaultPaged(1) : undefined;
+        let nextDoc = { ...cur.doc, canvas: { ...cur.doc.canvas } };
+        let clippedWide = false;
+        if (toPaged && nextPaged) {
+          let minX = Infinity;
+          let minY = Infinity;
+          for (const o of cur.doc.canvas.objects) {
+            const b = objectBBox(o, heightsRef.current);
+            minX = Math.min(minX, b.x);
+            minY = Math.min(minY, b.y);
+          }
+          const dx = Number.isFinite(minX) && minX < 0 ? Math.round(-minX + 24) : 0;
+          const dy = Number.isFinite(minY) && minY < 0 ? Math.round(-minY + 24) : 0;
+          const shiftedObjs =
+            dx || dy
+              ? cur.doc.canvas.objects.map((o) =>
+                  o.type === "group"
+                    ? {
+                        ...o,
+                        x: o.x + dx,
+                        y: o.y + dy,
+                        ...(o.marker_x != null ? { marker_x: o.marker_x + dx } : {}),
+                        ...(o.marker_y != null ? { marker_y: o.marker_y + dy } : {}),
+                      }
+                    : { ...o, x: o.x + dx, y: o.y + dy },
+                )
+              : cur.doc.canvas.objects;
+          let maxBottom = 0;
+          let maxRight = 0;
+          for (const o of shiftedObjs) {
+            const b = objectBBox(o, heightsRef.current);
+            maxBottom = Math.max(maxBottom, b.y + b.h);
+            maxRight = Math.max(maxRight, b.x + b.w);
+          }
+          const ps = pageSize(nextPaged);
+          if (maxRight > ps.w) clippedWide = true;
+          const step = ps.h + nextPaged.gap;
+          const count = Math.max(1, maxBottom > ps.h ? Math.ceil((maxBottom + nextPaged.gap) / step) : 1);
+          nextDoc = { ...nextDoc, canvas: { ...nextDoc.canvas, objects: shiftedObjs, paged: { ...nextPaged, count } } };
+        } else {
+          delete nextDoc.canvas.paged;
+        }
+        const loaded = await api.loadNote(newPath);
+        const nextNote = {
+          ...cur,
+          ...loaded,
+          doc: toPaged ? nextDoc : loaded.doc,
+        };
+        noteRef.current = nextNote;
+        setNote(nextNote);
+        if (toPaged) {
+          setDirty(true);
+          dirtyRef.current = true;
+          releaseSaves();
+          await save();
+        } else {
+          releaseSaves();
+        }
+        onNoteConverted?.(newPath);
+        if (clippedWide) onToast("Some objects are wider than A4 and were clipped at the page edge.");
+      } else {
+        if (isOpen) releaseSaves();
+      }
+      if (mode === "notebook") await refreshInfo();
+    } catch (e) {
+      if (isOpen) releaseSaves();
       onToast(String(e));
     }
+  };
+
+  /** Enter, Escape and the blur that follows all end one sidebar rename: only the first counts. */
+  const sidebarRenameRef = useRef<string | null>(null);
+  sidebarRenameRef.current = renaming;
+  const finishSidebarRename = (item: NoteListItem, keep: boolean) => {
+    if (sidebarRenameRef.current !== item.path) return;
+    sidebarRenameRef.current = null;
+    const t = renameDraft.trim();
+    if (keep && t !== (item.display_title || "").trim()) void commitRename(item.path, t);
+    else setRenaming(null);
   };
 
   const deleteNote = (item: NoteListItem) => {
@@ -1759,19 +2043,26 @@ export function NotebookView({
       okLabel: "Delete",
       danger: true,
       onOk: async () => {
+        const order = sortedNotes.map((x) => x.path);
+        const idx = order.indexOf(item.path);
+        const neighbour = order[idx + 1] ?? order[idx - 1];
+        const open = noteRef.current?.path === item.path;
+        setInfo((prev) => prev && { ...prev, notes: prev.notes.filter((x) => x.path !== item.path) });
+        if (open) {
+          await holdSaves();
+          // Edits to a note being deleted are dropped, never written back over the delete.
+          saveAgainRef.current = false;
+          dirtyRef.current = false;
+          setDirty(false);
+        }
         try {
-          const order = sortedNotes.map((x) => x.path);
-          const idx = order.indexOf(item.path);
-          const neighbour = order[idx + 1] ?? order[idx - 1];
-          await api.deleteNote(item.path);
-          const nb = await refreshInfo();
-          if (noteRef.current?.path === item.path) {
-            const next = nb?.notes.some((x) => x.path === neighbour) ? neighbour : nb?.notes[0]?.path;
-            if (next) await loadNoteAt(next);
-            else setNote(null);
-          }
+          await Promise.all([api.deleteNote(item.path), open ? (neighbour ? loadNoteAt(neighbour) : Promise.resolve(setNote(null))) : null]);
+          void api.clearRecovery(item.path).catch(() => {});
         } catch (e) {
           onToast(String(e));
+        } finally {
+          if (open) releaseSaves();
+          void refreshInfo().catch(() => {});
         }
       },
     });
@@ -2534,6 +2825,23 @@ export function NotebookView({
     if (patch.arrowBody) restyleSelectedArrows({ body: patch.arrowBody });
   };
 
+  const clampToPaged = <T extends CanvasObject>(obj: T, p: Paged | null): T => {
+    if (!p) return obj;
+    const ps = pageSize(p);
+    let next: CanvasObject = obj;
+    if (next.type === "image" && next.width > ps.w - 32) {
+      const scale = (ps.w - 32) / next.width;
+      next = {
+        ...next,
+        width: Math.max(1, Math.round(next.width * scale)),
+        height: Math.max(1, Math.round(next.height * scale)),
+      };
+    }
+    const b = objectBBox(next, heightsRef.current);
+    const { index } = nearestPage(p, b.x + b.w / 2, b.y + b.h / 2);
+    return clampObjectToPage(next, b, p, index) as T;
+  };
+
   const insertImages = async () => {
     const n = noteRef.current;
     if (!n) return;
@@ -2550,6 +2858,7 @@ export function NotebookView({
     let placed = [...latest.doc.canvas.objects];
     const box = (o: (typeof placed)[number]) => objectBBox(o, heightsRef.current);
     // Several pictures stack like PDF pages: one width, one under the other.
+    const pagedCur = pagedOf(latest.doc.canvas);
     const first = fitImage(sizes[0].width, sizes[0].height);
     let top = center.y - first.height / 2;
     items.forEach((img, i) => {
@@ -2558,17 +2867,20 @@ export function NotebookView({
       const height = Math.max(1, Math.round((width * sizes[i].height) / Math.max(1, sizes[i].width)));
       const y = Math.round(top);
       top += height + 14;
-      const obj: ImageObject = {
-        type: "image",
-        id: newId("i"),
-        x: Math.round(center.x - width / 2),
-        y,
-        z: ++z,
-        media: img.key,
-        width,
-        height,
-      };
-      placed = placeNew(placed, obj, obj.x + width / 2, obj.y + height / 2, box);
+      const obj = clampToPaged<ImageObject>(
+        {
+          type: "image",
+          id: newId("i"),
+          x: Math.round(center.x - width / 2),
+          y,
+          z: ++z,
+          media: img.key,
+          width,
+          height,
+        },
+        pagedCur,
+      );
+      placed = placeNew(placed, obj, obj.x + obj.width / 2, obj.y + obj.height / 2, box);
     });
     noteChanged({ ...latest, media, doc: { ...latest.doc, canvas: { ...latest.doc.canvas, objects: placed } } });
   };
@@ -2587,18 +2899,21 @@ export function NotebookView({
       snapshot("insert-image");
       const center = viewRef.current?.center() ?? { x: 360, y: 300 };
       const z = latest.doc.canvas.objects.reduce((m, o) => Math.max(m, o.z), 0) + 1;
-      const obj: ImageObject = {
-        type: "image",
-        id: newId("i"),
-        x: Math.round(center.x - width / 2),
-        y: Math.round(center.y - height / 2),
-        z,
-        media: gif.key,
-        width,
-        height,
-      };
+      const obj = clampToPaged<ImageObject>(
+        {
+          type: "image",
+          id: newId("i"),
+          x: Math.round(center.x - width / 2),
+          y: Math.round(center.y - height / 2),
+          z,
+          media: gif.key,
+          width,
+          height,
+        },
+        pagedOf(latest.doc.canvas),
+      );
       const box = (o: (typeof latest.doc.canvas.objects)[number]) => objectBBox(o, heightsRef.current);
-      const placed = placeNew(latest.doc.canvas.objects, obj, obj.x + width / 2, obj.y + height / 2, box);
+      const placed = placeNew(latest.doc.canvas.objects, obj, obj.x + obj.width / 2, obj.y + obj.height / 2, box);
       noteChanged({
         ...latest,
         media: { ...latest.media, [gif.key]: infoOf(gif) },
@@ -2636,7 +2951,103 @@ export function NotebookView({
     commitPdfs(latest, made, center);
   };
 
+  const applyPdfsToPagedNote = (
+    base: NotePayload,
+    made: PlacedPdf[],
+    center: { x: number; y: number },
+    mode: "pages" | "object",
+  ) => {
+    const latest = noteRef.current ?? base;
+    const p = pagedOf(latest.doc.canvas);
+    if (!p) return;
+    snapshot("insert-pdf");
+    const ps = pageSize(p);
+    const floor = latest.doc.canvas.objects.reduce((m, o) => Math.min(m, o.z), 0);
+    const totalPdfPages = made.reduce((s, f) => s + f.aspects.length, 0);
+    const media = { ...latest.media };
+    if (mode === "object") {
+      let z = floor - made.length;
+      let placed = latest.doc.canvas.objects;
+      const box = (o: (typeof placed)[number]) => objectBBox(o, heightsRef.current);
+      const pageWidth = Math.min(620, Math.max(240, ps.w - 48));
+      const { rect: pr } = nearestPage(p, center.x, center.y);
+      let y = Math.max(pr.y + 16, Math.min(pr.y + pr.h - 120, Math.round(center.y)));
+      for (const file of made) {
+        media[file.key] = infoOf(file);
+        const obj: PdfObject = {
+          type: "pdf",
+          id: newId("p"),
+          x: Math.round(pr.x + (pr.w - pageWidth) / 2),
+          y,
+          z: ++z,
+          media: file.key,
+          pages: file.aspects.map((_, i) => i + 1),
+          aspects: file.aspects,
+          layout: "stack",
+          pageWidth,
+          gap: 14,
+          numbering: pdfNumberingDefault(),
+        };
+        placed = placeNew(placed, obj, obj.x + pageWidth / 2, obj.y + 8, box);
+        y += pdfSize(obj).h + 40;
+      }
+      noteChanged({ ...latest, media, doc: { ...latest.doc, canvas: { ...latest.doc.canvas, objects: placed } } });
+      return;
+    }
+    const blankFirst = p.count === 1 && latest.doc.canvas.objects.length === 0;
+    const startIdx = blankFirst ? 0 : p.count;
+    const nextPaged = appendPages(latest.doc, blankFirst ? Math.max(0, totalPdfPages - 1) : totalPdfPages).canvas.paged!;
+    const added: PdfObject[] = [];
+    let z = floor - totalPdfPages;
+    let idx = startIdx;
+    for (const file of made) {
+      media[file.key] = infoOf(file);
+      for (let k = 0; k < file.aspects.length; k++) {
+        const aspect = file.aspects[k] > 0 ? file.aspects[k] : 1.294;
+        const r = pageRect(nextPaged, idx++);
+        const pageWidth = r.h / r.w < aspect ? Math.max(1, Math.round(r.h / aspect)) : r.w;
+        const h = pageWidth * aspect;
+        added.push({
+          type: "pdf",
+          id: newId("p"),
+          x: Math.round(r.x + (r.w - pageWidth) / 2),
+          y: Math.round(r.y + (r.h - h) / 2),
+          z: ++z,
+          locked: true,
+          hideNumbers: true,
+          media: file.key,
+          pages: [k + 1],
+          aspects: [aspect],
+          layout: "stack",
+          pageWidth,
+          gap: 14,
+        });
+      }
+    }
+    noteChanged({
+      ...latest,
+      media,
+      doc: {
+        ...latest.doc,
+        canvas: { ...latest.doc.canvas, paged: nextPaged, objects: [...latest.doc.canvas.objects, ...added] },
+      },
+    });
+  };
+
   const commitPdfs = (latest: NotePayload, made: PlacedPdf[], center: { x: number; y: number }) => {
+    if (pagedOf(latest.doc.canvas)) {
+      if (latest !== noteRef.current) noteChanged(latest);
+      const count = made.reduce((s, f) => s + f.aspects.length, 0);
+      setConfirm({
+        title: "Add PDF to paged note",
+        message: `Insert ${count === 1 ? "this PDF page" : `all ${count} PDF pages`} onto ${count === 1 ? "a new note page" : "new note pages"}, or keep as a single movable object?`,
+        okLabel: "As pages",
+        onOk: () => applyPdfsToPagedNote(latest, made, center, "pages"),
+        altLabel: "As object",
+        onAlt: () => applyPdfsToPagedNote(latest, made, center, "object"),
+      });
+      return;
+    }
     snapshot("insert-pdf");
     const floor = latest.doc.canvas.objects.reduce((m, o) => Math.min(m, o.z), 0);
     let z = floor - made.length;
@@ -2673,6 +3084,10 @@ export function NotebookView({
   const placePreparedPdf = (file: PlacedPdf, origin: { x: number; y: number }) => {
     const latest = noteRef.current;
     if (!latest || !file.aspects.length) return;
+    if (pagedOf(latest.doc.canvas)) {
+      commitPdfs(latest, [file], origin);
+      return;
+    }
     snapshot("insert-pdf");
     const pageWidth = 620;
     const floor = latest.doc.canvas.objects.reduce((m, o) => Math.min(m, o.z), 0);
@@ -2888,12 +3303,14 @@ export function NotebookView({
     if (made.length) {
       if (!pdfs.length) snapshot("insert-file");
       let z = latest.doc.canvas.objects.reduce((m, o) => Math.max(m, o.z), 0);
+      const pagedCur = pagedOf(latest.doc.canvas);
       const media = { ...latest.media };
       let placed = latest.doc.canvas.objects;
       for (const m of made) {
-        const obj: CanvasObject = { ...m.obj, z: ++z };
+        const obj = clampToPaged<CanvasObject>({ ...m.obj, z: ++z }, pagedCur);
+        const ob = objectBBox(obj, heightsRef.current);
         media[m.file.key] = infoOf(m.file);
-        placed = placeNew(placed, obj, m.cx, m.cy, (o) => objectBBox(o, heightsRef.current));
+        placed = placeNew(placed, obj, pagedCur ? ob.x + ob.w / 2 : m.cx, pagedCur ? ob.y + ob.h / 2 : m.cy, (o) => objectBBox(o, heightsRef.current));
       }
       next = { ...latest, media, doc: { ...latest.doc, canvas: { ...latest.doc.canvas, objects: placed } } };
     }
@@ -2942,10 +3359,6 @@ export function NotebookView({
     if (expired) return;
     const read: Imported[] = [];
     for (const f of files) {
-      if (f.size > FILE_MAX_BYTES) {
-        onToast(messages.fileReadError(f.name, "file-too-large"));
-        continue;
-      }
       try {
         const name = f.name || "file";
         const stored = await putMedia(new Uint8Array(await f.arrayBuffer()), fileExt(name) || "bin");
@@ -3125,21 +3538,21 @@ export function NotebookView({
     if (!noteRef.current || expired) return;
     snapshot("pages");
     updateNote((cur) => {
-      const { page_orientation, ...canvas } = cur.doc.canvas;
+      const next = sheetOf(cur) === A4_LANDSCAPE ? "portrait" : "landscape";
       return {
         ...cur,
-        doc: { ...cur.doc, canvas: page_orientation === "landscape" ? canvas : { ...canvas, page_orientation: "landscape" } },
+        doc: { ...cur.doc, canvas: { ...cur.doc.canvas, page_orientation: next } },
       };
     });
   };
-  const orientation = note?.doc.canvas.page_orientation ?? "portrait";
-  const lastOrientation = useRef(orientation);
+  const isLandscape = sheet === A4_LANDSCAPE;
+  const lastLandscape = useRef(isLandscape);
   useEffect(() => {
-    if (lastOrientation.current === orientation) return;
-    lastOrientation.current = orientation;
+    if (lastLandscape.current === isLandscape) return;
+    lastLandscape.current = isLandscape;
     if (pdf) computePdf();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- re-cut only when the orientation flips
-  }, [orientation]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- re-cut only when the effective sheet flips
+  }, [isLandscape]);
 
   /** Page cuts from Rust `compute_pdf_pages` — same path as export_pdf. */
   const computePdf = (entering = false) => {
@@ -3153,8 +3566,8 @@ export function NotebookView({
           const ok = await save();
           if (!ok) return;
         }
-        const rects = await invoke<
-          {
+        const layout = await invoke<{
+          pages: {
             x: number;
             y: number;
             w: number;
@@ -3165,12 +3578,16 @@ export function NotebookView({
             clip: boolean;
             ids?: string[];
             pdf_slots?: [number, number, number, number][];
-          }[]
-        >("compute_pdf_pages", {
+            sections?: FoldSection[];
+          }[];
+          fold_labels: Record<string, string>;
+        }>("compute_pdf_pages", {
           notePath: n.path,
         });
+        const rects = layout.pages;
         if (!rects.length) return;
         const scale = rects[0].scale > 0 ? rects[0].scale : rects[0].w > 0 ? Math.min(1, cw / rects[0].w) : 1;
+        const isPaged = !!pagedOf(n.doc.canvas);
         const pages = rects.map((r, i) => ({
           x: r.x,
           y: r.y,
@@ -3181,23 +3598,26 @@ export function NotebookView({
           oy: r.oy ?? 0,
           clip: !!r.clip,
           only: r.ids ? { ids: new Set(r.ids), pdfSlots: r.pdf_slots ?? [] } : null,
-          titleBlock: i === 0 ? PDF_TITLE_BLOCK : 0,
-          title: i === 0 ? titleLabel : undefined,
+          titleBlock: !isPaged && i === 0 ? PDF_TITLE_BLOCK : 0,
+          title: !isPaged && i === 0 ? titleLabel : undefined,
+          ...(r.sections ? { sections: r.sections } : {}),
         }));
+        // Fold appendix sheets are read-only: the camera never opens on one.
+        const mainPages = pages.filter((p) => !p.sections).length || 1;
         let page = 0;
         if (entering === true) {
           const cam = camRef.current;
           pdfCamZ.current = cam?.z ?? null;
           if (cam && pages.length) {
             const cyCanvas = (cam.h / 2 - cam.y) / cam.z;
-            let idx = pages.findIndex((p) => cyCanvas >= p.y && cyCanvas < p.y + p.h);
-            if (idx < 0) idx = cyCanvas < pages[0].y ? 0 : pages.length - 1;
+            let idx = pages.findIndex((p) => !p.sections && cyCanvas >= p.y && cyCanvas < p.y + p.h);
+            if (idx < 0) idx = cyCanvas < pages[0].y ? 0 : mainPages - 1;
             const p = pages[idx];
             page = idx;
             pdfScrollWant.current = { page: idx, frac: Math.min(1, Math.max(0, (cyCanvas - p.y) / p.h)) };
           }
         }
-        setPdf({ scale, page, pages });
+        setPdf({ scale, page, pages, foldLabels: layout.fold_labels ?? {} });
       } catch (e) {
         onToast(String(e));
       }
@@ -3225,7 +3645,7 @@ export function NotebookView({
     opts: ExportChoices & { dest: string },
   ) => {
     const ext = format === "pdf" ? "pdf" : "md";
-    const stemOf = (p: string) => p.replace(/^.*[\\/]/, "").replace(/\.note$/i, "") || "note";
+    const stemOf = (p: string) => noteStem(p) || "note";
     const job = `export-${Date.now()}`;
     /** The file to write: the dialog's path, or a numbered one when that name is taken and the user keeps both. */
     const chooseFile = async (want: string): Promise<string | null> => {
@@ -3814,6 +4234,16 @@ export function NotebookView({
             >
               <IcExport size={15} /> Export note
             </button>
+            {note && !note.read_only && (
+              <button
+                className="btn"
+                disabled={expired}
+                title={pagedOf(note.doc.canvas) ? "Convert to a free-canvas note (.note)" : "Convert to a paged A4 note (.notp)"}
+                onClick={() => void convertNote(note.path, !pagedOf(note.doc.canvas))}
+              >
+                <IcDoc size={15} /> {pagedOf(note.doc.canvas) ? "Convert to free note" : "Convert to paged note"}
+              </button>
+            )}
             {mode === "notebook" && (
               <button
                 className="btn"
@@ -4136,22 +4566,7 @@ export function NotebookView({
               <>
                 <div className="sep" />
                 <span className="lbl">Mode</span>
-                <div className="seg" title="Shift+E toggles the eraser mode">
-                  <button
-                    className={`btn ${drawPrefs.eraserMode === "area" ? "active" : ""}`}
-                    title="Area: erase only what is under the eraser ring"
-                    onClick={() => updateDrawPrefs({ eraserMode: "area" })}
-                  >
-                    <span className="small">Area</span>
-                  </button>
-                  <button
-                    className={`btn ${drawPrefs.eraserMode === "shape" ? "active" : ""}`}
-                    title="Shape: remove every whole stroke or shape the eraser touches"
-                    onClick={() => updateDrawPrefs({ eraserMode: "shape" })}
-                  >
-                    <span className="small">Shape</span>
-                  </button>
-                </div>
+                <EraserModeSeg mode={drawPrefs.eraserMode} pick={(m) => updateDrawPrefs({ eraserMode: m })} />
                 <div
                   className="seg"
                   title="Eraser size — scroll to change"
@@ -4177,36 +4592,7 @@ export function NotebookView({
             {tool === "arrow" && (
               <>
                 <div className="sep" />
-                <span className="lbl">Mode</span>
-                <div className="seg" title="Free follows your stroke. Straight is a dragged line.">
-                  <button className={`btn ${drawPrefs.arrowMode === "free" ? "active" : ""}`} onClick={() => pickArrow({ arrowMode: "free" })}>
-                    <span className="small">Free</span>
-                  </button>
-                  <button className={`btn ${drawPrefs.arrowMode === "straight" ? "active" : ""}`} onClick={() => pickArrow({ arrowMode: "straight" })}>
-                    <span className="small">Straight</span>
-                  </button>
-                </div>
-                <span className="lbl">Tip</span>
-                <div className="seg">
-                  <button className={`btn ${drawPrefs.arrowHead === "drawn" ? "active" : ""}`} title="Hand-drawn tip" onClick={() => pickArrow({ arrowHead: "drawn" })}>
-                    <span className="small">Drawn</span>
-                  </button>
-                  <button className={`btn ${drawPrefs.arrowHead === "open" ? "active" : ""}`} title="Open tip" onClick={() => pickArrow({ arrowHead: "open" })}>
-                    <span className="small">Open</span>
-                  </button>
-                  <button className={`btn ${drawPrefs.arrowHead === "full" ? "active" : ""}`} title="Filled tip" onClick={() => pickArrow({ arrowHead: "full" })}>
-                    <span className="small">Full</span>
-                  </button>
-                </div>
-                <span className="lbl">Line</span>
-                <div className="seg">
-                  <button className={`btn ${drawPrefs.arrowBody === "single" ? "active" : ""}`} onClick={() => pickArrow({ arrowBody: "single" })}>
-                    <span className="small">Single</span>
-                  </button>
-                  <button className={`btn ${drawPrefs.arrowBody === "double" ? "active" : ""}`} title="Double line, like ⇒" onClick={() => pickArrow({ arrowBody: "double" })}>
-                    <span className="small">Double</span>
-                  </button>
-                </div>
+                <ArrowOptions prefs={drawPrefs} pick={pickArrow} />
               </>
             )}
             <div className="sep" />
@@ -4331,6 +4717,15 @@ export function NotebookView({
                   <IcLast size={12} />
                   Last
                 </button>
+              </>
+            )}
+            {(tool === "pen" || tool === "highlighter" || tool === "smart") && (
+              <>
+                <div className="sep" />
+                <span className="lbl" title="Held right-click and the pen's eraser end erase in this mode">
+                  <IcEraser size={12} />
+                </span>
+                <EraserModeSeg mode={drawPrefs.eraserMode} pick={(m) => updateDrawPrefs({ eraserMode: m })} />
               </>
             )}
             <div className="draw-fold-slot">
@@ -4467,15 +4862,38 @@ export function NotebookView({
                   </button>
                 </div>
                 <div className="sidebar-new">
-                  <button
-                    className="btn primary"
-                    style={{ width: "100%", justifyContent: "center" }}
-                    onClick={createNote}
-                    disabled={expired}
-                    title={expired ? messages.expiredBanner : keyLabel("New note (Ctrl+N)")}
-                  >
-                    <IcPlus size={15} /> New note
-                  </button>
+                  <span className="split-btn" style={{ width: "100%" }}>
+                    <button
+                      className="btn primary"
+                      style={{ flex: 1, justifyContent: "center" }}
+                      onClick={() => createNote(false)}
+                      disabled={expired}
+                      title={expired ? messages.expiredBanner : keyLabel("New note (Ctrl+N)")}
+                    >
+                      <IcPlus size={15} /> New note
+                    </button>
+                    <button
+                      className="btn outline"
+                      aria-label="New note options"
+                      title={expired ? messages.expiredBanner : "New note or paged note"}
+                      disabled={expired}
+                      style={{ padding: "0 7px" }}
+                      onClick={(e) => {
+                        if (expired) return;
+                        const r = e.currentTarget.getBoundingClientRect();
+                        setCtx({
+                          x: r.left,
+                          y: r.bottom + 4,
+                          items: [
+                            { label: "New note", icon: <IcPlus size={14} />, onClick: () => createNote(false) },
+                            { label: "New paged note", icon: <IcDoc size={14} />, onClick: () => createNote(true) },
+                          ],
+                        });
+                      }}
+                    >
+                      <IcChevron size={12} />
+                    </button>
+                  </span>
                 </div>
                 {sortedNotes.length > 1 && (
                   <div className="sidebar-filter">
@@ -4633,6 +5051,11 @@ export function NotebookView({
                                 },
                               },
                               { label: "Export…", icon: <IcExport size={14} />, onClick: () => setExportOpts({ multi: false, paths: [n.path] }) },
+                              {
+                                label: /\.notp$/i.test(n.path) ? "Convert to free note" : "Convert to paged note",
+                                icon: <IcDoc size={14} />,
+                                onClick: () => void convertNote(n.path, !/\.notp$/i.test(n.path)),
+                              },
                               "sep",
                               { label: "Add separator below", onClick: () => addSeparator(n.title) },
                               "sep",
@@ -4683,10 +5106,10 @@ export function NotebookView({
                             value={renameDraft}
                             onChange={(e) => setRenameDraft(e.target.value)}
                             onKeyDown={(e) => {
-                              if (e.key === "Enter") commitRename(item.n.path, renameDraft);
-                              if (e.key === "Escape") setRenaming(null);
+                              if (e.key === "Enter") finishSidebarRename(item.n, true);
+                              if (e.key === "Escape") finishSidebarRename(item.n, false);
                             }}
-                            onBlur={() => commitRename(item.n.path, renameDraft)}
+                            onBlur={() => finishSidebarRename(item.n, true)}
                             onClick={(e) => e.stopPropagation()}
                           />
                         ) : (
@@ -4922,6 +5345,49 @@ export function NotebookView({
                   <IcChevron size={12} />
                 </button>
               </div>
+              {note.scratch && (
+                <div className="scratch-banner">
+                  <span>Quick note. Deleted when you close Paperlike.</span>
+                  <div className="scratch-banner-actions">
+                    <button type="button" className="btn outline" onClick={() => void keepScratch(null)}>
+                      Keep in Notes
+                    </button>
+                    <button
+                      type="button"
+                      className="btn outline"
+                      onClick={(e) => {
+                        const r = e.currentTarget.getBoundingClientRect();
+                        const notebooks = homeTiles
+                          .flatMap((t) => (t.kind === "group" ? t.group_items ?? [] : [t]))
+                          .filter((t) => t.kind === "notebook" && !t.missing);
+                        const pickFolder = async () => {
+                          const { open } = await import("@tauri-apps/plugin-dialog");
+                          const picked = await open({ directory: true, multiple: false, title: "Keep in notebook" }).catch(() => null);
+                          if (typeof picked === "string" && picked) void keepScratch(picked);
+                        };
+                        if (!notebooks.length) {
+                          void pickFolder();
+                          return;
+                        }
+                        setCtx({
+                          x: r.left,
+                          y: r.bottom + 4,
+                          items: [
+                            ...notebooks.map((nb) => ({
+                              label: nb.name,
+                              onClick: () => void keepScratch(nb.path),
+                            })),
+                            "sep",
+                            { label: "Choose folder…", onClick: () => void pickFolder() },
+                          ],
+                        });
+                      }}
+                    >
+                      Keep in notebook…
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {findOpen && (
                 <div className="find-bar">
@@ -5034,14 +5500,20 @@ export function NotebookView({
                         {Math.round(pdfZoom * 100)}%
                       </button>
                     </label>
+                    {!pagedOf(note?.doc.canvas) && (
                     <button
                       type="button"
                       className={`btn ${sheet === A4_LANDSCAPE ? "active" : ""}`}
-                      title="Export this note on landscape pages. PDF pages and slides stay whole."
+                      title={
+                        sheet === A4_LANDSCAPE && !note?.doc.canvas.page_orientation
+                          ? "Landscape (chosen for slides). Click for portrait."
+                          : "Export this note on landscape pages. PDF pages and slides stay whole."
+                      }
                       onClick={togglePageOrientation}
                     >
                       Landscape
                     </button>
+                    )}
                     <button className="btn" onClick={() => computePdf()}>
                       Refresh
                     </button>
@@ -5056,6 +5528,19 @@ export function NotebookView({
                       const frame: React.CSSProperties = pg.clip
                         ? { position: "absolute", left: pg.ox * pdfZoom, top: pg.oy * pdfZoom, width: pg.w * z, height: pg.h * z, overflow: "hidden" }
                         : { position: "absolute", inset: 0 };
+                      if (pg.sections) {
+                        // Fold appendix sheet: the folds' contents, read-only, as they print.
+                        return (
+                          <div key={i} className="pdf-page" style={{ width: sheet.w * pdfZoom, height: sheet.h * pdfZoom, marginBottom: 26 * pdfZoom }}>
+                            <div style={{ position: "absolute", left: 0, top: 0, transformOrigin: "0 0", transform: `scale(${pdfZoom})` }}>
+                              <FoldSections note={note} sections={pg.sections} />
+                            </div>
+                            <div className="page-num" style={{ bottom: 14 * pdfZoom, fontSize: 11 * pdfZoom }}>
+                              {i + 1} / {pdf.pages.length}
+                            </div>
+                          </div>
+                        );
+                      }
                       return (
                       <div key={i} className="pdf-page" style={{ width: sheet.w * pdfZoom, height: sheet.h * pdfZoom, marginBottom: 26 * pdfZoom }}>
                         <div
@@ -5117,6 +5602,7 @@ export function NotebookView({
                                 originX={pg.x}
                                 originY={pg.y}
                                 only={pg.only}
+                                foldLabels={pdf.foldLabels}
                                 view={{
                                   x: pg.x,
                                   y: pg.y,
@@ -5184,7 +5670,7 @@ export function NotebookView({
               <div className="big">✎</div>
               <div>No note open</div>
               {mode === "notebook" && (
-                <button className="btn primary" onClick={createNote}>
+                <button className="btn primary" onClick={() => void createNote(false)}>
                   <IcPlus size={15} /> Create a note
                 </button>
               )}
@@ -5231,10 +5717,7 @@ export function NotebookView({
             <>
               <div className="draw-pop-row">
                 <span className="lbl">Mode</span>
-                <div className="seg">
-                  <button className={`btn ${drawPrefs.eraserMode === "area" ? "active" : ""}`} onClick={() => updateDrawPrefs({ eraserMode: "area" })}>Area</button>
-                  <button className={`btn ${drawPrefs.eraserMode === "shape" ? "active" : ""}`} onClick={() => updateDrawPrefs({ eraserMode: "shape" })}>Shape</button>
-                </div>
+                <EraserModeSeg mode={drawPrefs.eraserMode} pick={(m) => updateDrawPrefs({ eraserMode: m })} />
               </div>
               <div className="draw-pop-row">
                 <span className="lbl">Size</span>
@@ -5250,30 +5733,9 @@ export function NotebookView({
           ) : (
             <>
               {tool === "arrow" && (
-                <>
-                  <div className="draw-pop-row">
-                    <span className="lbl">Path</span>
-                    <div className="seg">
-                      <button className={`btn ${drawPrefs.arrowMode === "free" ? "active" : ""}`} onClick={() => pickArrow({ arrowMode: "free" })}>Free</button>
-                      <button className={`btn ${drawPrefs.arrowMode === "straight" ? "active" : ""}`} onClick={() => pickArrow({ arrowMode: "straight" })}>Straight</button>
-                    </div>
-                  </div>
-                  <div className="draw-pop-row">
-                    <span className="lbl">Tip</span>
-                    <div className="seg">
-                      <button className={`btn ${drawPrefs.arrowHead === "drawn" ? "active" : ""}`} onClick={() => pickArrow({ arrowHead: "drawn" })}>Drawn</button>
-                      <button className={`btn ${drawPrefs.arrowHead === "open" ? "active" : ""}`} onClick={() => pickArrow({ arrowHead: "open" })}>Open</button>
-                      <button className={`btn ${drawPrefs.arrowHead === "full" ? "active" : ""}`} onClick={() => pickArrow({ arrowHead: "full" })}>Full</button>
-                    </div>
-                  </div>
-                  <div className="draw-pop-row">
-                    <span className="lbl">Line</span>
-                    <div className="seg">
-                      <button className={`btn ${drawPrefs.arrowBody === "single" ? "active" : ""}`} onClick={() => pickArrow({ arrowBody: "single" })}>Single</button>
-                      <button className={`btn ${drawPrefs.arrowBody === "double" ? "active" : ""}`} onClick={() => pickArrow({ arrowBody: "double" })}>Double</button>
-                    </div>
-                  </div>
-                </>
+                <div className="draw-pop-row">
+                  <ArrowOptions prefs={drawPrefs} pick={pickArrow} />
+                </div>
               )}
               <div className="draw-pop-row">
                 <span className="lbl">Colour</span>
@@ -5312,6 +5774,12 @@ export function NotebookView({
                   Last
                 </button>
               </div>
+              {(tool === "pen" || tool === "highlighter" || tool === "smart") && (
+                <div className="draw-pop-row">
+                  <span className="lbl">Eraser</span>
+                  <EraserModeSeg mode={drawPrefs.eraserMode} pick={(m) => updateDrawPrefs({ eraserMode: m })} />
+                </div>
+              )}
             </>
           )}
         </DrawOptionsPop>
@@ -5333,7 +5801,7 @@ export function NotebookView({
           folder={exportFolder()}
           defaultName={
             exportOpts.paths.length === 1
-              ? exportOpts.paths[0].replace(/^.*[\\/]/, "").replace(/\.note$/i, "") || "note"
+              ? noteStem(exportOpts.paths[0]) || "note"
               : info?.name?.replace(/[<>:"/\\|?*]/g, "").trim() || "notes"
           }
           onClose={() => setExportOpts(null)}
@@ -5347,50 +5815,87 @@ export function NotebookView({
 
       {guard && (
         <Modal
-          title="Unsaved changes"
+          title={guard.scratch ? "Keep quick note?" : "Unsaved changes"}
           onClose={() => {
             (window as Window & { __plCloseForDirty?: boolean }).__plCloseForDirty = false;
             setGuard(null);
           }}
           actions={
-            <>
-              <button
-                className="btn outline"
-                onClick={() => {
-                  (window as Window & { __plCloseForDirty?: boolean }).__plCloseForDirty = false;
-                  setGuard(null);
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                className="btn"
-                onClick={() => {
-                  const g = guard;
-                  setGuard(null);
-                  dirtyRef.current = false;
-                  setDirty(false);
-                  if (noteRef.current) api.clearRecovery(noteRef.current.path).catch(() => {});
-                  g.then();
-                }}
-              >
-                Discard
-              </button>
-              <button
-                className="btn primary"
-                onClick={async () => {
-                  const g = guard;
-                  setGuard(null);
-                  if (await save()) g.then();
-                }}
-              >
-                Save
-              </button>
-            </>
+            guard.scratch ? (
+              <>
+                <button
+                  className="btn outline"
+                  onClick={() => {
+                    (window as Window & { __plCloseForDirty?: boolean }).__plCloseForDirty = false;
+                    setGuard(null);
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  className="btn"
+                  onClick={async () => {
+                    const g = guard;
+                    setGuard(null);
+                    dirtyRef.current = false;
+                    setDirty(false);
+                    if (noteRef.current) await api.discardScratchNote(noteRef.current.path).catch(() => {});
+                    g.then();
+                  }}
+                >
+                  Delete
+                </button>
+                <button
+                  className="btn primary"
+                  onClick={async () => {
+                    const g = guard;
+                    setGuard(null);
+                    if (await keepScratch(null)) g.then();
+                  }}
+                >
+                  Keep
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  className="btn outline"
+                  onClick={() => {
+                    (window as Window & { __plCloseForDirty?: boolean }).__plCloseForDirty = false;
+                    setGuard(null);
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  className="btn"
+                  onClick={() => {
+                    const g = guard;
+                    setGuard(null);
+                    dirtyRef.current = false;
+                    setDirty(false);
+                    if (noteRef.current) api.clearRecovery(noteRef.current.path).catch(() => {});
+                    g.then();
+                  }}
+                >
+                  Discard
+                </button>
+                <button
+                  className="btn primary"
+                  onClick={async () => {
+                    const g = guard;
+                    setGuard(null);
+                    if (await save()) g.then();
+                  }}
+                >
+                  Save
+                </button>
+              </>
+            )
           }
         >
           <p className="muted" style={{ marginTop: 0 }}>
-            This note has unsaved changes.
+            {guard.scratch ? "This quick note will be deleted when Paperlike closes." : "This note has unsaved changes."}
           </p>
         </Modal>
       )}
@@ -6104,7 +6609,7 @@ function TablePicker({
 const PALETTE = [
   "#1d1d1f", "#5f5f66", "#9a9aa2", "#ffffff",
   "#d64545", "#e8853d", "#e3b341", "#ffe066",
-  "#4caf6d", "#2aa198", "#3f7fd6", "#5c6bc0",
+  "#2f9e5a", "#2aa198", "#3f7fd6", "#5c6bc0",
   "#8e5cd9", "#d465a5", "#8d6748", "#f6c9c9",
 ];
 
@@ -6322,7 +6827,7 @@ function ExportOptionsModal({
     const h: Record<string, string> = {};
     for (const p of paths) {
       const n = notes.find((x) => x.path === p);
-      h[p] = n?.display_title || p.replace(/^.*[\\/]/, "").replace(/\.note$/i, "");
+      h[p] = n?.display_title || noteStem(p);
     }
     return h;
   });

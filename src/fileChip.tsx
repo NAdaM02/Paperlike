@@ -15,8 +15,6 @@ const AUDIO_EXTS = ["mp3", "m4a", "wav", "ogg", "aac", "flac", "opus"];
 export function isAudioName(name: string): boolean {
   return AUDIO_EXTS.includes(fileExt(name));
 }
-/** Largest file a note embeds. Matches MAX_FILE in attachments.rs. */
-export const FILE_MAX_BYTES = 100 * 1024 * 1024;
 export const IMAGE_EXTS = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
 
 export function fileExt(name: string): string {
