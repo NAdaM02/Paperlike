@@ -987,10 +987,18 @@ fn drop_if_cancelled(format: &str, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// PDF Preview's pages, plus the labels of collapsed folds (their contents follow on
+/// appendix pages, see `export::fold_appendix`).
+#[derive(serde::Serialize)]
+pub struct PdfPagesLayout {
+    pages: Vec<PageRect>,
+    fold_labels: std::collections::HashMap<String, String>,
+}
+
 #[tauri::command]
-pub fn compute_pdf_pages(note_path: String) -> Result<Vec<PageRect>, String> {
+pub fn compute_pdf_pages(note_path: String) -> Result<PdfPagesLayout, String> {
     let note = note::load_note(Path::new(&note_path)).map_err(err_str)?;
-    Ok(export::compute_pages(&note))
+    Ok(PdfPagesLayout { pages: export::compute_pages(&note), fold_labels: export::fold_label_map(&note) })
 }
 
 #[tauri::command]

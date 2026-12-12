@@ -92,6 +92,27 @@ Algorithm:
    that slice: each of its pages is painted from the original file, in the same
    arrangement as on the canvas, both in PDF Preview and in the exported PDF.
 
+### 1.0 Folds
+
+An **open** fold prints in place: its members are part of the page like any other object
+(the fold's frame and wash are not printed). A **collapsed** fold prints as its marker, and
+its contents are not lost:
+
+- Every collapsed fold with visible content gets a label **L1, L2, …**, per note, in reading
+  order of the markers (top to bottom, then left to right). The label prints beside the marker.
+  A collapsed fold with nothing to show keeps a plain marker. Labels exist only in the PDF;
+  the canvas marker has none.
+- After the note's last page come **fold sheets**: each fold under a heading `L3 · from page 2`
+  (the page its marker is on), its members drawn as on the canvas, at the note's scale (shrunk
+  only if wider than the content width). Folds stack on a sheet, 18 DIP apart, while they fit;
+  one that does not fit starts the next sheet. One taller than a sheet runs on over the next
+  sheets with the cut rules of step 3, the later parts headed `L3 (continued)`; it begins on
+  the current sheet when at least a third of it is free.
+- A multi-note export puts each note's fold sheets after that note's pages; labels restart per
+  note. Paged notes (.notp) get them after their fixed pages. Page numbers count them.
+- Layout: `export::fold_appendix` (shared by the browser path, the built-in exporter and PDF
+  Preview); rendering: `src/render/pdfStatic.tsx` `FoldSections`.
+
 ### 1.1 Optional page decorations (toggleable at export)
 
 These are the "automatic toggleable markings" from the original goal notes. All are
@@ -121,6 +142,8 @@ checkboxes in the export dialog (defaults shown):
 - The scroll wheel moves between pages. Ctrl+wheel still zooms the sheet.
 - A chip shows "PDF Preview — pages locked", with **Refresh** and **Exit**.
 - "Export note" while in preview uses the locked layout as-is.
+- Fold sheets (§1.0) follow the note's pages, read-only: they show the folds' contents and
+  cannot be edited; pages added for grown content go before them.
 
 ---
 

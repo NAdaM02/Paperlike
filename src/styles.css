@@ -2554,19 +2554,21 @@ math-field::part(placeholder) { color: var(--ink-3); }
   border-radius: 50%;
   z-index: 6;
 }
+/* Selection chrome on drawings keeps its screen size when zoomed in: --zk is 1 / zoom (never
+   above 1), set on these elements only (CanvasEditor paintZoomVars). */
 .draw-obj .ink-frame {
   position: absolute;
-  box-sizing: border-box;
-  border: 1.5px solid var(--accent);
-  border-radius: 3px;
+  /* An inset ring, not a border: borders under 1px are drawn 1px wide, which the zoom then enlarges. */
+  box-shadow: inset 0 0 0 calc(1.5px * var(--zk, 1)) var(--accent);
+  border-radius: calc(3px * var(--zk, 1));
   pointer-events: none;
 }
 .draw-grip {
   position: absolute;
-  height: 12px;
-  border-radius: 6px;
+  height: calc(12px * var(--zk, 1));
+  border-radius: calc(6px * var(--zk, 1));
   background: color-mix(in srgb, var(--accent) 22%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+  box-shadow: inset 0 0 0 calc(1px * var(--zk, 1)) color-mix(in srgb, var(--accent) 45%, transparent);
   cursor: grab;
   pointer-events: auto;
 }
@@ -2576,19 +2578,20 @@ math-field::part(placeholder) { color: var(--ink-3); }
 .canvas-world.multi .fold-bar { display: none; }
 .sel-move {
   position: absolute;
-  height: 12px;
-  border-radius: 6px;
+  height: calc(12px * var(--zk, 1));
+  border-radius: calc(6px * var(--zk, 1));
   background: color-mix(in srgb, var(--accent) 22%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+  box-shadow: inset 0 0 0 calc(1px * var(--zk, 1)) color-mix(in srgb, var(--accent) 45%, transparent);
   cursor: grab;
   z-index: 100000;
 }
 .draw-scale {
   position: absolute;
-  width: 10px;
-  height: 10px;
+  box-sizing: border-box;
+  width: calc(13px * var(--zk, 1));
+  height: calc(13px * var(--zk, 1));
   border-radius: 50%;
-  border: 1.5px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  box-shadow: inset 0 0 0 calc(1.5px * var(--zk, 1)) color-mix(in srgb, var(--accent) 55%, transparent);
   background: var(--paper);
   cursor: nwse-resize;
   z-index: 100000;
@@ -2921,9 +2924,15 @@ svg.hl .hl-ink {
   background: color-mix(in srgb, var(--paper) 88%, transparent);
   border-radius: 8px;
 }
+/* Zoomed out past the page pattern's cut-off (CanvasEditor paintZoomVars). */
+.fold-field[data-pattern-off] { background-image: none !important; }
 .fold-layer .text-window,
 .fold-layer .img-obj,
 .fold-layer .pdf-obj { pointer-events: auto; }
+/* With a drawing tool, members let the press through to the canvas, as objects outside a
+   fold do (`.canvas-world.drawing > *`); otherwise an arrow begun on a picture moved it. */
+.canvas-world.drawing .fold-layer .text-window,
+.canvas-world.drawing .fold-layer .img-obj { pointer-events: none; }
 /* Drawings keep ink-only hits (same as outside folds). Forcing auto on the
    padded box made selection chrome vanish under the frame and stole clicks. */
 .fold-layer .draw-obj { pointer-events: none; }
@@ -2964,6 +2973,28 @@ svg.hl .hl-ink {
   outline: none;
   box-sizing: border-box;
 }
+/* PDF and PDF Preview: a collapsed fold's label (L1, ...) beside its marker; its contents
+   follow the note's pages under that label (src/render/pdfStatic.tsx FoldSections). */
+.fold-mark-label {
+  position: absolute;
+  left: 32px;
+  top: 50%;
+  transform: translateY(-50%);
+  font: 700 12px/1 "Segoe UI", system-ui, sans-serif;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.fold-section-head {
+  position: absolute;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.fold-section-label { font-size: 13pt; font-weight: 700; }
+.fold-section-from { font-size: 9.5pt; color: var(--ink-3); }
 .fold-mark:focus-visible { box-shadow: 0 0 0 2px var(--accent); }
 .fold-mark:hover { color: var(--ink); border-color: var(--accent); }
 .fold.selected .fold-mark,

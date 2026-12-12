@@ -183,9 +183,15 @@ export type CanvasViewApi = {
 };
 
 /** Editor background pattern; follows pan and zoom like real paper. */
+/** Pattern spacing in note units. Below PATTERN_MIN_PX on screen the pattern is left out. */
+function foldPatternStep(paper: PaperStyle): number {
+  return paper === "lines" ? 28 : 22;
+}
+const PATTERN_MIN_PX = 6;
+
 function paperBackground(paper: PaperStyle, cam: { x: number; y: number; z: number }): React.CSSProperties {
-  const step = (paper === "lines" ? 28 : 22) * cam.z;
-  if (paper === "blank" || step < 6) return { backgroundImage: "none" };
+  const step = foldPatternStep(paper) * cam.z;
+  if (paper === "blank" || step < PATTERN_MIN_PX) return { backgroundImage: "none" };
   const line = "var(--canvas-line)";
   if (paper === "lines") {
     return {
@@ -212,23 +218,27 @@ function paperBackground(paper: PaperStyle, cam: { x: number; y: number; z: numb
  * Pattern inside a fold. The page pattern is locked to the note; a fold's pattern
  * is locked to its collapse chevron (8px right of the frame, 8px above it) so the
  * dots travel with the fold.
+ * Spacing is in note units, so it zooms like the page pattern. Dots and lines are kept at
+ * the page pattern's screen size by `--fold-ink` (1 / zoom), which `paintZoomVars` sets.
  */
 function foldPaperStyle(g: GroupObject): React.CSSProperties {
   const wash = `color-mix(in srgb, var(--paper) ${Math.round((g.fill ?? 0.88) * 100)}%, transparent)`;
   const paper = g.paper ?? "blank";
   if (paper === "blank") return { background: wash };
-  const step = paper === "lines" ? 28 : 22;
+  const step = foldPatternStep(paper);
   const line = "var(--canvas-line)";
   const dot = "var(--canvas-dot)";
+  const w = "calc(1px * var(--fold-ink, 1))";
+  const r = "calc(1.2px * var(--fold-ink, 1))";
   // Chevron center, in the field's own coordinates.
   const anchorX = 8;
   const anchorY = -8;
   const image =
     paper === "lines"
-      ? `linear-gradient(to bottom, ${line} 1px, transparent 1px)`
+      ? `linear-gradient(to bottom, ${line} ${w}, transparent ${w})`
       : paper === "grid"
-        ? `linear-gradient(to right, ${line} 1px, transparent 1px), linear-gradient(to bottom, ${line} 1px, transparent 1px)`
-        : `radial-gradient(${dot} 1.2px, transparent 1.2px)`;
+        ? `linear-gradient(to right, ${line} ${w}, transparent ${w}), linear-gradient(to bottom, ${line} ${w}, transparent ${w})`
+        : `radial-gradient(${dot} ${r}, transparent ${r})`;
   // A dot sits in the middle of its tile; a grid line sits on the tile's edge.
   const oy = paper === "dots" ? anchorY - step / 2 : anchorY;
   const ox = paper === "dots" ? anchorX - step / 2 : anchorX;
@@ -833,6 +843,31 @@ export function CanvasEditor({
       viewEl.style.height = `${view.h * mm.s}px`;
     }
   };
+  /**
+   * Zoom-dependent sizes, set on the few elements that need them. A variable on the world
+   * would restyle every object, so it is never set there. Runs when the camera settles and
+   * after renders; mid-gesture the world moves as one image.
+   * - Fold patterns keep the page pattern's screen size: `--fold-ink` (1 / zoom), and the
+   *   pattern off where it would be denser than the page's cut-off.
+   * - Selection chrome on drawings (`.zk`) keeps its screen size zoomed in: `--zk` (1 / zoom, at most 1).
+   */
+  const paintZoomVars = (z: number) => {
+    const world = worldRef.current;
+    if (!world || !(z > 0)) return;
+    const zk = String(Math.round((1 / Math.max(1, z)) * 1e4) / 1e4);
+    world.querySelectorAll<HTMLElement>(".zk").forEach((el) => {
+      if (el.style.getPropertyValue("--zk") !== zk) el.style.setProperty("--zk", zk);
+    });
+    const k = String(Math.round((1 / z) * 1e4) / 1e4);
+    world.querySelectorAll<HTMLElement>(".fold-field[data-paper]").forEach((el) => {
+      if (el.style.getPropertyValue("--fold-ink") !== k) el.style.setProperty("--fold-ink", k);
+      const off = foldPatternStep(el.dataset.paper as PaperStyle) * z < PATTERN_MIN_PX;
+      if ((el.dataset.patternOff === "1") !== off) {
+        if (off) el.dataset.patternOff = "1";
+        else delete el.dataset.patternOff;
+      }
+    });
+  };
   const cullKeyOf = (c: Camera) => {
     const wb = wrapBoxRef.current;
     const zq = Math.pow(2, Math.round(Math.log2(c.z || 1) * 2) / 2);
@@ -863,6 +898,7 @@ export function CanvasEditor({
     window.clearTimeout(camSettle.current);
     camSettle.current = window.setTimeout(() => {
       worldRef.current?.classList.remove("moving");
+      paintZoomVars(camRef.current.z);
       if (cullKeyOf(camRef.current) !== camCullKey.current) flushCamRef.current();
     }, 140);
     const key = cullKeyOf(c);
@@ -889,6 +925,7 @@ export function CanvasEditor({
     window.clearTimeout(camSettle.current);
     worldRef.current?.classList.remove("moving");
     paintCam(c);
+    paintZoomVars(c.z);
     camCullKey.current = cullKeyOf(c);
     publishLiveCam(c);
     canvasMoved();
@@ -905,6 +942,10 @@ export function CanvasEditor({
     camCullKey.current = cullKeyOf(camRef.current);
     publishLiveCam(camRef.current);
   }, [paper, cam]);
+  // A fold added, opened or given a pattern since the camera last settled. Skipped mid-gesture.
+  useLayoutEffect(() => {
+    if (!worldRef.current?.classList.contains("moving")) paintZoomVars(camRef.current.z);
+  });
   useEffect(() => () => {
     window.clearTimeout(wheelCamFlush.current);
     window.clearTimeout(camSettle.current);
@@ -4964,6 +5005,7 @@ export function CanvasEditor({
                 <div
                   className="fold-field"
                   data-oid={g.id}
+                  data-paper={g.paper && g.paper !== "blank" ? g.paper : undefined}
                   style={{
                     left: frame.x,
                     top: frame.y,
@@ -5150,12 +5192,16 @@ export function CanvasEditor({
               maxY = Math.max(maxY, b.y + b.h);
             }
             if (!Number.isFinite(minX)) return null;
-            const w = Math.max(36, maxX - minX);
-            const bar = Math.max(48, Math.min(160, w / 3));
+            // Centred over the selection, sized in screen pixels (--zk).
             return (
               <div
-                className="sel-move"
-                style={{ left: minX + (w - bar) / 2, top: minY - 18, width: bar }}
+                className="sel-move zk"
+                style={{
+                  left: 0,
+                  top: 0,
+                  width: `clamp(48px * var(--zk, 1), ${(maxX - minX) / 3}px, 160px * var(--zk, 1))`,
+                  transform: `translate(${(minX + maxX) / 2}px, ${minY}px) translate(-50%, calc(-18px * var(--zk, 1)))`,
+                }}
                 onPointerDown={(e) => startMove(e, selected[0])}
               />
             );
@@ -5174,11 +5220,16 @@ export function CanvasEditor({
               maxY = Math.max(maxY, b.y + b.h);
             }
             if (!Number.isFinite(minX)) return null;
+            // Sized in screen pixels (--zk). On a small selection it sits just off the corner,
+            // so it never covers what it adjusts; otherwise it is centred on the corner.
+            const z = Math.max(1, camRef.current.z || 1);
+            const small = Math.min(maxX - minX, maxY - minY) * z < 28;
+            const shift = small ? "calc(3px * var(--zk, 1))" : "calc(-6.5px * var(--zk, 1))";
             return (
               <div
-                className="draw-scale"
+                className="draw-scale zk"
                 title="Resize — Shift for a free scale"
-                style={{ left: maxX - 5, top: maxY - 5 }}
+                style={{ left: 0, top: 0, transform: `translate(${maxX}px, ${maxY}px) translate(${shift}, ${shift})` }}
                 onPointerDown={(e) => startDrawResize(e, "se", { x: minX, y: minY, w: Math.max(8, maxX - minX), h: Math.max(8, maxY - minY) }, drawings)}
               />
             );
@@ -6318,14 +6369,22 @@ function DrawingView({
   const vy = b.minY - pad;
   const vw = Math.max(12, b.maxX - b.minX + pad * 2);
   const vh = Math.max(12, b.maxY - b.minY + pad * 2);
-  const inkW = Math.max(8, b.maxX - b.minX);
-  const inkH = Math.max(8, b.maxY - b.minY);
+  const inkW = b.maxX - b.minX;
+  const inkH = b.maxY - b.minY;
   const showChrome = selected;
+  // The box sits on whole note pixels and the ink is shifted by the rest inside the SVG.
+  // left/top are rounded to whole note pixels before the zoom, so zoomed in a small drawing
+  // moved in jumps of several screen pixels. A CSS transform per drawing would also do, but
+  // costs a paint node for each of thousands of strokes; the SVG shift is free.
+  const bx = Math.floor(obj.x + vx);
+  const by = Math.floor(obj.y + vy);
+  const fx = obj.x + vx - bx;
+  const fy = obj.y + vy - by;
   return (
     <div
       data-oid={obj.id}
       className={`draw-obj ${hl ? "hl" : ""} ${selected ? "selected" : ""} ${showHandles ? "adjusting" : ""}`}
-      style={{ left: obj.x + vx, top: obj.y + vy, width: vw, height: vh, zIndex: 2 + obj.z }}
+      style={{ left: bx, top: by, width: vw, height: vh, zIndex: 2 + obj.z }}
       onPointerDown={(e) => {
         const t = e.target as Element | null;
         if (t?.closest?.(".ctrl-handle, .shape-hit, .draw-grip")) return;
@@ -6333,7 +6392,7 @@ function DrawingView({
       }}
     >
       <svg className={hl ? "hl" : ""} width={vw} height={vh} style={{ display: "block", overflow: "visible" }}>
-        <g transform={`translate(${-vx} ${-vy})`} onPointerDown={onPointerDown} style={{ cursor: showChrome || showHandles ? "move" : undefined }}>
+        <g transform={`translate(${fx - vx} ${fy - vy})`} onPointerDown={onPointerDown} style={{ cursor: showChrome || showHandles ? "move" : undefined }}>
       {it.kind === "stroke" && (
         <StrokeInk pts={it.points} parts={it.parts} width={it.width} color={it.color} hl={hl} opacity={it.kind === "stroke" ? it.opacity : undefined} pressure={it.pressure} hit />
       )}
@@ -6384,11 +6443,26 @@ function DrawingView({
       </svg>
       {showChrome && (
         <>
-          <div className="ink-frame" style={{ left: pad, top: pad, width: inkW, height: inkH }} />
+          {/* Sized in screen pixels (--zk, see paintZoomVars); a dot's frame is centred on it. */}
           <div
-            className="draw-grip"
+            className="ink-frame zk"
+            style={{
+              left: 0,
+              top: 0,
+              transform: `translate(calc(${fx + pad + inkW / 2}px - max(${inkW}px, 12px * var(--zk, 1)) / 2), calc(${fy + pad + inkH / 2}px - max(${inkH}px, 12px * var(--zk, 1)) / 2))`,
+              width: `max(${inkW}px, 12px * var(--zk, 1))`,
+              height: `max(${inkH}px, 12px * var(--zk, 1))`,
+            }}
+          />
+          <div
+            className="draw-grip zk"
             title="Move"
-            style={{ left: pad, top: pad - 16, width: Math.max(inkW, 36) }}
+            style={{
+              left: 0,
+              top: 0,
+              transform: `translate(calc(${fx + pad + inkW / 2}px - max(${inkW}px, 36px * var(--zk, 1)) / 2), calc(${fy + pad + inkH / 2}px - max(${inkH}px, 12px * var(--zk, 1)) / 2 - 16px * var(--zk, 1)))`,
+              width: `max(${inkW}px, 36px * var(--zk, 1))`,
+            }}
             onPointerDown={(e) => {
               e.stopPropagation();
               onDragBar(e);
@@ -6401,7 +6475,7 @@ function DrawingView({
           <div
             key={k}
             className="shape-hit"
-            style={{ left: it[k][0] - vx - 9, top: it[k][1] - vy - 9, cursor: "grab" }}
+            style={{ left: it[k][0] - vx + fx - 9, top: it[k][1] - vy + fy - 9, cursor: "grab" }}
             onPointerDown={(e) => {
               e.stopPropagation();
               onCtrlPt(e, obj.id, k);

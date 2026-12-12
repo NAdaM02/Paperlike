@@ -15,7 +15,7 @@ use printpdf::{
 use serde::Serialize;
 
 use crate::atomic;
-use crate::note::{Block, CanvasObject, DrawingItem, NoteFile, Paragraph, Run};
+use crate::note::{Block, CanvasObject, DrawingItem, GroupObject, NoteFile, Paragraph, Run};
 
 #[derive(Debug, Clone)]
 pub struct ExportOptions {
@@ -1917,7 +1917,7 @@ pub fn render_area_png(
         content_offset_x: -MARGIN_DIP,
         content_offset_y: -MARGIN_DIP,
     };
-    let view = View { top: y, bottom: y + h, left: x, right: x + w, only: None };
+    let view = View { top: y, bottom: y + h, left: x, right: x + w, only: None, labels: None };
     layer.ops.push(Op::SaveGraphicsState);
     layer.ops.push(Op::DrawPolygon {
         polygon: Polygon {
@@ -2038,6 +2038,9 @@ pub fn export_pdf(
         header: Option<&'a str>,
         sheet: Sheet,
         pages: Vec<PageSpec>,
+        /// Fold appendix sheets after the note's pages, and the folds' labels.
+        appendix: Vec<Vec<FoldSection>>,
+        labels: HashMap<String, String>,
     }
 
     let layouts: Vec<NotePages<'_>> = notes
@@ -2047,16 +2050,20 @@ pub fn export_pdf(
             let paged = is_paged(note);
             let header_text = if paged { None } else { header.as_deref().or(Some(*title)) };
             let with_title = !paged && header_text.is_some_and(|h: &str| !h.is_empty());
+            let pages = note_pages(note, sheet, with_title);
+            let appendix = fold_appendix(note, sheet, &pages);
             NotePages {
                 note,
                 header: header_text,
                 sheet,
-                pages: note_pages(note, sheet, with_title),
+                pages,
+                appendix,
+                labels: fold_label_map(note),
             }
         })
         .collect();
 
-    let total_pages: usize = layouts.iter().map(|l| l.pages.len()).sum();
+    let total_pages: usize = layouts.iter().map(|l| l.pages.len() + l.appendix.len()).sum();
     let doc_title = notes
         .first()
         .map(|(_, t, _)| *t)
@@ -2072,7 +2079,21 @@ pub fn export_pdf(
     let mut pages: Vec<Layer> = Vec::with_capacity(total_pages);
     let mut global_page = 0usize;
     let mut pdf_cache: HashMap<(String, u32, u32), Vec<u8>> = HashMap::new();
+    let footer = |layer: &mut Layer, sheet: Sheet, global_page: usize| {
+        layer.set_fill_color(Color::Rgb(Rgb::new(0.35, 0.35, 0.35, None)));
+        if opts.page_numbers {
+            let label = format!("{} / {}", global_page + 1, total_pages);
+            let mid = (sheet.w * DIP_TO_MM / 2.0 - 5.0) as f32;
+            layer.use_text(label, 9.0, Mm(mid), Mm(8.0), base_font);
+        }
+        if opts.export_date {
+            let d = chrono::Local::now().format("%Y. %m. %d.").to_string();
+            layer.use_text(d, 9.0, Mm((MARGIN_DIP * DIP_TO_MM) as f32), Mm(8.0), base_font);
+        }
+    };
     for layout in &layouts {
+        // `from_page` counts within the note; page numbers run across the whole file.
+        let first_page = global_page;
         let hidden = crate::note::collapsed_child_ids(&layout.note.doc.canvas.objects);
         let mut objects: Vec<&CanvasObject> = layout
             .note
@@ -2129,6 +2150,7 @@ pub fn export_pdf(
                 left: page_left,
                 right: page_right,
                 only: spec.only.as_deref(),
+                labels: Some(&layout.labels),
             };
             draw_objects(
                 &mut doc,
@@ -2159,16 +2181,83 @@ pub fn export_pdf(
                     layer.set_fill_color(Color::Rgb(Rgb::new(0.35, 0.35, 0.35, None)));
                 }
             }
-            if opts.page_numbers {
-                let label = format!("{} / {}", global_page + 1, total_pages);
-                let mid = (layout.sheet.w * DIP_TO_MM / 2.0 - 5.0) as f32;
-                layer.use_text(label, 9.0, Mm(mid), Mm(8.0), base_font);
-            }
-            if opts.export_date {
-                let d = chrono::Local::now().format("%Y. %m. %d.").to_string();
-                layer.use_text(d, 9.0, Mm((MARGIN_DIP * DIP_TO_MM) as f32), Mm(8.0), base_font);
-            }
+            footer(&mut layer, layout.sheet, global_page);
+            pages.push(layer);
+            global_page += 1;
+        }
 
+        // Collapsed folds' contents, each under its label (see `fold_appendix`).
+        for sections in &layout.appendix {
+            let mut layer = Layer::new(Some(multiply.clone())).sized(layout.sheet);
+            for sec in sections {
+                let head = match (sec.continued, sec.from_page) {
+                    (true, _) => format!("{} (continued)", sec.label),
+                    (false, Some(p)) => format!("{}  ·  from page {}", sec.label, p + first_page),
+                    (false, None) => sec.label.clone(),
+                };
+                layer.set_fill_color(Color::Rgb(Rgb::new(0.1, 0.1, 0.1, None)));
+                layer.use_text(
+                    pdf_text(&head),
+                    12.0,
+                    Mm((sec.left * DIP_TO_MM) as f32),
+                    Mm(((layout.sheet.h - sec.top - 16.0) * DIP_TO_MM) as f32),
+                    BuiltinFont::HelveticaBold,
+                );
+                let map = Mapper {
+                    bx: sec.x,
+                    page_top: sec.y,
+                    scale: sec.scale,
+                    page_h: layout.sheet.h,
+                    content_offset_x: sec.left - MARGIN_DIP,
+                    content_offset_y: sec.top + FOLD_HEAD_DIP - MARGIN_DIP,
+                };
+                layer.ops.push(Op::SaveGraphicsState);
+                layer.ops.push(Op::DrawPolygon {
+                    polygon: Polygon {
+                        rings: vec![PolygonRing {
+                            points: line_points(vec![
+                                map.point(sec.x, sec.y),
+                                map.point(sec.x + sec.w, sec.y),
+                                map.point(sec.x + sec.w, sec.y + sec.h),
+                                map.point(sec.x, sec.y + sec.h),
+                            ]),
+                        }],
+                        mode: PaintMode::Clip,
+                        winding_order: WindingOrder::NonZero,
+                    },
+                });
+                let filter = PageFilter { ids: sec.ids.iter().cloned().collect(), slots: sec.slot_keys.iter().cloned().collect() };
+                let mut members: Vec<&CanvasObject> = layout
+                    .note
+                    .doc
+                    .canvas
+                    .objects
+                    .iter()
+                    .filter(|o| filter.ids.contains(o.id()) || filter.slots.iter().any(|(pdf, _)| pdf == o.id()))
+                    .collect();
+                members.sort_by_key(|o| o.z());
+                let view = View {
+                    top: sec.y,
+                    bottom: sec.y + sec.h,
+                    left: f64::NEG_INFINITY,
+                    right: f64::INFINITY,
+                    only: Some(&filter),
+                    labels: None,
+                };
+                let scale = sec.scale;
+                draw_objects(
+                    &mut doc,
+                    &mut layer,
+                    &members,
+                    &layout.note.media,
+                    &map,
+                    &view,
+                    &mut pdf_cache,
+                    &|w| (w * scale * 2.0).clamp(160.0, 1600.0) as u32,
+                );
+                layer.ops.push(Op::RestoreGraphicsState);
+            }
+            footer(&mut layer, layout.sheet, global_page);
             pages.push(layer);
             global_page += 1;
         }
@@ -2185,6 +2274,8 @@ struct View<'a> {
     right: f64,
     /// Draw only these objects and PDF pages (see `PageFilter`).
     only: Option<&'a PageFilter>,
+    /// Collapsed folds' labels (L1, ...), drawn beside their markers.
+    labels: Option<&'a HashMap<String, String>>,
 }
 
 /// Draw the canvas objects that fall in `view` onto one page. Shared by the PDF export and
@@ -2259,7 +2350,16 @@ fn draw_objects(
                 }
                 draw_drawing(layer, d, map, scale);
             }
-            CanvasObject::Group(_) => {}
+            CanvasObject::Group(g) => {
+                if !g.collapsed {
+                    continue;
+                }
+                let (mx, my) = fold_marker_xy(g);
+                if my > page_bottom || my + FOLD_MARK_DIP < page_top || !across(mx, FOLD_MARK_W_DIP) {
+                    continue;
+                }
+                draw_fold_marker(layer, mx, my, view.labels.and_then(|l| l.get(&g.id)).map(String::as_str), map, scale);
+            }
             CanvasObject::File(f) => {
                 if f.y > page_bottom || f.y + f.height < page_top || !across(f.x, f.width) {
                     continue;
@@ -2709,6 +2809,46 @@ mod ink {
             assert!(max_x < 30.5, "round cap would pass the end, max_x {max_x}");
             assert!(min_x > -0.5, "round cap would pass the start, min_x {min_x}");
         }
+    }
+}
+
+/// A collapsed fold on paper: a small page-with-lines mark and its label (L1, ...).
+fn draw_fold_marker(layer: &mut Layer, x: f64, y: f64, label: Option<&str>, map: &Mapper, scale: f64) {
+    let mark = |kind: DrawingItem| crate::note::DrawingObject {
+        id: String::new(),
+        x: x + 6.0,
+        y: y + 4.0,
+        z: 0,
+        item: kind,
+        locked: false,
+        extra: Default::default(),
+    };
+    let ink = "#6f6a60";
+    draw_drawing(
+        layer,
+        &mark(DrawingItem::Shape { shape: "rect".into(), w: 15.0, h: 19.0, width: 1.4, color: ink.into(), fill: None }),
+        map,
+        scale,
+    );
+    for (dy, w) in [(9.0, 9.0), (13.0, 6.0)] {
+        draw_drawing(
+            layer,
+            &mark(DrawingItem::Stroke {
+                points: vec![[3.0, dy], [3.0 + w, dy]],
+                width: 1.4,
+                color: ink.into(),
+                highlighter: false,
+                opacity: None,
+                pressure: Vec::new(),
+                parts: Vec::new(),
+            }),
+            map,
+            scale,
+        );
+    }
+    if let Some(label) = label {
+        layer.set_fill_color(hex_color(&Some("#2a2722".into())));
+        layer.use_text(pdf_text(label), (10.0 * scale) as f32, map.mm_x(x + 26.0), map.mm_y(y + 19.0), BuiltinFont::HelveticaBold);
     }
 }
 
@@ -3191,6 +3331,226 @@ pub struct PageRect {
     /// ... and only these PDF pages (canvas x, y, w, h).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pdf_slots: Option<Vec<[f64; 4]>>,
+    /// A fold appendix sheet: what it shows instead of a canvas area (see `fold_appendix`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sections: Option<Vec<FoldSection>>,
+}
+
+/* ── Folds in the PDF (specs/export.md "Folds") ──
+   A collapsed fold prints as its marker with a label (L1, L2, ... in reading order), and its
+   contents follow the note's pages under that label, so nothing in a fold is lost on paper.
+   Open folds print in place as before. */
+
+/// The fold marker on the page (the in-app chevron button).
+const FOLD_MARK_DIP: f64 = 28.0;
+/// Marker plus its label: what a collapsed fold takes up on the page.
+const FOLD_MARK_W_DIP: f64 = 60.0;
+/// Heading line above each fold in the appendix.
+pub const FOLD_HEAD_DIP: f64 = 26.0;
+/// Space between two folds on one appendix sheet.
+const FOLD_GAP_DIP: f64 = 18.0;
+/// Room kept around a fold's contents.
+const FOLD_PAD_DIP: f64 = 8.0;
+
+/// Top-left of a collapsed fold's marker. The editor stores it apart from the frame.
+fn fold_marker_xy(g: &GroupObject) -> (f64, f64) {
+    let get = |k: &str, d: f64| g.extra.get(k).and_then(|v| v.as_f64()).filter(|v| v.is_finite()).unwrap_or(d);
+    (get("marker_x", g.x), get("marker_y", g.y))
+}
+
+/// A collapsed fold with something to show, and its label.
+#[derive(Debug, Clone)]
+struct FoldEntry {
+    id: String,
+    label: String,
+    /// Members drawn in the appendix, other than PDFs.
+    ids: Vec<String>,
+    /// PDF members' pages: (PDF id, slot index) and canvas (x, y, w, h).
+    slots: Vec<((String, usize), [f64; 4])>,
+    /// What the members show, padded (canvas x, y, w, h).
+    area: (f64, f64, f64, f64),
+    marker: (f64, f64),
+}
+
+/// Collapsed folds that hold visible content, labelled L1, L2, ... in reading order of their
+/// markers. Empty folds keep a plain marker and are not listed.
+fn fold_entries(note: &NoteFile) -> Vec<FoldEntry> {
+    let objects = &note.doc.canvas.objects;
+    let by_id: HashMap<&str, &CanvasObject> = objects.iter().map(|o| (o.id(), o)).collect();
+    let mut out = Vec::new();
+    for obj in objects {
+        let CanvasObject::Group(g) = obj else { continue };
+        if !g.collapsed {
+            continue;
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let mut grow = |(x, y, w, h): (f64, f64, f64, f64)| {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x + w);
+            y1 = y1.max(y + h);
+        };
+        let (mut ids, mut slots) = (Vec::new(), Vec::new());
+        for cid in &g.children {
+            let Some(c) = by_id.get(cid.as_str()) else { continue };
+            match c {
+                CanvasObject::Group(_) => {}
+                CanvasObject::Pdf(p) => {
+                    for (i, sl) in p.slots().into_iter().enumerate() {
+                        let r = [p.x + sl.x, p.y + sl.y, sl.w, sl.h];
+                        grow((r[0], r[1], r[2], r[3]));
+                        slots.push(((p.id.clone(), i), r));
+                    }
+                }
+                _ => {
+                    let Some(b) = shown_box(c) else { continue };
+                    grow(b);
+                    ids.push(cid.clone());
+                }
+            }
+        }
+        if ids.is_empty() && slots.is_empty() {
+            continue;
+        }
+        let p = FOLD_PAD_DIP;
+        out.push(FoldEntry {
+            id: g.id.clone(),
+            label: String::new(),
+            ids,
+            slots,
+            area: (x0 - p, y0 - p, x1 - x0 + 2.0 * p, y1 - y0 + 2.0 * p),
+            marker: fold_marker_xy(g),
+        });
+    }
+    sort_by_reading_order(&mut out, |e| (e.marker.0, e.marker.1, FOLD_MARK_DIP, FOLD_MARK_DIP));
+    for (i, e) in out.iter_mut().enumerate() {
+        e.label = format!("L{}", i + 1);
+    }
+    out
+}
+
+/// Fold id -> label, for the markers on the pages.
+pub fn fold_label_map(note: &NoteFile) -> HashMap<String, String> {
+    fold_entries(note).into_iter().map(|e| (e.id, e.label)).collect()
+}
+
+/// One fold (or a part of a tall one) on an appendix sheet.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoldSection {
+    /// The fold (its members are drawn although it is collapsed).
+    pub fold: String,
+    pub label: String,
+    /// A later part of a fold too tall for one sheet.
+    pub continued: bool,
+    /// The note page (1-based) its marker is on.
+    pub from_page: Option<usize>,
+    /// Canvas area shown.
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub scale: f64,
+    /// Top-left of the heading on the sheet (DIP from the sheet's edge); the area follows
+    /// `FOLD_HEAD_DIP` below it.
+    pub left: f64,
+    pub top: f64,
+    /// Members to draw (they are hidden on the note's own pages) ...
+    pub ids: Vec<String>,
+    /// ... and PDF member pages (canvas x, y, w, h).
+    pub pdf_slots: Vec<[f64; 4]>,
+    /// Those PDF pages as (PDF id, slot index), for the built-in exporter.
+    #[serde(skip)]
+    slot_keys: Vec<(String, usize)>,
+}
+
+/// The note page (1-based) a fold's marker is drawn on.
+fn marker_page(e: &FoldEntry, main: &[PageSpec]) -> Option<usize> {
+    let (mx, my) = e.marker;
+    main.iter()
+        .position(|p| {
+            let on = my >= p.top && my < p.bottom && mx + FOLD_MARK_DIP >= p.left && mx <= p.right;
+            on && p.only.as_ref().is_none_or(|f| f.ids.contains(&e.id))
+        })
+        .map(|i| i + 1)
+}
+
+/// Appendix sheets for a note's collapsed folds, in label order. Folds stack on a sheet while
+/// they fit; one that does not starts a new sheet; one taller than a sheet runs on over the
+/// next ones, cut where no text line or drawing is split (`page_cuts`). Contents keep their
+/// size unless wider than the sheet.
+fn fold_appendix(note: &NoteFile, sheet: Sheet, main: &[PageSpec]) -> Vec<Vec<FoldSection>> {
+    let (content_w, content_h) = (sheet.content_w(), sheet.content_h());
+    let mut sheets: Vec<Vec<FoldSection>> = Vec::new();
+    let mut cur: Vec<FoldSection> = Vec::new();
+    let mut used = 0.0_f64;
+    for e in fold_entries(note) {
+        let (ax, ay, aw, ah) = e.area;
+        let scale = if aw > content_w { content_w / aw } else { 1.0 };
+        let from_page = marker_page(&e, main);
+        let part = |y: f64, h: f64, continued: bool, at: f64| FoldSection {
+            fold: e.id.clone(),
+            label: e.label.clone(),
+            continued,
+            from_page,
+            x: ax,
+            y,
+            w: aw,
+            h,
+            scale,
+            left: MARGIN_DIP,
+            top: MARGIN_DIP + at,
+            ids: e.ids.clone(),
+            pdf_slots: e.slots.iter().map(|(_, r)| *r).collect(),
+            slot_keys: e.slots.iter().map(|(k, _)| k.clone()).collect(),
+        };
+        let need = FOLD_HEAD_DIP + ah * scale;
+        let gap = if cur.is_empty() { 0.0 } else { FOLD_GAP_DIP };
+        if used + gap + need <= content_h {
+            cur.push(part(ay, ah, false, used + gap));
+            used += gap + need;
+            continue;
+        }
+        if need <= content_h {
+            if !cur.is_empty() {
+                sheets.push(std::mem::take(&mut cur));
+            }
+            cur.push(part(ay, ah, false, 0.0));
+            used = need;
+            continue;
+        }
+        // Taller than a sheet: begin in the space left when there is a fair amount of it.
+        let room = content_h - used - gap - FOLD_HEAD_DIP;
+        let here = !cur.is_empty() && room >= content_h / 3.0;
+        if !cur.is_empty() && !here {
+            sheets.push(std::mem::take(&mut cur));
+        }
+        let filter = PageFilter {
+            ids: e.ids.iter().cloned().collect(),
+            slots: e.slots.iter().map(|(k, _)| k.clone()).collect(),
+        };
+        let span = (content_h - FOLD_HEAD_DIP) / scale;
+        let first_span = if here { room / scale } else { span };
+        let cuts = page_cuts(note, ay, ay + ah, first_span, span, Some(&filter));
+        for (i, &top) in cuts.iter().enumerate() {
+            let bottom = cuts.get(i + 1).copied().unwrap_or(ay + ah);
+            if i == 0 && here {
+                cur.push(part(top, bottom - top, false, used + gap));
+                sheets.push(std::mem::take(&mut cur));
+            } else {
+                sheets.push(vec![part(top, bottom - top, i > 0, 0.0)]);
+            }
+        }
+        // The last part may have room left for the next fold.
+        if let Some(last) = sheets.pop() {
+            used = FOLD_HEAD_DIP + last[0].h * scale;
+            cur = last;
+        }
+    }
+    if !cur.is_empty() {
+        sheets.push(cur);
+    }
+    sheets
 }
 
 /// One export page: the canvas area it shows and where that lands on the sheet.
@@ -3269,8 +3629,13 @@ fn note_pages(note: &NoteFile, sheet: Sheet, with_title: bool) -> Vec<PageSpec> 
 
 /// Extent of what an object shows, for deciding which page it belongs to. Text is its
 /// laid-out lines (its box is a fixed 80px); strokes get a little room for their width.
+/// A collapsed fold shows its marker and label; an open fold shows only its members.
 fn shown_box(obj: &CanvasObject) -> Option<(f64, f64, f64, f64)> {
     match obj {
+        CanvasObject::Group(g) if g.collapsed => {
+            let (x, y) = fold_marker_xy(g);
+            Some((x, y, FOLD_MARK_W_DIP, FOLD_MARK_DIP))
+        }
         CanvasObject::Group(_) | CanvasObject::Pdf(_) => None,
         CanvasObject::Text(t) => {
             let (mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -3491,10 +3856,14 @@ fn page_cuts(
     only: Option<&PageFilter>,
 ) -> Vec<f64> {
     let hidden = crate::note::collapsed_child_ids(&note.doc.canvas.objects);
+    // A filter that names a collapsed fold's member pages that member (the fold appendix).
+    let listed = |o: &CanvasObject| {
+        only.is_some_and(|f| f.ids.contains(o.id()) || f.slots.iter().any(|(pdf, _)| pdf == o.id()))
+    };
     let mut lines: Vec<(f64, f64)> = Vec::new();
     let mut wholes: Vec<(f64, f64)> = Vec::new();
     for obj in &note.doc.canvas.objects {
-        if hidden.contains(obj.id()) {
+        if hidden.contains(obj.id()) && !listed(obj) {
             continue;
         }
         if only.is_some_and(|f| !matches!(obj, CanvasObject::Pdf(_)) && !f.ids.contains(obj.id())) {
@@ -3526,7 +3895,7 @@ fn page_cuts(
             .canvas
             .objects
             .iter()
-            .filter(|o| !hidden.contains(o.id()))
+            .filter(|o| !hidden.contains(o.id()) || listed(o))
             .filter_map(|o| if let CanvasObject::Pdf(p) = o { Some(p) } else { None })
             .flat_map(|p| {
                 p.slots()
@@ -3605,7 +3974,8 @@ fn page_content_bbox(note: &NoteFile) -> Option<(f64, f64, f64, f64)> {
         }
         let (x, y, w, h) = if let CanvasObject::Group(g) = obj {
             if g.collapsed {
-                (g.x, g.y, 28.0, 28.0)
+                let (mx, my) = fold_marker_xy(g);
+                (mx, my, FOLD_MARK_W_DIP, FOLD_MARK_DIP)
             } else {
                 obj.bbox()
             }
@@ -3658,7 +4028,9 @@ pub fn layout_pages(note: &NoteFile, with_title: bool) -> Vec<PageRect> {
             }
         }
     }
-    note_pages(note, sheet, with_title)
+    let main = note_pages(note, sheet, with_title);
+    let appendix = fold_appendix(note, sheet, &main);
+    let mut rects: Vec<PageRect> = main
         .into_iter()
         .map(|p| PageRect {
             ids: p.only.as_ref().map(|f| {
@@ -3679,8 +4051,24 @@ pub fn layout_pages(note: &NoteFile, with_title: bool) -> Vec<PageRect> {
             ox: p.off_x,
             oy: p.off_y,
             clip: p.clip,
+            sections: None,
         })
-        .collect()
+        .collect();
+    // Fold appendix sheets: no canvas area of their own (an empty filter), only sections.
+    rects.extend(appendix.into_iter().map(|sections| PageRect {
+        x: 0.0,
+        y: 0.0,
+        w: sheet.content_w(),
+        h: sheet.content_h(),
+        scale: 1.0,
+        ox: 0.0,
+        oy: 0.0,
+        clip: true,
+        ids: Some(Vec::new()),
+        pdf_slots: Some(Vec::new()),
+        sections: Some(sections),
+    }));
+    rects
 }
 
 fn paginate_spans(bh: f64, scale: f64, with_title: bool, sheet: Sheet) -> (f64, f64, usize) {
@@ -4842,5 +5230,161 @@ mod tests {
         assert_eq!(pages[0].w, PAGE_H_DIP);
         assert_eq!(pages[0].h, PAGE_W_DIP);
         assert!((pages[1].y - (PAGE_W_DIP + 48.0)).abs() < 1e-6);
+    }
+    /* ── Folds in the PDF ── */
+
+    fn json_obj(v: serde_json::Value) -> CanvasObject {
+        serde_json::from_value(v).unwrap()
+    }
+    fn fold(id: &str, collapsed: bool, marker: (f64, f64), children: &[&str]) -> CanvasObject {
+        json_obj(serde_json::json!({
+            "type": "group", "id": id, "x": marker.0 - 8.0, "y": marker.1 + 8.0, "z": 5, "width": 300.0,
+            "collapsed": collapsed, "children": children, "marker_x": marker.0, "marker_y": marker.1
+        }))
+    }
+    fn ink(id: &str, x: f64, y: f64, h: f64) -> CanvasObject {
+        json_obj(serde_json::json!({
+            "type": "drawing", "id": id, "x": x, "y": y, "z": 1,
+            "item": { "kind": "stroke", "points": [[0.0, 0.0], [60.0, h]], "width": 2.0, "color": "#222222" }
+        }))
+    }
+    fn words(id: &str, x: f64, y: f64) -> CanvasObject {
+        json_obj(serde_json::json!({
+            "type": "text", "id": id, "x": x, "y": y, "z": 1, "width": 300.0,
+            "blocks": [{ "kind": "p", "runs": [{ "text": "inside the fold" }] }]
+        }))
+    }
+
+    #[test]
+    fn collapsed_folds_are_labelled_in_reading_order() {
+        let note = note_with(
+            vec![
+                words("top", 0.0, 0.0),
+                fold("right", true, (400.0, 100.0), &["a"]),
+                ink("a", 2000.0, 0.0, 30.0),
+                fold("left", true, (50.0, 104.0), &["b"]),
+                words("b", 2000.0, 400.0),
+                fold("low", true, (50.0, 600.0), &["c"]),
+                ink("c", 2000.0, 800.0, 30.0),
+                fold("empty", true, (50.0, 900.0), &[]),
+                fold("open", false, (50.0, 1000.0), &["d"]),
+                ink("d", 60.0, 1040.0, 30.0),
+            ],
+            HashMap::new(),
+        );
+        let labels = fold_label_map(&note);
+        assert_eq!(labels.get("left").map(String::as_str), Some("L1"));
+        assert_eq!(labels.get("right").map(String::as_str), Some("L2"));
+        assert_eq!(labels.get("low").map(String::as_str), Some("L3"));
+        assert!(!labels.contains_key("empty"), "nothing to show: plain marker");
+        assert!(!labels.contains_key("open"), "an open fold prints in place");
+    }
+
+    #[test]
+    fn fold_contents_follow_the_note_pages() {
+        let note = note_with(
+            vec![
+                words("top", 0.0, 0.0),
+                fold("f1", true, (40.0, 200.0), &["a"]),
+                ink("a", 900.0, 3000.0, 80.0),
+                fold("f2", true, (40.0, 300.0), &["b"]),
+                words("b", 900.0, 5000.0),
+            ],
+            HashMap::new(),
+        );
+        let pages = compute_pages(&note);
+        let first_appendix = pages.iter().position(|p| p.sections.is_some()).expect("an appendix sheet");
+        assert!(pages[..first_appendix].iter().all(|p| p.sections.is_none()), "appendix comes last");
+        assert_eq!(pages.len(), first_appendix + 1, "two small folds share one sheet");
+        let secs = pages[first_appendix].sections.as_ref().unwrap();
+        let labels: Vec<&str> = secs.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["L1", "L2"]);
+        assert_eq!(secs[0].ids, ["a"]);
+        assert_eq!(secs[0].from_page, Some(1));
+        assert!(secs[1].top >= secs[0].top + FOLD_HEAD_DIP + secs[0].h * secs[0].scale, "stacked, not overlapping");
+        // The appendix sheet shows nothing of the canvas itself.
+        assert_eq!(pages[first_appendix].ids.as_deref(), Some(&[][..]));
+    }
+
+    #[test]
+    fn a_tall_fold_runs_on_without_cutting_its_drawings() {
+        // Forty strokes 40 tall, one every 60: about 2,400 DIP, more than two sheets.
+        let mut objects = vec![words("top", 0.0, 0.0)];
+        let ids: Vec<String> = (0..40).map(|i| format!("s{i}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        objects.push(fold("tall", true, (40.0, 120.0), &refs));
+        for (i, id) in ids.iter().enumerate() {
+            objects.push(ink(id, 900.0, 2000.0 + i as f64 * 60.0, 40.0));
+        }
+        let note = note_with(objects, HashMap::new());
+        let parts: Vec<FoldSection> = compute_pages(&note).into_iter().filter_map(|p| p.sections).flatten().collect();
+        assert!(parts.len() >= 3, "runs over several sheets: {}", parts.len());
+        assert!(!parts[0].continued && parts[1..].iter().all(|p| p.continued));
+        let span = Sheet::PORTRAIT.content_h() - FOLD_HEAD_DIP;
+        for p in &parts {
+            assert!(p.h * p.scale <= span + 0.5, "part fits its sheet");
+        }
+        // No cut runs through a stroke: each covers 2000 + 60i .. +40, and 1 more each side for
+        // its width. A cut on that edge touches the stroke without splitting it.
+        for p in &parts[1..] {
+            let inside = (0..40).any(|i| {
+                let y = 2000.0 + i as f64 * 60.0;
+                p.y > y - 1.0 + 0.01 && p.y < y + 41.0 - 0.01
+            });
+            assert!(!inside, "cut at {} splits a stroke", p.y);
+        }
+    }
+
+    #[test]
+    fn a_tall_fold_begins_in_the_space_a_small_one_left() {
+        let mut objects = vec![
+            words("top", 0.0, 0.0),
+            fold("small", true, (40.0, 100.0), &["w"]),
+            words("w", 900.0, 1500.0),
+        ];
+        let ids: Vec<String> = (0..40).map(|i| format!("s{i}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        objects.push(fold("tall", true, (40.0, 200.0), &refs));
+        for (i, id) in ids.iter().enumerate() {
+            objects.push(ink(id, 900.0, 2000.0 + i as f64 * 60.0, 40.0));
+        }
+        let note = note_with(objects, HashMap::new());
+        let sheets: Vec<Vec<FoldSection>> = compute_pages(&note).into_iter().filter_map(|p| p.sections).collect();
+        let first: Vec<&str> = sheets[0].iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(first, ["L1", "L2"], "the tall fold starts under the small one");
+        assert!(!sheets[0][1].continued && sheets[1][0].continued);
+        let bottom = sheets[0][1].top + FOLD_HEAD_DIP + sheets[0][1].h * sheets[0][1].scale;
+        assert!(bottom <= MARGIN_DIP + Sheet::PORTRAIT.content_h() + 0.5, "its first part fits what was left");
+    }
+
+    #[test]
+    fn a_collapsed_fold_marker_is_on_a_lecture_page() {
+        let mut note = pdf_note(false, 1.294);
+        // Marker on the second PDF page, contents elsewhere.
+        let page2_y = pdf_slot_spans(&note)[1].0;
+        note.doc.canvas.objects.push(fold("g", true, (100.0, page2_y + 200.0), &["m"]));
+        note.doc.canvas.objects.push(ink("m", 3000.0, 0.0, 40.0));
+        let pages = compute_pages(&note);
+        assert!(
+            pages.iter().any(|p| p.sections.is_none() && p.ids.as_ref().is_some_and(|ids| ids.iter().any(|i| i == "g"))),
+            "the marker is drawn on a page"
+        );
+        let sec = pages.iter().find_map(|p| p.sections.as_ref()).expect("appendix")[0].clone();
+        assert_eq!(sec.from_page, Some(2));
+    }
+
+    #[test]
+    fn builtin_pdf_export_includes_the_fold_appendix() {
+        let note = note_with(
+            vec![words("top", 0.0, 0.0), fold("f", true, (40.0, 200.0), &["a"]), ink("a", 900.0, 3000.0, 80.0)],
+            HashMap::new(),
+        );
+        let dest = std::env::temp_dir().join(format!("paperlike_fold_test_{}.pdf", uuid::Uuid::new_v4()));
+        let opts = ExportOptions { format: "pdf".into(), page_numbers: true, title_header: Some("Folds".into()), export_date: false, geometry_block: false };
+        export_note(&note, "Folds", &dest, &opts).unwrap();
+        let pdf = lopdf::Document::load(&dest).unwrap();
+        assert_eq!(pdf.get_pages().len(), layout_pages(&note, true).len());
+        assert_eq!(pdf.get_pages().len(), 2, "one note page and one fold sheet");
+        let _ = std::fs::remove_file(&dest);
     }
 }

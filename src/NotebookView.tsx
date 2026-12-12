@@ -52,7 +52,7 @@ import { fail, finish, track, update } from "./activity";
 import { relativeDay, useToday } from "./relativeDate";
 import { pdfAspects, pdfPlacement } from "./pdfDoc";
 import { pdfSize } from "./pdfLayout";
-import { LazyPdfStatic, type PageOnly } from "./render/pdfStatic";
+import { FoldSections, LazyPdfStatic, type FoldSection, type PageOnly } from "./render/pdfStatic";
 import { imageSizeOf, importMedia, Imported, MediaInfo, mediaUrl, pickMedia, putMedia } from "./media";
 
 /** An imported PDF and its page shapes, ready to place. */
@@ -127,7 +127,9 @@ import {
   IcCollapse,
   IcCursor,
   IcDoc,
+  IcEraseArea,
   IcEraser,
+  IcEraseShape,
   IcExport,
   IcExportMulti,
   IcFullscreen,
@@ -352,6 +354,32 @@ const ARROW_CHOICES: { [K in keyof ArrowPrefs]: [ArrowPrefs[K], ReactNode, strin
     ["double", <IcBodyDouble key="d" />, "Double line, like ⇒"],
   ],
 };
+
+/** Area / Shape eraser, as icons. Also shown with the ink tools: the pen's eraser end and a
+ *  held right-click erase from them too. */
+function EraserModeSeg({ mode, pick }: { mode: EraserMode; pick: (mode: EraserMode) => void }) {
+  const opts: [EraserMode, React.ReactNode, string][] = [
+    ["area", <IcEraseArea key="a" size={16} />, "Area: erase only what is under the eraser ring"],
+    ["shape", <IcEraseShape key="s" size={16} />, "Shape: remove every whole stroke or shape the eraser touches"],
+  ];
+  return (
+    <div className="seg" title="Eraser mode (Shift+E toggles)">
+      {opts.map(([m, icon, hint]) => (
+        <button
+          key={m}
+          type="button"
+          className={`btn icon ${mode === m ? "active" : ""}`}
+          title={hint}
+          aria-label={hint}
+          aria-pressed={mode === m}
+          onClick={() => pick(m)}
+        >
+          {icon}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 function ArrowOptions({ prefs, pick }: { prefs: ArrowPrefs; pick: (patch: Partial<ArrowPrefs>) => void }) {
   return (
@@ -787,7 +815,11 @@ export function NotebookView({
       only: PageOnly | null;
       titleBlock: number;
       title?: string;
+      /** A fold appendix sheet (after the note's pages): these folds, read-only. */
+      sections?: FoldSection[];
     }[];
+    /** Collapsed folds' labels (L1, ...), beside their markers. */
+    foldLabels: Record<string, string>;
   } | null>(null);
   const [pdfZoom, setPdfZoom] = useState(1);
   const pdfZoomRef = useRef(1);
@@ -797,7 +829,10 @@ export function NotebookView({
 
   useEffect(() => {
     if (!pdf || !note) return;
-    const last = pdf.pages[pdf.pages.length - 1];
+    // Fold appendix sheets come last; pages for grown content go before them.
+    const mainCount = pdf.pages.findIndex((p) => p.sections);
+    const mainEnd = mainCount < 0 ? pdf.pages.length : mainCount;
+    const last = pdf.pages[mainEnd - 1];
     // Slide pages already cover everything (Rust adds pages for loose notes too).
     if (!last || last.clip) return;
     const span = (sheet.h - 2 * sheet.margin - last.titleBlock) / last.scale;
@@ -822,7 +857,7 @@ export function NotebookView({
       extra.push({ ...last, y, h: full, titleBlock: 0, title: undefined });
       y += full;
     }
-    if (extra.length) setPdf((p) => (p ? { ...p, pages: [...p.pages, ...extra] } : p));
+    if (extra.length) setPdf((p) => (p ? { ...p, pages: [...p.pages.slice(0, mainEnd), ...extra, ...p.pages.slice(mainEnd)] } : p));
   }, [note, pdf]);
 
   // undo/redo
@@ -3518,8 +3553,8 @@ export function NotebookView({
           const ok = await save();
           if (!ok) return;
         }
-        const rects = await invoke<
-          {
+        const layout = await invoke<{
+          pages: {
             x: number;
             y: number;
             w: number;
@@ -3530,10 +3565,13 @@ export function NotebookView({
             clip: boolean;
             ids?: string[];
             pdf_slots?: [number, number, number, number][];
-          }[]
-        >("compute_pdf_pages", {
+            sections?: FoldSection[];
+          }[];
+          fold_labels: Record<string, string>;
+        }>("compute_pdf_pages", {
           notePath: n.path,
         });
+        const rects = layout.pages;
         if (!rects.length) return;
         const scale = rects[0].scale > 0 ? rects[0].scale : rects[0].w > 0 ? Math.min(1, cw / rects[0].w) : 1;
         const isPaged = !!pagedOf(n.doc.canvas);
@@ -3549,21 +3587,24 @@ export function NotebookView({
           only: r.ids ? { ids: new Set(r.ids), pdfSlots: r.pdf_slots ?? [] } : null,
           titleBlock: !isPaged && i === 0 ? PDF_TITLE_BLOCK : 0,
           title: !isPaged && i === 0 ? titleLabel : undefined,
+          ...(r.sections ? { sections: r.sections } : {}),
         }));
+        // Fold appendix sheets are read-only: the camera never opens on one.
+        const mainPages = pages.filter((p) => !p.sections).length || 1;
         let page = 0;
         if (entering === true) {
           const cam = camRef.current;
           pdfCamZ.current = cam?.z ?? null;
           if (cam && pages.length) {
             const cyCanvas = (cam.h / 2 - cam.y) / cam.z;
-            let idx = pages.findIndex((p) => cyCanvas >= p.y && cyCanvas < p.y + p.h);
-            if (idx < 0) idx = cyCanvas < pages[0].y ? 0 : pages.length - 1;
+            let idx = pages.findIndex((p) => !p.sections && cyCanvas >= p.y && cyCanvas < p.y + p.h);
+            if (idx < 0) idx = cyCanvas < pages[0].y ? 0 : mainPages - 1;
             const p = pages[idx];
             page = idx;
             pdfScrollWant.current = { page: idx, frac: Math.min(1, Math.max(0, (cyCanvas - p.y) / p.h)) };
           }
         }
-        setPdf({ scale, page, pages });
+        setPdf({ scale, page, pages, foldLabels: layout.fold_labels ?? {} });
       } catch (e) {
         onToast(String(e));
       }
@@ -4512,22 +4553,7 @@ export function NotebookView({
               <>
                 <div className="sep" />
                 <span className="lbl">Mode</span>
-                <div className="seg" title="Shift+E toggles the eraser mode">
-                  <button
-                    className={`btn ${drawPrefs.eraserMode === "area" ? "active" : ""}`}
-                    title="Area: erase only what is under the eraser ring"
-                    onClick={() => updateDrawPrefs({ eraserMode: "area" })}
-                  >
-                    <span className="small">Area</span>
-                  </button>
-                  <button
-                    className={`btn ${drawPrefs.eraserMode === "shape" ? "active" : ""}`}
-                    title="Shape: remove every whole stroke or shape the eraser touches"
-                    onClick={() => updateDrawPrefs({ eraserMode: "shape" })}
-                  >
-                    <span className="small">Shape</span>
-                  </button>
-                </div>
+                <EraserModeSeg mode={drawPrefs.eraserMode} pick={(m) => updateDrawPrefs({ eraserMode: m })} />
                 <div
                   className="seg"
                   title="Eraser size — scroll to change"
@@ -4678,6 +4704,15 @@ export function NotebookView({
                   <IcLast size={12} />
                   Last
                 </button>
+              </>
+            )}
+            {(tool === "pen" || tool === "highlighter" || tool === "smart") && (
+              <>
+                <div className="sep" />
+                <span className="lbl" title="Held right-click and the pen's eraser end erase in this mode">
+                  <IcEraser size={12} />
+                </span>
+                <EraserModeSeg mode={drawPrefs.eraserMode} pick={(m) => updateDrawPrefs({ eraserMode: m })} />
               </>
             )}
             <div className="draw-fold-slot">
@@ -5480,6 +5515,19 @@ export function NotebookView({
                       const frame: React.CSSProperties = pg.clip
                         ? { position: "absolute", left: pg.ox * pdfZoom, top: pg.oy * pdfZoom, width: pg.w * z, height: pg.h * z, overflow: "hidden" }
                         : { position: "absolute", inset: 0 };
+                      if (pg.sections) {
+                        // Fold appendix sheet: the folds' contents, read-only, as they print.
+                        return (
+                          <div key={i} className="pdf-page" style={{ width: sheet.w * pdfZoom, height: sheet.h * pdfZoom, marginBottom: 26 * pdfZoom }}>
+                            <div style={{ position: "absolute", left: 0, top: 0, transformOrigin: "0 0", transform: `scale(${pdfZoom})` }}>
+                              <FoldSections note={note} sections={pg.sections} />
+                            </div>
+                            <div className="page-num" style={{ bottom: 14 * pdfZoom, fontSize: 11 * pdfZoom }}>
+                              {i + 1} / {pdf.pages.length}
+                            </div>
+                          </div>
+                        );
+                      }
                       return (
                       <div key={i} className="pdf-page" style={{ width: sheet.w * pdfZoom, height: sheet.h * pdfZoom, marginBottom: 26 * pdfZoom }}>
                         <div
@@ -5541,6 +5589,7 @@ export function NotebookView({
                                 originX={pg.x}
                                 originY={pg.y}
                                 only={pg.only}
+                                foldLabels={pdf.foldLabels}
                                 view={{
                                   x: pg.x,
                                   y: pg.y,
@@ -5655,10 +5704,7 @@ export function NotebookView({
             <>
               <div className="draw-pop-row">
                 <span className="lbl">Mode</span>
-                <div className="seg">
-                  <button className={`btn ${drawPrefs.eraserMode === "area" ? "active" : ""}`} onClick={() => updateDrawPrefs({ eraserMode: "area" })}>Area</button>
-                  <button className={`btn ${drawPrefs.eraserMode === "shape" ? "active" : ""}`} onClick={() => updateDrawPrefs({ eraserMode: "shape" })}>Shape</button>
-                </div>
+                <EraserModeSeg mode={drawPrefs.eraserMode} pick={(m) => updateDrawPrefs({ eraserMode: m })} />
               </div>
               <div className="draw-pop-row">
                 <span className="lbl">Size</span>
@@ -5715,6 +5761,12 @@ export function NotebookView({
                   Last
                 </button>
               </div>
+              {(tool === "pen" || tool === "highlighter" || tool === "smart") && (
+                <div className="draw-pop-row">
+                  <span className="lbl">Eraser</span>
+                  <EraserModeSeg mode={drawPrefs.eraserMode} pick={(m) => updateDrawPrefs({ eraserMode: m })} />
+                </div>
+              )}
             </>
           )}
         </DrawOptionsPop>

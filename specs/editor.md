@@ -194,13 +194,17 @@ over only the styles that were actually set, never the plain default font or col
   the background pattern — blank, dots, lines or grid, icons only — and a
   background slider (default about 88% paper; older folds use that too). Dots,
   lines and grid use the page spacing, anchored at the collapse chevron so they
-  move with the fold instead of lining up with the page. Anything created inside it
+  move with the fold instead of lining up with the page. Like the page pattern, the
+  dots and lines keep their screen size at any zoom and drop out where the page
+  pattern does (re-drawn when a pan or zoom settles). Anything created inside it
   belongs to it. Dragging a member past the edge grows the frame instead of
   releasing the member. Drag the top grip to move the fold and its contents;
   drag the side edges, the bottom edge, or the bottom-right corner to set a
   minimum size. The chevron collapses it to a small note icon at the top-left.
   A drag-selection over that icon selects the fold. Click the icon to expand,
   drag it to move the collapsed fold. Deleting the fold deletes what is inside.
+  In the PDF a collapsed fold prints as its icon labelled L1, L2, … and its contents
+  follow the note's pages under that label (export.md §1.0); an open fold prints in place.
 - Ribbon "Insert image": file dialog (filter: png/jpg/jpeg/gif/bmp/webp), multiple
   selection allowed. Images are inserted at the viewport center, at natural size
   capped to 60% of viewport. Several images stack like PDF pages: all take the
@@ -282,7 +286,12 @@ inserts a fold.
   within 8°).
   A selected stroke or shape shows its real bounds and a grip above them; drag the
   ink or the grip to move it. A marquee shows that same frame on every hit, and
-  dragging one selected drawing moves the whole selection.
+  dragging one selected drawing moves the whole selection. Zoomed in, the frame, the
+  grip and the resize notch keep their screen size; a frame is at least 12 px, centred
+  on a dot, and on a selection under about 28 screen px the notch sits just off the
+  corner instead of on it. Drawings are placed to a fraction of a note pixel (the
+  fraction is applied inside the SVG, since `left`/`top` round to whole note pixels
+  before the zoom), so a small object moves smoothly at any zoom.
   **Hold the right mouse button** in Pen, Marker, or a shape tool (rectangle,
   ellipse, line, arrow) to erase temporarily
   (current eraser mode/size); releasing returns to the tool. The stylus side
@@ -329,7 +338,9 @@ inserts a fold.
   and Delete, restyle, and Ctrl+C work on the catch.
   An empty catch keeps the Lasso tool.
 - **Eraser**: shows a ring of the eraser size (S/M/L = 6/12/24 screen px radius,
-  independent of zoom). Two modes, toggled in the action bar or with Shift+E:
+  independent of zoom). Two modes, toggled in the action bar or with Shift+E. The
+  action bar shows them as icons, with the Eraser and also with Pen, Marker and
+  Smart (whose held right-click and stylus eraser end erase in that mode):
   - **Area** (default): removes only what lies under the ring; strokes are split
     into pieces. Unfilled shapes and plain lines are converted to strokes when
     cut; arrows with heads and filled shapes are removed whole.

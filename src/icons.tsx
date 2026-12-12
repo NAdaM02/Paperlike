@@ -102,6 +102,20 @@ export const IcPen = (p: P) => (
 export const IcEraser = (p: P) => (
   <I {...p} d="m5 16 9.5-9.5a2 2 0 0 1 2.8 0l3.2 3.2a2 2 0 0 1 0 2.8L14 19H8l-3-3ZM8 19h13" />
 );
+/** Eraser mode Area: the ring takes out only the ink under it, so the stroke has a gap there. */
+export const IcEraseArea = ({ size = 16 }: P) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <path d="M1.5 18C3 14 5 11.6 7 12.2M17 12.2c2-.6 4 1.8 5.5 5.8" />
+    <circle cx="12" cy="12" r="5" strokeWidth="1.6" />
+  </svg>
+);
+/** Eraser mode Shape: touching a stroke anywhere removes all of it (drawn as a ghost). */
+export const IcEraseShape = ({ size = 16 }: P) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <circle cx="7" cy="12" r="5" strokeWidth="1.6" />
+    <path d="M12 12c1.6-5 3.4-6 5-1.5S20.4 18 22.5 9" strokeDasharray="2 2.4" opacity="0.55" />
+  </svg>
+);
 export const IcLine = (p: P) => <I {...p} d="M5 19 19 5" />;
 export const IcRect = (p: P) => <I {...p} d="M4 6h16v12H4z" />;
 export const IcEllipse = (p: P) => <I {...p} d="M12 18c4.97 0 9-2.69 9-6s-4.03-6-9-6-9 2.69-9 6 4.03 6 9 6Z" />;
