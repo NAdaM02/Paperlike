@@ -97,12 +97,7 @@ jobs:
   macos:
     # Runs after the Windows job, so the GitHub release already exists when this uploads to it.
     needs: windows
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin # Apple Silicon
-          - target: x86_64-apple-darwin # Intel
+    # One universal disk image: Apple Silicon and Intel Macs both get the same download.
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -114,12 +109,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
-          key: ${{ matrix.target }}
+          key: universal-apple-darwin
 
       - name: Install frontend
         run: npm ci
@@ -136,4 +131,4 @@ jobs:
           releaseBody: Windows installer and macOS disk images.
           releaseDraft: false
           prerelease: false
-          args: --target ${{ matrix.target }}
+          args: --target universal-apple-darwin

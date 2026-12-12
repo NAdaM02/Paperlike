@@ -71,6 +71,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -105,17 +106,17 @@ jobs:
           if printf '%s\n' "$out" | grep -qE 'error(\[|:)'; then printf '%s\n' "$out"; exit 1; fi
           if [ "$n" -gt "$allowed" ]; then printf '%s\n' "$out"; exit 1; fi
 
-      # Every push gets a Mac build to try: the Apple Silicon disk image is attached to the run
+      # Every push gets a Mac build to try: one universal disk image (Apple Silicon and Intel) is attached to the run
       # (Actions > the run > Artifacts). Ad-hoc signed, so macOS asks before the first launch.
       # Version tags build the Intel and Apple Silicon disk images for the release (release.yml).
       - name: Build the app and disk image
-        run: npm run tauri build -- --bundles app,dmg
+        run: npm run tauri build -- --target universal-apple-darwin --bundles app,dmg
         env:
           CI: true
 
       - uses: actions/upload-artifact@v4
         with:
           name: Paperlike-macOS-${{ github.sha }}
-          path: src-tauri/target/release/bundle/dmg/*.dmg
+          path: src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
           if-no-files-found: error
           retention-days: 14
