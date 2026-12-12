@@ -106,6 +106,16 @@ jobs:
           if printf '%s\n' "$out" | grep -qE 'error(\[|:)'; then printf '%s\n' "$out"; exit 1; fi
           if [ "$n" -gt "$allowed" ]; then printf '%s\n' "$out"; exit 1; fi
 
+      # The bundle also carries the command line tool (paperlike). Tauri joins only the app for
+      # a universal build, so build the tool for each Mac and join them here.
+      - name: Command line tool, universal
+        working-directory: src-tauri
+        run: |
+          cargo build --release --bin paperlike --target aarch64-apple-darwin
+          cargo build --release --bin paperlike --target x86_64-apple-darwin
+          mkdir -p target/universal-apple-darwin/release
+          lipo -create -output target/universal-apple-darwin/release/paperlike target/aarch64-apple-darwin/release/paperlike target/x86_64-apple-darwin/release/paperlike
+
       # Every push gets a Mac build to try: one universal disk image (Apple Silicon and Intel) is attached to the run
       # (Actions > the run > Artifacts). Ad-hoc signed, so macOS asks before the first launch.
       # Version tags build the Intel and Apple Silicon disk images for the release (release.yml).

@@ -119,6 +119,16 @@ jobs:
       - name: Install frontend
         run: npm ci
 
+      # The bundle also carries the command line tool (paperlike). Tauri joins only the app for
+      # a universal build, so build the tool for each Mac and join them here.
+      - name: Command line tool, universal
+        working-directory: src-tauri
+        run: |
+          cargo build --release --bin paperlike --target aarch64-apple-darwin
+          cargo build --release --bin paperlike --target x86_64-apple-darwin
+          mkdir -p target/universal-apple-darwin/release
+          lipo -create -output target/universal-apple-darwin/release/paperlike target/aarch64-apple-darwin/release/paperlike target/x86_64-apple-darwin/release/paperlike
+
       # Ad-hoc signed (tauri.macos.conf.json). For Developer ID signing and notarization,
       # add APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY,
       # APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID as secrets and pass them in env here.
