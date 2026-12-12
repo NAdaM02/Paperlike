@@ -22,6 +22,16 @@
           "identifier": "com.adama.paperlike.note",
           "conformsTo": ["public.data"]
         }
+      },
+      {
+        "ext": ["notp"],
+        "name": "Paperlike Paged Note",
+        "role": "Editor",
+        "rank": "Owner",
+        "exportedType": {
+          "identifier": "com.adama.paperlike.notp",
+          "conformsTo": ["public.data"]
+        }
       }
     ],
     "macOS": {

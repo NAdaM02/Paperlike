@@ -475,6 +475,7 @@ fn cmd_complete(command: &str, prefix: Option<&str>) -> Result<()> {
 /// Installed, that is `Paperlike.exe`. A cargo build names this program `paperlike.exe` and the
 /// window `paperlike-app.exe`; Windows names ignore case, so there `Paperlike.exe` is this very
 /// file, and starting it started this program again, which started it again, without end.
+#[cfg(any(not(target_os = "macos"), test))]
 fn gui_beside(me: &Path) -> Result<PathBuf> {
     let dir = me.parent().context("exe has no parent directory")?;
     for name in ["Paperlike", "paperlike-app"] {
@@ -486,6 +487,7 @@ fn gui_beside(me: &Path) -> Result<PathBuf> {
     bail!("the Paperlike app was not found next to {}", me.display())
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),

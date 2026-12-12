@@ -144,6 +144,7 @@ pub async fn clipboard_image() -> Result<Option<Imported>, String> {
     .map_err(|e| e.to_string())?
 }
 
+#[cfg(windows)]
 fn read_clipboard_png() -> Option<Vec<u8>> {
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW};
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
@@ -184,7 +185,14 @@ fn read_clipboard_png() -> Option<Vec<u8>> {
     }
 }
 
+/// macOS: the webview's own paste data covers pictures, so there is no system clipboard read here.
+#[cfg(not(windows))]
+fn read_clipboard_png() -> Option<Vec<u8>> {
+    None
+}
+
 /// A clipboard DIB (BITMAPINFOHEADER or V5, then pixels) as a PNG file.
+#[cfg(any(windows, test))]
 fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
     if dib.len() < 40 {
         return None;
