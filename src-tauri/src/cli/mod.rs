@@ -469,19 +469,21 @@ fn cmd_complete(command: &str, prefix: Option<&str>) -> Result<()> {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Path to a sibling executable in the same directory as the running binary.
-/// The Paperlike window program next to `me`, this command line program.
+/// The Paperlike window program that belongs to `me`, this command line program.
 ///
-/// Installed, that is `Paperlike.exe`. A cargo build names this program `paperlike.exe` and the
-/// window `paperlike-app.exe`; Windows names ignore case, so there `Paperlike.exe` is this very
-/// file, and starting it started this program again, which started it again, without end.
+/// Installed, this is `cli\paperlike.exe` and the window is `Paperlike.exe` one folder up. A
+/// cargo build puts `paperlike.exe` beside `paperlike-app.exe`; Windows names ignore case, so
+/// there `Paperlike.exe` is this very file, and starting it started this program again, which
+/// started it again, without end.
 #[cfg(any(not(target_os = "macos"), test))]
 fn gui_beside(me: &Path) -> Result<PathBuf> {
     let dir = me.parent().context("exe has no parent directory")?;
-    for name in ["Paperlike", "paperlike-app"] {
-        let path = dir.join(format!("{name}.exe"));
-        if path.is_file() && !same_file(&path, me) {
-            return Ok(path);
+    for dir in std::iter::once(dir).chain(crate::render_export::above_cli(dir)) {
+        for name in ["Paperlike", "paperlike-app"] {
+            let path = dir.join(format!("{name}.exe"));
+            if path.is_file() && !same_file(&path, me) {
+                return Ok(path);
+            }
         }
     }
     bail!("the Paperlike app was not found next to {}", me.display())
@@ -517,10 +519,12 @@ mod tests {
         // Nothing else beside it: an error, not this program again.
         let alone = dir_with(&["paperlike.exe"]);
         assert!(gui_beside(&alone.join("paperlike.exe")).is_err());
-        // Installed layout: the window is Paperlike.exe beside a differently named program.
-        let installed = dir_with(&["Paperlike.exe", "paperlike-cli.exe"]);
-        let gui = gui_beside(&installed.join("paperlike-cli.exe")).unwrap();
-        assert!(gui.to_string_lossy().ends_with("Paperlike.exe"));
+        // Installed layout: this is cli\paperlike.exe, the window is Paperlike.exe one folder up.
+        let installed = dir_with(&["Paperlike.exe"]);
+        std::fs::create_dir_all(installed.join("cli")).unwrap();
+        std::fs::write(installed.join("cli").join("paperlike.exe"), b"").unwrap();
+        let gui = gui_beside(&installed.join("cli").join("paperlike.exe")).unwrap();
+        assert_eq!(gui, installed.join("Paperlike.exe"));
         for d in [dir, alone, installed] {
             let _ = std::fs::remove_dir_all(d);
         }

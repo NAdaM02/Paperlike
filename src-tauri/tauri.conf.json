@@ -39,7 +39,7 @@
     "active": true,
     "targets": "nsis",
     "resources": {
-      "resources/paperlike.exe": "paperlike.exe",
+      "resources/paperlike.exe": "cli/paperlike.exe",
       "resources/print": "print"
     },
     "icon": [

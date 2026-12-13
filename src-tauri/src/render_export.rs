@@ -547,6 +547,12 @@ fn stampable_pdfs(objects: &[note::CanvasObject]) -> Vec<String> {
     pdfs.iter().filter(|p| !pictures.contains(p.0)).map(|p| p.0.to_string()).collect()
 }
 
+/// The app folder, when `dir` is the `cli` folder the Windows installer puts the command line
+/// program in.
+pub(crate) fn above_cli(dir: &Path) -> Option<&Path> {
+    dir.parent().filter(|_| dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("cli")))
+}
+
 fn print_dist() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(p) = std::env::var("PAPERLIKE_PRINT_DIST") {
@@ -557,6 +563,7 @@ fn print_dist() -> Option<PathBuf> {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("print"));
             candidates.push(dir.join("resources").join("print"));
+            candidates.extend(above_cli(dir).map(|app| app.join("print")));
             // macOS: the exe is in Paperlike.app/Contents/MacOS and bundled resources in Contents/Resources
             // (tauri.macos.conf.json lists the folder, so it keeps its resources/print path).
             #[cfg(target_os = "macos")]

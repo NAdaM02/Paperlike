@@ -29,3 +29,15 @@ if (!checked || bad.length) {
   process.exit(1);
 }
 console.log(`embedded assets ok (${checked} files)`);
+
+// The bundled command line tool must be the console program. Its build output and the window's
+// differ only by case, so one can overwrite the other.
+const cli = join(import.meta.dirname, "..", "src-tauri", "resources", "paperlike.exe");
+const pe = existsSync(cli) ? readFileSync(cli) : Buffer.alloc(0);
+// The subsystem field of the PE header: 3 is console, 2 is windowed.
+const subsystem = pe.length > 0x40 ? pe.readUInt16LE(pe.readUInt32LE(0x3c) + 0x5c) : 0;
+if (subsystem !== 3) {
+  console.error(`${cli} is not the command line program (PE subsystem ${subsystem}).`);
+  process.exit(1);
+}
+console.log("command line tool ok");
