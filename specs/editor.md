@@ -286,10 +286,10 @@ inserts a fold.
   within 8°).
   A selected stroke or shape shows its real bounds and a grip above them; drag the
   ink or the grip to move it. A marquee shows that same frame on every hit, and
-  dragging one selected drawing moves the whole selection. Zoomed in, the frame, the
-  grip and the resize notch keep their screen size; a frame is at least 12 px, centred
-  on a dot, and on a selection under about 28 screen px the notch sits just off the
-  corner instead of on it. Drawings are placed to a fraction of a note pixel (the
+  dragging one selected drawing moves the whole selection. Zoomed in, the frame and
+  the resize notch keep their screen size (the move grip does not: it zooms with the
+  drawing); a frame is at least 12 px, centred on a dot, and on a selection under about
+  28 screen px the notch sits just off the corner instead of on it. Drawings are placed to a fraction of a note pixel (the
   fraction is applied inside the SVG, since `left`/`top` round to whole note pixels
   before the zoom), so a small object moves smoothly at any zoom.
   **Hold the right mouse button** in Pen, Marker, or a shape tool (rectangle,

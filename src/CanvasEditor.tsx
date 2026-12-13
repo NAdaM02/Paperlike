@@ -5229,15 +5229,18 @@ export function CanvasEditor({
               maxY = Math.max(maxY, b.y + b.h);
             }
             if (!Number.isFinite(minX)) return null;
-            // Centred over the selection, sized in screen pixels (--zk).
+            // Sized in note pixels, so it zooms with the selection. Placed by transform, which
+            // moves smoothly when zoomed in (left/top snap to whole note pixels).
+            const w = Math.max(36, maxX - minX);
+            const bar = Math.max(48, Math.min(160, w / 3));
             return (
               <div
-                className="sel-move zk"
+                className="sel-move"
                 style={{
                   left: 0,
                   top: 0,
-                  width: `clamp(48px * var(--zk, 1), ${(maxX - minX) / 3}px, 160px * var(--zk, 1))`,
-                  transform: `translate(${(minX + maxX) / 2}px, ${minY}px) translate(-50%, calc(-18px * var(--zk, 1)))`,
+                  width: bar,
+                  transform: `translate(${minX + (w - bar) / 2}px, ${minY - 18}px)`,
                 }}
                 onPointerDown={(e) => startMove(e, selected[0])}
               />
@@ -6492,13 +6495,13 @@ function DrawingView({
             }}
           />
           <div
-            className="draw-grip zk"
+            className="draw-grip"
             title="Move"
             style={{
               left: 0,
               top: 0,
-              transform: `translate(calc(${fx + pad + inkW / 2}px - max(${inkW}px, 36px * var(--zk, 1)) / 2), calc(${fy + pad + inkH / 2}px - max(${inkH}px, 12px * var(--zk, 1)) / 2 - 16px * var(--zk, 1)))`,
-              width: `max(${inkW}px, 36px * var(--zk, 1))`,
+              transform: `translate(${fx + pad}px, ${fy + pad - 16}px)`,
+              width: Math.max(inkW, 36),
             }}
             onPointerDown={(e) => {
               e.stopPropagation();

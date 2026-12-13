@@ -2555,7 +2555,8 @@ math-field::part(placeholder) { color: var(--ink-3); }
   z-index: 6;
 }
 /* Selection chrome on drawings keeps its screen size when zoomed in: --zk is 1 / zoom (never
-   above 1), set on these elements only (CanvasEditor paintZoomVars). */
+   above 1), set on these elements only (CanvasEditor paintZoomVars). The move bars (.draw-grip,
+   .sel-move) are left out on purpose: they stay in note pixels and zoom with the drawing. */
 .draw-obj .ink-frame {
   position: absolute;
   /* An inset ring, not a border: borders under 1px are drawn 1px wide, which the zoom then enlarges. */
@@ -2565,10 +2566,10 @@ math-field::part(placeholder) { color: var(--ink-3); }
 }
 .draw-grip {
   position: absolute;
-  height: calc(12px * var(--zk, 1));
-  border-radius: calc(6px * var(--zk, 1));
+  height: 12px;
+  border-radius: 6px;
   background: color-mix(in srgb, var(--accent) 22%, transparent);
-  box-shadow: inset 0 0 0 calc(1px * var(--zk, 1)) color-mix(in srgb, var(--accent) 45%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
   cursor: grab;
   pointer-events: auto;
 }
@@ -2578,10 +2579,10 @@ math-field::part(placeholder) { color: var(--ink-3); }
 .canvas-world.multi .fold-bar { display: none; }
 .sel-move {
   position: absolute;
-  height: calc(12px * var(--zk, 1));
-  border-radius: calc(6px * var(--zk, 1));
+  height: 12px;
+  border-radius: 6px;
   background: color-mix(in srgb, var(--accent) 22%, transparent);
-  box-shadow: inset 0 0 0 calc(1px * var(--zk, 1)) color-mix(in srgb, var(--accent) 45%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
   cursor: grab;
   z-index: 100000;
 }
