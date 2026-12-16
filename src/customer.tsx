@@ -318,7 +318,7 @@ export function SettingsDialog({
                     onBlur={(e) => setLanguages(e.target.value)}
                   />
                 </label>
-                <p className="settings-hint">These are sent to your Google notebook with each Study question. Notes are sent only when you press Add notes.</p>
+                <p className="settings-hint">These are sent to your Google notebook with each Study question. Notes are sent only when you press Add note or Add course.</p>
                 {moodleSaved ? (
                   <>
                     <button

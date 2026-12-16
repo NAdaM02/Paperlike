@@ -312,12 +312,14 @@ Files in a notebook folder that are neither `*.note` nor `.notebook_data` are
   },
   "sort": "name",                                 // optional; note-list order — see §2.3
   "gemini_notebook_url": "https://notebook.google.com/notebook/<id>", // optional; the course's Gemini Notebook, no query (no account slot)
-  "gemini_view": { "tab": "studio", "source": "Week 5.pdf" }          // optional; where the pane was in it: tab (sources | chat | studio) and the open source's title
+  "gemini_view": { "tab": "studio", "source": "Week 5.pdf" },         // optional; where the pane was in it: tab (sources | chat | studio) and the open source's title
+  "gemini_title": "Mechanics WS26"                                    // optional; that Gemini notebook's own title, for menus and confirmations
 }
 ```
 
-`gemini_notebook_url` and `gemini_view` are kept up to date while the Study pane is open (after the same
-page has stayed for three checks, about 10 s) and by **Link**; they hold no account name or email, because the
+`gemini_notebook_url` is written only by **Link** and removed (with the other two) by **Unlink**.
+`gemini_view` and `gemini_title` are kept up to date while the Study pane shows the linked notebook (after the
+same page has stayed for three checks, about 10 s). None of them hold an account name or email, because the
 file is synced. Older files without them load unchanged.
 
 The notebook's **name is the folder name**. "Change name" on Home renames the

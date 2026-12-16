@@ -19,6 +19,7 @@ export type HomeTile = {
   gaps?: number[] | null;
   /** Notebooks: the Gemini notebook linked to it. */
   gemini_url?: string | null;
+  gemini_title?: string | null;
 };
 
 /** A note changed recently, by file time (ms since 1970). */
@@ -602,14 +603,24 @@ export const api = {
   gnbReply: () => invoke<{ count: number; busy: boolean; done: boolean }>("gnb_reply"),
   gnbLastAnswer: () => invoke<string>("gnb_last_answer"),
   /** Saves the open Gemini Notebook onto the Paperlike notebook that holds this note. */
-  gnbRemember: (notePath: string, also?: boolean) => invoke<{ url: string; title?: string | null }>("gnb_remember", { notePath, also }),
-  gnbLinked: (notePath: string) => invoke<{ url?: string | null }>("gnb_linked", { notePath }),
+  gnbRemember: (notePath: string, also?: boolean) => invoke<{ url: string; title?: string | null; twin: boolean }>("gnb_remember", { notePath, also }),
+  /** Forgets the Gemini notebook of a notebook folder (and of its twin with `also`). Google is not touched. */
+  gnbUnlink: (notebook: string, also?: boolean) => invoke<{ unlinked: string[]; url?: string | null }>("gnb_unlink", { notebook, also }),
+  /** What Tidy would remove: sources of notes that are gone, and extra copies of duplicated titles. */
+  gnbTidyScan: (notePath: string) =>
+    invoke<{ orphans: string[]; duplicates: { name: string; extra: number }[]; total?: number | null }>("gnb_tidy_scan", { notePath }),
+  /** Removes those sources, then (with `dedupe`) the older copies of duplicated titles. */
+  gnbTidy: (names: string[], dedupe: boolean) => invoke<{ removed: number; cancelled: boolean }>("gnb_tidy", { names, dedupe }),
+  /** Removes every source from the open Gemini notebook. */
+  gnbClearSources: () => invoke<{ removed: number; cancelled: boolean }>("gnb_clear_sources"),
+  gnbLinked: (notePath: string) => invoke<{ url?: string | null; title?: string | null; notebook?: string }>("gnb_linked", { notePath }),
   gnbOpenLinked: (notePath: string, account?: string | null) => invoke<void>("gnb_open_linked", { notePath, account }),
   gnbGotoList: (account: string) => invoke<void>("gnb_goto_list", { account }),
   gnbSetAccount: (account: string) => invoke<void>("gnb_set_account", { account }),
   gnbAccount: () => invoke<string | null>("gnb_account"),
   gnbSync: (notePath: string) => invoke<boolean>("gnb_sync", { notePath }),
   gnbLog: (line: string) => invoke<string>("gnb_log", { line }),
+  /** `notePath` may also be a notebook folder. */
   gnbSibling: (notePath: string) => invoke<{ name: string; path: string; linked: boolean } | null>("gnb_sibling", { notePath }),
   /** Starts an Audio Overview. `focus` is the short line in the customize box, not a script. */
   gnbListen: (focus: string) => invoke<void>("gnb_listen", { focus }),
@@ -624,7 +635,6 @@ export const api = {
       groups: { kind: string; index: number; label: string; items?: { label: string; checked: boolean; k: number }[]; value?: string }[];
     }>("gnb_audio_options"),
   gnbAudioSet: (kind: string, index: number, k: number) => invoke<void>("gnb_audio_set", { kind, index, k }),
-  gnbAudioChoose: (index: number, k: number) => invoke<void>("gnb_audio_choose", { index, k }),
   gnbAudioMenu: (index: number) => invoke<{ k: number; label: string }[]>("gnb_audio_menu", { index }),
   gnbAudioPick: (k: number) => invoke<void>("gnb_audio_pick", { k }),
   gnbAudioGenerate: (focus: string) => invoke<void>("gnb_audio_generate", { focus }),

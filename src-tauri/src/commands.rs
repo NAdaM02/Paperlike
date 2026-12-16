@@ -73,6 +73,9 @@ pub struct HomeTile {
     /// Notebooks: the Gemini notebook linked to it, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_url: Option<String>,
+    /// Notebooks: that Gemini notebook's title, when it was saved with the link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_title: Option<String>,
 }
 
 #[tauri::command]
@@ -92,12 +95,12 @@ fn item_to_tile(it: &HomeItem) -> HomeTile {
         HomeItem::Notebook { path } => {
             let p = Path::new(path);
             let missing = !notebook::is_notebook(p);
-            let (description, cover, gemini_url) = if !missing {
+            let (description, cover, gemini_url, gemini_title) = if !missing {
                 notebook::load_notebook_data(p)
-                    .map(|d| (d.description, d.cover.map(|c| c.png_base64), d.gemini_notebook_url))
-                    .unwrap_or((None, None, None))
+                    .map(|d| (d.description, d.cover.map(|c| c.png_base64), d.gemini_notebook_url, d.gemini_title))
+                    .unwrap_or((None, None, None, None))
             } else {
-                (None, None, None)
+                (None, None, None, None)
             };
             HomeTile {
                 kind: "notebook".into(),
@@ -117,6 +120,7 @@ fn item_to_tile(it: &HomeItem) -> HomeTile {
                 pair: None,
                 gaps: None,
                 gemini_url,
+                gemini_title,
             }
         }
         HomeItem::Note { path } => {
@@ -139,6 +143,7 @@ fn item_to_tile(it: &HomeItem) -> HomeTile {
                 pair: None,
                 gaps: None,
                 gemini_url: None,
+                gemini_title: None,
             }
         }
         HomeItem::Group { name, items, id, zone, collapsed, pair, gaps } => HomeTile {
@@ -156,6 +161,7 @@ fn item_to_tile(it: &HomeItem) -> HomeTile {
             pair: pair.clone(),
             gaps: gaps.clone(),
             gemini_url: None,
+            gemini_title: None,
         },
     }
 }
@@ -2022,7 +2028,7 @@ fn load_saved_note(path: &Path) -> Result<NoteFile, String> {
     })
 }
 
-fn note_title(path: &Path) -> String {
+pub(crate) fn note_title(path: &Path) -> String {
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     match naming::display_title(&stem) {
         title if title.is_empty() => "Untitled note".into(),

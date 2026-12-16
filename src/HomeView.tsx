@@ -9,6 +9,7 @@ import * as edit from "./homeEdit";
 import type { DropTarget, HomeItemJson } from "./homeEdit";
 import { QuickAskField, QuickSeed } from "./QuickAsk";
 import { openStudyMenu } from "./StudyMenu";
+import { LINK_CHANGED, UnlinkDialog } from "./GnbUnlink";
 import { messages } from "./copy/messages";
 import { TrialMeter } from "./customer";
 import {
@@ -65,12 +66,17 @@ type Props = {
   /** Days left in the trial, shown beside the name. */
   trialDays?: number | null;
   onOpenLicense?: () => void;
+  /** The Moodle button in the top bar, and whether it is shown (Settings → Moodle). */
+  moodleOnHome?: boolean;
+  onOpenMoodle?: () => void;
   /** Open this notebook's Moodle course in a floating window. */
   onOpenCourseMoodle?: (path: string, name: string) => void;
   /** Opens the notebook with its export dialog up, for every note in it. */
   onExportNotebook?: (path: string) => void;
   /** Bumped by the app when Home changed outside this view (study setup, new notes). */
   reloadKey?: number;
+  /** The Gemini Notebook (Study) pane is open: linked notebooks show their link mark. */
+  studyOpen?: boolean;
 };
 
 type DetectRow = DetectedItem & { checked: boolean };
@@ -93,8 +99,11 @@ export function HomeView({
   trialDays = null,
   onOpenLicense,
   onOpenCourseMoodle,
+  moodleOnHome = false,
+  onOpenMoodle,
   onExportNotebook,
   reloadKey = 0,
+  studyOpen = false,
 }: Props) {
   const [tiles, setTiles] = useState<HomeTile[]>([]);
   const [detect, setDetect] = useState<DetectState>(null);
@@ -102,6 +111,7 @@ export function HomeView({
   const [ctx, setCtx] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState>(null);
   const [prompt, setPrompt] = useState<PromptState>(null);
+  const [unlink, setUnlink] = useState<{ path: string; name: string; title?: string | null } | null>(null);
   const [recent, setRecent] = useState<Record<string, RecentNote[]>>({});
   const [addMenu, setAddMenu] = useState<{ x: number; y: number } | null>(null);
   const shellRef = useRef<HTMLDivElement>(null);
@@ -118,6 +128,13 @@ export function HomeView({
   useEffect(() => {
     refresh();
   }, [refresh, reloadKey]);
+
+  // A Link or Unlink in the Study pane changes the tiles' right-click menus.
+  useEffect(() => {
+    const on = () => void refresh();
+    window.addEventListener(LINK_CHANGED, on);
+    return () => window.removeEventListener(LINK_CHANGED, on);
+  }, [refresh]);
 
   // Recent notes for the notebooks on Home, after the first paint, so Home never waits on the disk.
   useEffect(() => {
@@ -395,11 +412,20 @@ export function HomeView({
     }
     if (tile.kind === "notebook" && !tile.missing && tile.gemini_url) {
       const url = tile.gemini_url;
-      items.push({
-        label: "Open Gemini Notebook",
-        icon: <IcLink size={14} />,
-        onClick: () => void openGemini(url),
-      });
+      items.push(
+        {
+          label: tile.gemini_title ? `Open “${tile.gemini_title}”` : "Open Gemini Notebook",
+          title: "Open the linked Gemini notebook in the Study pane",
+          icon: <IcLink size={14} />,
+          onClick: () => void openGemini(url),
+        },
+        {
+          label: "Unlink Gemini Notebook",
+          title: "Forget the linked Gemini notebook. Nothing in Google changes.",
+          icon: <IcLink size={14} />,
+          onClick: () => setUnlink({ path: tile.path, name: tile.name, title: tile.gemini_title }),
+        },
+      );
     }
     if (tile.kind === "notebook" && !tile.missing) {
       items.push(
@@ -593,6 +619,19 @@ export function HomeView({
           >
             <IcAsk size={15} /> <span className="tb-label">Study</span>
           </button>
+          {moodleOnHome && onOpenMoodle && (
+            <button
+              className="btn outline"
+              data-tour="home-moodle"
+              disabled={expired}
+              title={expired ? messages.premiumOff : "Open TUM Moodle in a window"}
+              onClick={() => {
+                if (!expired) onOpenMoodle();
+              }}
+            >
+              Moodle
+            </button>
+          )}
           <button className="btn icon" data-tour="home-settings" title="Settings" aria-label="Settings" onClick={onOpenSettings}>
             <IcSettings size={16} />
           </button>
@@ -609,6 +648,7 @@ export function HomeView({
             tiles={tiles}
             tileSize={HOME_TILE_MAX}
             recent={recent}
+            showGeminiLinks={!!studyOpen}
             locked={expired}
             onOpen={openTile}
             onOpenNote={(notebook, note) => (notebook ? onOpenNote?.(notebook, note) : onOpenStandalone(note))}
@@ -774,6 +814,18 @@ export function HomeView({
       {ctx && <ContextMenu x={ctx.x} y={ctx.y} items={ctx.items} onClose={() => setCtx(null)} />}
       <ConfirmDialog state={confirm} onClose={() => setConfirm(null)} />
       <PromptDialog state={prompt} onClose={() => setPrompt(null)} />
+      {unlink && (
+        <UnlinkDialog
+          notebook={unlink.path}
+          name={unlink.name}
+          title={unlink.title}
+          onClose={() => setUnlink(null)}
+          onDone={(msg) => {
+            onToast(msg);
+            void refresh();
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -127,8 +127,9 @@ tested), data changes in `HomeView.tsx`.
 - **Touch**: holding a tile shows its recent notes and a "⋯" chip for the menu; holding a
   group's name opens its menu, whose **Move to the left / middle / right** also serves
   the keyboard.
-- **Right click** (notebooks): **Open Gemini Notebook** (only when one is linked: opens the
-  Study pane on it, as the account used last), Rename (renames the folder), Change cover,
+- **Right click** (notebooks): **Open “*Gemini notebook title*”** and **Unlink Gemini Notebook**
+  (only when one is linked; Open opens the Study pane on it, as the account used last; Unlink
+  asks first, see §9), Rename (renames the folder), Change cover,
   Open Moodle for this course, Export…, Change description, ──, Remove from Home (only
   `home.json`, never the disk). Standalone notes: Rename / ── / Remove from Home.
 - **Right click** (group name or planet): Rename group, Fold away / Open, Pair with…,
@@ -292,7 +293,7 @@ come from the example setup's artwork; confirm the rights before a customer buil
 
 In a notebook, a **Moodle** button sits beside Ask when Settings → Study has the course browser on (`moodle_enabled`). If that value is missing from settings, the button also shows when the notebook path contains a `Lectures` folder or `localStorage` `paperlike-moodle` is `1`.
 
-The pane docks on the right, about 46% of the notebook. Sign in inside the pane, including two-factor prompts on `tum.de` and `aai.dfn.de`. Other links open in the system browser. A saved course opens directly; otherwise a confident name match (notebook "Mechanics 1" with "Engineering Mechanics I – Statics") opens and is stored on the notebook. The current week section is expanded. Nothing is saved next to the notes: a downloaded PDF or picture goes into the app's media store (`%LOCALAPPDATA%\Paperlike\cache\media`, by content key) and the note embeds it when it is added. **Add to note** (on a file page, or by dragging a file onto the note) places it on the canvas at once. A normal download shows "Downloaded … · Add to note" and joins **Recent downloads** (history button in the pane's bar): downloads from the last 14 days not yet added, newest first.
+Home's top bar has a **Moodle** button (shown unless Settings turns Moodle off) that opens the Moodle window with no notebook: browsing, downloads and Save to Downloads work, but no course is linked to a notebook from there. The pane docks on the right, about 46% of the notebook. Sign in inside the pane, including two-factor prompts on `tum.de` and `aai.dfn.de`. Other links open in the system browser. A saved course opens directly; otherwise a confident name match (notebook "Mechanics 1" with "Engineering Mechanics I – Statics") opens and is stored on the notebook. The current week section is expanded and scrolled to, the first time the course page opens. Coming back to the course page (from a submenu or a file, by Back or the breadcrumb) keeps the place it was last left at (kept per page, always, until you leave it at another place); the week is not scrolled to again. Nothing is saved next to the notes: a downloaded PDF or picture goes into the app's media store (`%LOCALAPPDATA%\Paperlike\cache\media`, by content key) and the note embeds it when it is added. **Add to note** (on a file page, or by dragging a file onto the note) places it on the canvas at once. A normal download shows "Downloaded … · Add to note" and joins **Recent downloads** (history button in the pane's bar): downloads from the last 14 days not yet added, newest first.
 
 ## 7. Analyze (screen area)
 
@@ -372,7 +373,7 @@ framed without leaving the overlay. Cards and outlines are hidden while selectin
 
 Study → Gemini Notebook opens a pane on `notebook.google.com` (the same Google
 sign-in as the other chat panes). A row above the page sends the open note
-(**Add notes**), every note in that Paperlike notebook up to 50 (**Add course**),
+(**Add note**), every note in that Paperlike notebook up to 50 (**Add course**),
 or a course question (**Explain**, **Method**, **Practice**). **To note** puts the
 last answer on the page. **Save method** appends it to a Methods note. **Listen**
 reads the Audio Overview options the page is showing and starts one; when it
@@ -385,24 +386,52 @@ another note is on screen. Cancel on the activity row is what forgets it. If
 that note was deleted, the row adds the audio to the note that is open instead. **Show source**
 opens the PDF named by the last citation, in the open note. **Cards** asks for
 eight cards and opens them in the quiz desk. **Link** stores the open Gemini
-notebook on this Paperlike notebook and reopens it next time.
+notebook (and its title) on this Paperlike notebook and reopens it next time. While the Study pane is
+open, a linked notebook's tile on Home has a small link mark in its cover's corner.
+
+**Unlink** (More, a right-click on the course chip, or the notebook's tile on Home) forgets the
+Gemini notebook for this course after a short confirmation ("Unlink *EM 1*? “*Mechanics WS26*”
+stays in Google with its sources."). When the twin (Lectures/Exercises) uses the same Gemini
+notebook, a box, ticked by default, unlinks it too. Nothing in Google changes and what was sent is
+still known, so linking it again sends nothing twice. The More menu shows **Link** while the
+course is not linked, **Unlink** while it is, and **Link this one instead** beside Unlink when the
+pane shows another Gemini notebook than the linked one; then the chip is outlined and reads
+"*course* · other notebook" (a click goes back). Linking the twin along never replaces a twin's
+link to another Gemini notebook: it keeps that one and the line says so.
+
+**Tidy sources** (More) lists two kinds of sources, and removes them after you confirm:
+- **Duplicates**: a title that is in the Gemini notebook more than once (any source). The newest
+  copy stays and the older ones go. Which copy is older comes from the list's own **Recent** sort:
+  Tidy switches the list to it for the moment and then puts back the sort you had.
+- **Notes that are gone**: sources sent from notes of this course (and its twin) that no longer
+  exist under that name, because they were deleted or renamed. Sources added in Google or from
+  Moodle are never in this part.
+
+**Clear all sources…** (More) removes every source from the Gemini notebook in the pane, one by one,
+after a confirmation that names the notebook. It also removes sources added in Google or from Moodle.
+What was sent is forgotten, so Add note and Add course send everything again. Both Tidy and Clear show
+progress on the activity row, and **Cancel** stops after the source being removed.
+Replacing a changed note removes every older copy of its source, not just one.
 
 Beside "Gemini Notebook" in the pane's header sits the **course chip**: the linked course notebooks ("EM 1 + EM 1 –
 Exercise"); a click goes back to their Gemini notebook. Unlinked, it is a dashed "Link to
-*course*" that links the open Gemini notebook. The row below has, each with an icon: **Add notes, Add
+*course*" that links the open Gemini notebook. The row below has, each with an icon: **Add note, Add
 source** | **Explain, Method, Listen, To note** and a **More** menu (Add course, Practice,
-Show source, Cards, Save method, Link, the answer language).
+Show source, Cards, Save method, Tidy sources, Clear all sources…, Link or Unlink, the answer language).
+**Add note** sends the open note only.
 Link also offers "also *<the other notebook of the course>*" (Lectures and Exercises
 share a course name) so both use one Gemini notebook, and **Add course** then sends
-the notes of both. The pane keeps its own width, apart from Ask and Calendar.
+the notes of both. Add course includes the twin only while it is linked to the same Gemini
+notebook, and never links anything itself: an unlinked twin stays out. The pane keeps its own width, apart from Ask and Calendar.
 
-In the Moodle pane, each file on the course page has an **As source** pill beside **Add to note**, and a download's banner and each row of its Recent list have **Add as source** (**As source** in the list): it opens the Study pane if it is closed, waits for one of your Gemini notebooks, and sends that file; one that is already in the notebook is not sent again. **Add source** lists the PDFs downloaded in the Moodle pane in the last 14 days (`moodleLog.ts`), each with **Add** or "Added ✓" (its content is already in the notebook, from an earlier source or a lecture PDF in a note), and **Add all new**. A long send (Add course) goes note by note: the activity row shows "3 / 8 · Week 5", **Cancel** stops after the file it is on, and what was sent before a failure or a Cancel stays counted.
+In the Moodle pane, each file on the course page has an **As source** pill beside **Add to note**, and a download's banner and each row of its Recent list have **Save to Downloads** (**Save** in the list: a copy in your Downloads folder under the file's name, never overwriting, "Week 5 (2).pdf" when the name is taken; the banner stays so Add to note still works) and **Add as source** (**As source** in the list): it opens the Study pane if it is closed, waits for one of your Gemini notebooks, and sends that file; one that is already in the notebook is not sent again. Several **Add as source** presses (and Add source sends) go into one queue: files pressed while an upload runs wait and go up together as the next batch, shown as one activity row with "2 / 5 · name" and one **Cancel** (drops the waiting files and stops after the one being sent). **Add source** lists the PDFs downloaded in the Moodle pane in the last 14 days (`moodleLog.ts`), each with **Add** or "Added ✓" (its content is already in the notebook, from an earlier source or a lecture PDF in a note), and **Add all new**. A long send (Add course) goes note by note: the activity row shows "3 / 8 · Week 5", **Cancel** stops after the file it is on, and what was sent before a failure or a Cancel stays counted.
 
-**Remembering where you were.** The Gemini notebook and the tab and source open in it are
-saved on the Paperlike notebook (`.notebook_data`) automatically, not only by Link, and the
+**Remembering where you were.** The tab and source open in the linked Gemini notebook (and its
+title) are saved on the Paperlike notebook (`.notebook_data`) automatically. Only Link changes
+*which* notebook is linked: browsing another Gemini notebook in the pane never does. The
 pane goes back there when it opens, when you switch to a note of another course, and once
-after a Google sign-in. If the saved notebook belongs to another Google account a line says so
-and the link is kept. The Google account last used in the pane (its address, read from the
+after a Google sign-in. If the linked notebook can't be opened (deleted, or on another Google account) a line says so,
+suggests switching account or unlinking, and the link is kept. The Google account last used in the pane (its address, read from the
 page's account button) is remembered on this PC only, encrypted for this Windows user (`gemini_account.dpapi`, like the Moodle sign-in), never in a notebook. The Google sign-in itself stays in the pane's own browser profile. The pane starts on that account (`authuser=<address>`); if it still opens on another one, it goes back to that one (`authuser=<address>`, which stays right when the order
 of signed-in accounts changes).
 
@@ -412,6 +441,14 @@ its old source is deleted in the notebook first (a note counts as changed when i
 plan allows 50); a lecture PDF that is already there is never sent twice. Failures are
 logged (what failed and where, never page text) and the activity row's **Details** opens the
 log (`cache\gnb\log.txt`).
+
+**One step at a time.** Only one step drives the pane at once (sending, asking, Listen, a podcast
+check, going back to the linked notebook). Another one says "Gemini Notebook is busy *sending
+notes*. Wait, or press Cancel." The pane watcher and the podcast row just wait and try again. A
+send also stops if another notebook opens in Google's page meanwhile. **To note**, **Cards** and
+**Save method** read the answer with Google's own Copy button and then put back what you had on
+the clipboard (text, pictures, files). The pane is checked every 3 s, every 10 s after a minute
+without change, and rarely while the window is hidden.
 
 **Menus and dialogs over the panes.** The pages in the Ask, Calendar, Study and Moodle panes are native
 views, which draw over anything the app draws beneath them. While any popup, menu or dialog is open

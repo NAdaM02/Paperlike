@@ -271,7 +271,7 @@ These are **explicitly out of scope**. AI models and contributors must not add t
   The customer build may call the Paperlike server for activation and feedback.
   Two things the user starts themselves send note content to a service the user is signed
   in to: **Brief, Ask, Quick questions and Analyze** to Claude, ChatGPT or Gemini, and
-  **Study → Add notes** to their own Google Gemini Notebook (the note's PDF and Markdown,
+  **Study → Add note** to their own Google Gemini Notebook (the note's PDF and Markdown,
   lecture PDFs included); **Keep PDFs of my notes** writes into the user's own git
   repository. Nothing is sent without that button or switch, and the Paperlike server
   receives none of it.
@@ -387,7 +387,7 @@ before a release. Tick each line; anything that fails is a bug to fix first.
    PDFs for search") the note is found and the hit opens that PDF.
 7. **Sync github** (a throw-away repository): sync, edit on a second clone, sync both, pick a version on a
    real conflict; with "Keep PDFs of my notes" on, `_PDF/…` appears and is small.
-8. **Study.** Sign in to Google in the pane, link a notebook, Add notes, Explain, Listen; the audio chip plays.
+8. **Study.** Sign in to Google in the pane, link a notebook, Add note, Explain, Listen; the audio chip plays.
 9. **Updates.** With a newer build published, "update on exit" offers and installs it; Paperlike restarts
    on the new version and the notes are untouched.
 10. **Uninstall.** The program files go; `%APPDATA%\Paperlike` (settings, recovery, backups) stays.

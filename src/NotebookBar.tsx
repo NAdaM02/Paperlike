@@ -5,17 +5,19 @@ import { createPortal } from "react-dom";
 import { api, newId, TextObject } from "./api";
 import { markdownBlocks } from "./mdBlocks";
 import { askInBackground, defaultHost } from "./chat";
+import { sendSources } from "./gnbSource";
 import { selectedNoteArea } from "./canvasAnchor";
 import { watchGemini } from "./gnbWatch";
 import { track, update, finish, fail, activityExists } from "./activity";
 import { renderNoteArea } from "./noteRender";
 import { currentNoteSelection } from "./QuickAsk";
-import { openQuizNote, recordQuiz } from "./quizHistory";
+import { openQuizNote, recordQuiz, useOpenQuizNote } from "./quizHistory";
 import { audioTitles, followPodcast, forgetPodcast, rememberPodcast } from "./podcast";
 import { currentLanguage, languages, setCurrentLanguage, studyPrompt, StudyIntent } from "./prompts";
 import { courseCardsPrompt, parseCards, parseReview, QuizCard, QuizReport } from "./quiz";
 import { QuizDesk } from "./QuizDesk";
-import { Modal } from "./ui";
+import { ContextMenu, MenuItem, Modal } from "./ui";
+import { linkChanged, LINK_CHANGED, UnlinkDialog } from "./GnbUnlink";
 import { IcChevron, IcExplain, IcFolder, IcHeadphones, IcLink, IcPin, IcPlus, IcSolve } from "./icons";
 
 /** What Study asks about: the selected text, or the selected handwriting read out by the AI. */
@@ -116,7 +118,8 @@ export function NotebookBar({ onNote }: { onNote: (text: string) => void }) {
     if (mode) input.current?.focus();
   }, [mode]);
 
-  const note = openQuizNote();
+  // The hook re-renders bar when another note is opened; the getter alone would keep the old one.
+  const note = useOpenQuizNote();
   const failWith = (e: unknown) => {
     const msg = e instanceof Error ? e.message : String(e);
     // The log keeps the reason and where the pane was; Details opens it.
@@ -126,11 +129,13 @@ export function NotebookBar({ onNote }: { onNote: (text: string) => void }) {
   };
 
   const addNotes = async () => {
-    if (!note) return onNote("Open a saved note first.");
+    // Read at click time: the note that is open now, not the one from the last render.
+    const current = openQuizNote();
+    if (!current) return onNote("Open a saved note first.");
     setBusy(true);
-    track(ID, { kind: "ai", title: "Gemini Notebook · adding notes", cancel: () => void api.gnbCancel() });
+    track(ID, { kind: "ai", title: `Gemini Notebook · adding “${current.title}”`, cancel: () => void api.gnbCancel() });
     try {
-      const r = await api.gnbAddNotes([note.path]);
+      const r = await api.gnbAddNotes([current.path]);
       finish(ID, { detail: sentLine(r) });
       onNote(r.notice ?? sentLine(r));
     } catch (e) {
@@ -208,35 +213,72 @@ export function NotebookBar({ onNote }: { onNote: (text: string) => void }) {
     };
   }, []);
 
-  // Keep the saved Gemini notebook and position for this course in step with the pane, and go back to it.
-  useEffect(() => watchGemini(() => openQuizNote()?.path, (t) => alive.current && onNote(t)), []);
+  /** The Gemini notebook id the pane shows (null on the list, signed out or closed). */
+  const [paneId, setPaneId] = useState<string | null>(null);
+  // Keep the saved place in this course's Gemini notebook in step with the pane, go back to it, and
+  // report which notebook the pane shows (for the chip and the Link / Unlink items).
+  useEffect(
+    () =>
+      watchGemini(
+        () => openQuizNote()?.path,
+        (t) => alive.current && onNote(t),
+        (s) => alive.current && setPaneId(s?.open && !s.signedOut ? (s.id ?? null) : null),
+      ),
+    [],
+  );
 
   /** The other notebook of this course (Lectures and Exercises), offered when Link is pressed. */
   const [sibling, setSibling] = useState<{ name: string; path: string; linked: boolean } | null>(null);
   const [alsoSibling, setAlsoSibling] = useState(true);
-  /** Whether this course notebook has its Gemini notebook saved. */
-  const [linked, setLinked] = useState(false);
+  /** The Gemini notebook saved for this course notebook, if any. */
+  const [link, setLink] = useState<{ url: string; title?: string | null; notebook?: string } | null>(null);
+  const linked = !!link;
+  const linkedId = /\/notebook\/([\w-]+)/.exec(link?.url ?? "")?.[1] ?? null;
+  /** The pane shows a Gemini notebook other than the linked one. */
+  const elsewhere = linked && !!paneId && paneId !== linkedId;
   const [linkTick, setLinkTick] = useState(0);
+  useEffect(() => {
+    const on = () => setLinkTick((n) => n + 1);
+    window.addEventListener(LINK_CHANGED, on);
+    return () => window.removeEventListener(LINK_CHANGED, on);
+  }, []);
   useEffect(() => {
     let off = false;
     if (!note?.path) return;
     void api.gnbSibling(note.path).then((s) => !off && setSibling(s)).catch(() => {});
-    void api.gnbLinked(note.path).then((l) => !off && setLinked(!!l.url)).catch(() => {});
+    void api
+      .gnbLinked(note.path)
+      .then((l) => !off && setLink(l.url ? { url: l.url, title: l.title, notebook: l.notebook } : null))
+      .catch(() => {});
     return () => {
       off = true;
     };
   }, [note?.path, linkTick]);
 
-  const remember = async () => {
-    if (!note) return onNote("Open a saved note first.");
+  const [unlinking, setUnlinking] = useState(false);
+  const [chipMenu, setChipMenu] = useState<{ x: number; y: number } | null>(null);
+
+  /** Links the Gemini notebook in the pane; returns whether the twin was linked too. */
+  const remember = async (): Promise<boolean> => {
+    if (!note) {
+      onNote("Open a saved note first.");
+      return false;
+    }
     try {
       const r = await api.gnbRemember(note.path, !!sibling && alsoSibling);
-      if (sibling && alsoSibling) setSibling({ ...sibling, linked: true });
-      setLinkTick((n) => n + 1);
-      onNote(r.title ? `Linked “${r.title}”${sibling && alsoSibling ? ` and ${sibling.name}` : ""}.` : "Linked.");
+      linkChanged();
+      const name = r.title ? `“${r.title}”` : "it";
+      const twinNote = sibling && alsoSibling && !sibling.linked && !r.twin ? ` ${sibling.name} keeps its own link.` : "";
+      onNote(`Linked ${name}${r.twin && sibling ? ` for ${courseOf(note.path)} and ${sibling.name}` : ""}.${twinNote}`);
+      return r.twin;
     } catch (e) {
       failWith(e);
+      return false;
     }
+  };
+
+  const goLinked = () => {
+    if (note) void api.gnbOpenLinked(note.path).catch(failWith);
   };
 
   const notebookDir = (notePath: string) => notePath.replace(/[\\/][^\\/]+$/, "");
@@ -400,17 +442,17 @@ export function NotebookBar({ onNote }: { onNote: (text: string) => void }) {
   const addSources = async (items: MoodleFile[]) => {
     if (!items.length) return;
     setBusy(true);
-    track(ID, { kind: "ai", title: "Gemini Notebook · adding sources", cancel: () => void api.gnbCancel() });
+    // Queued with the other sources: the activity row shows the progress and its Cancel.
     try {
-      const r = await api.gnbAddMedia(items.map((f) => ({ key: f.key, name: f.name })));
-      finish(ID, { detail: sentLine(r) });
-      onNote(r.notice ?? sentLine(r));
-      const added = new Set(await api.gnbAdded(moodleDownloads().map((f) => f.key)).catch(() => [] as string[]));
-      setSources({ files: moodleDownloads(), added });
+      await sendSources(items.map((f) => ({ key: f.key, name: f.name })));
     } catch (e) {
       failWith(e);
     }
-    if (alive.current) setBusy(false);
+    if (alive.current) {
+      const added = new Set(await api.gnbAdded(moodleDownloads().map((f) => f.key)).catch(() => [] as string[]));
+      setSources({ files: moodleDownloads(), added });
+      setBusy(false);
+    }
   };
 
   const addCourse = async () => {
@@ -420,16 +462,10 @@ export function NotebookBar({ onNote }: { onNote: (text: string) => void }) {
     try {
       const nb = await api.openNotebook(notebookDir(note.path));
       const mine = [...nb.notes];
-      // Lectures and Exercises of one course go in together: when they are linked to this Gemini
-      // notebook, or when "also <the other notebook>" is ticked (which links them now).
-      if (sibling && (sibling.linked || alsoSibling)) {
-        if (!sibling.linked) {
-          await api.gnbRemember(note.path, true);
-          setSibling({ ...sibling, linked: true });
-          setLinkTick((n) => n + 1);
-        }
-        mine.push(...(await api.openNotebook(sibling.path)).notes);
-      }
+      // The twin (Lectures/Exercises) goes in only when it is linked to the same Gemini notebook
+      // right now. Add course never links anything: an unlinked twin stays out on purpose.
+      const twin = await api.gnbSibling(note.path).catch(() => null);
+      if (twin?.linked) mine.push(...(await api.openNotebook(twin.path)).notes);
       const notes = mine.sort((a, b) => (a.created < b.created ? 1 : -1));
       const cap = 50;
       const take = notes.slice(0, cap);
@@ -443,6 +479,63 @@ export function NotebookBar({ onNote }: { onNote: (text: string) => void }) {
     if (alive.current) setBusy(false);
   };
 
+  /** What Tidy found, waiting for the owner's OK before anything is removed from Google. */
+  const [tidyPlan, setTidyPlan] = useState<{ orphans: string[]; duplicates: { name: string; extra: number }[] } | null>(null);
+  /** Clear all sources, waiting for the owner's OK; with the title of the notebook it would empty. */
+  const [clearing, setClearing] = useState(false);
+  const [paneTitle, setPaneTitle] = useState<string | null>(null);
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+  const scanTidy = async () => {
+    if (!note) return onNote("Open a saved note first.");
+    if (!paneId) return onNote("Open the course's Gemini notebook in the pane first.");
+    setBusy(true);
+    try {
+      const r = await api.gnbTidyScan(note.path);
+      if (r.orphans.length || r.duplicates.length) setTidyPlan({ orphans: r.orphans, duplicates: r.duplicates });
+      else onNote("Nothing to tidy: no duplicates, and every source sent from these notes still has its note.");
+    } catch (e) {
+      failWith(e);
+    }
+    if (alive.current) setBusy(false);
+  };
+
+  const runTidy = async (plan: { orphans: string[]; duplicates: unknown[] }) => {
+    setTidyPlan(null);
+    setBusy(true);
+    track(ID, { kind: "ai", title: "Gemini Notebook · tidying sources", cancel: () => void api.gnbCancel() });
+    try {
+      const r = await api.gnbTidy(plan.orphans, plan.duplicates.length > 0);
+      const line = `${r.cancelled ? "Stopped. " : ""}Removed ${plural(r.removed, "source")}.`;
+      finish(ID, { detail: line });
+      onNote(line);
+    } catch (e) {
+      failWith(e);
+    }
+    if (alive.current) setBusy(false);
+  };
+
+  const askClear = async () => {
+    if (!paneId) return onNote("Open the Gemini notebook in the pane first.");
+    const s = await api.gnbState().catch(() => null);
+    setPaneTitle(s?.title ?? null);
+    setClearing(true);
+  };
+
+  const runClear = async () => {
+    setClearing(false);
+    setBusy(true);
+    track(ID, { kind: "ai", title: "Gemini Notebook · removing all sources", cancel: () => void api.gnbCancel() });
+    try {
+      const r = await api.gnbClearSources();
+      const line = `${r.cancelled ? "Stopped. " : ""}Removed ${plural(r.removed, "source")}.`;
+      finish(ID, { detail: line });
+      onNote(line);
+    } catch (e) {
+      failWith(e);
+    }
+    if (alive.current) setBusy(false);
+  };
   const waitAnswer = async (before: number) => {
     const end = Date.now() + 240_000;
     for (;;) {
@@ -542,30 +635,56 @@ export function NotebookBar({ onNote }: { onNote: (text: string) => void }) {
   // The chip sits in the pane's header, beside "Gemini Notebook".
   const [slot, setSlot] = useState<HTMLElement | null>(null);
   useEffect(() => setSlot(document.getElementById("nb-link-slot")), []);
+  const linkedName = link?.title ? `“${link.title}”` : "its Gemini notebook";
   const chip =
     note && course ? (
         <button
-          className={`nb-link${linked ? " is-linked" : ""}`}
+          className={`nb-link${linked ? " is-linked" : ""}${elsewhere ? " is-elsewhere" : ""}`}
           type="button"
           onPointerDown={(e) => e.stopPropagation()}
           disabled={busy}
           title={
-            linked
-              ? `Linked: ${courses}. Click to go back to its Gemini notebook.`
-              : "Not linked yet. Open the right Gemini notebook, then click to link it to this course."
+            elsewhere
+              ? `Linked: ${courses} → ${linkedName}. The pane shows another notebook; click to go back. Right-click for more.`
+              : linked
+                ? `Linked: ${courses} → ${linkedName}. Click to go back to it. Right-click for more.`
+                : "Not linked yet. Open the right Gemini notebook, then click to link it to this course."
           }
-          onClick={() => (linked ? void api.gnbOpenLinked(note.path).catch(failWith) : void remember())}
+          onClick={() => (linked ? goLinked() : void remember())}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            if (linked) setChipMenu({ x: e.clientX, y: e.clientY });
+          }}
         >
           <IcLink size={14} />
-          <span className="nb-link-name">{linked ? courses : `Link to ${course}`}</span>
+          <span className="nb-link-name">{linked ? (elsewhere ? `${courses} · other notebook` : courses) : `Link to ${course}`}</span>
         </button>
     ) : null;
+
+  const chipItems: MenuItem[] = [
+    { label: link?.title ? `Go to “${link.title}”` : "Go to the linked notebook", icon: <IcLink size={14} />, onClick: goLinked },
+    ...(elsewhere
+      ? [{ label: "Link this one instead", title: "Link the Gemini notebook the pane shows to this course", onClick: () => void remember() }]
+      : []),
+    "sep",
+    { label: "Unlink", title: "Forget the linked Gemini notebook. Nothing in Google changes.", onClick: () => setUnlinking(true) },
+  ];
 
   return (
     <div className="nb-bar">
       {chip && slot && createPortal(chip, slot)}
-      <button className="btn" type="button" disabled={busy || !note} title="Send this note as a PDF to your Google notebook (the lecture pages on it are in it)" onClick={() => void addNotes()}>
-        <IcPlus size={14} /> Add notes
+      {chipMenu && <ContextMenu x={chipMenu.x} y={chipMenu.y} items={chipItems} onClose={() => setChipMenu(null)} />}
+      {unlinking && note && (
+        <UnlinkDialog
+          notebook={link?.notebook ?? notebookDir(note.path)}
+          name={course ?? ""}
+          title={link?.title}
+          onClose={() => setUnlinking(false)}
+          onDone={(msg) => onNote(msg)}
+        />
+      )}
+      <button className="btn" type="button" disabled={busy || !note} title={note ? `Send “${note.title}” as a PDF to your Google notebook (the lecture pages on it are in it)` : "Open a saved note first"} onClick={() => void addNotes()}>
+        <IcPlus size={14} /> Add note
       </button>
       <button className="btn" type="button" disabled={busy} title="Send a PDF you downloaded from Moodle" onClick={() => void openSources()}>
         <IcFolder size={14} /> Add source
@@ -599,7 +718,7 @@ export function NotebookBar({ onNote }: { onNote: (text: string) => void }) {
               }
             }}
           >
-            <button role="menuitem" type="button" disabled={busy || !note} title="Send every note in this notebook, newest first, up to 50" onClick={() => { setMore(false); void addCourse(); }}>
+            <button role="menuitem" type="button" disabled={busy || !note} title="Send every note in this notebook (and in its Lectures/Exercises twin, when that is linked to the same Gemini notebook), newest first, up to 50" onClick={() => { setMore(false); void addCourse(); }}>
               Add course
             </button>
             <button role="menuitem" type="button" disabled={busy} title="A similar problem to solve by hand" onClick={() => { setMore(false); void ask("practice"); }}>
@@ -614,10 +733,29 @@ export function NotebookBar({ onNote }: { onNote: (text: string) => void }) {
             <button role="menuitem" type="button" disabled={busy || !note} title="Append the last answer to a Methods note in this notebook" onClick={() => { setMore(false); void saveMethod(); }}>
               Save method
             </button>
-            <button role="menuitem" type="button" disabled={busy || !note} title="Remember the Gemini notebook that is open, for this course" onClick={() => { setMore(false); void remember(); }}>
-              Link
+            <button role="menuitem" type="button" disabled={busy || !note} title="Remove older copies of duplicated sources, and sources whose notes were deleted or renamed (you see the list first)" onClick={() => { setMore(false); void scanTidy(); }}>
+              Tidy sources
             </button>
-            {sibling && !sibling.linked && (
+            <button role="menuitem" type="button" disabled={busy} title="Remove every source from the Gemini notebook in the pane (you confirm first)" onClick={() => { setMore(false); void askClear(); }}>
+              Clear all sources…
+            </button>
+            {(!linked || elsewhere) && (
+              <button
+                role="menuitem"
+                type="button"
+                disabled={busy || !note || !paneId}
+                title={paneId ? "Remember the Gemini notebook that is open, for this course" : "Open one of your Gemini notebooks in the pane first"}
+                onClick={() => { setMore(false); void remember(); }}
+              >
+                {elsewhere ? "Link this one instead" : "Link"}
+              </button>
+            )}
+            {linked && (
+              <button role="menuitem" type="button" disabled={busy} title="Forget the linked Gemini notebook. Nothing in Google changes." onClick={() => { setMore(false); setUnlinking(true); }}>
+                Unlink
+              </button>
+            )}
+            {(!linked || elsewhere) && sibling && !sibling.linked && (
               <label className="nb-also" title="Also link the other notebook of this course to the same Gemini notebook">
                 <input type="checkbox" checked={alsoSibling} onChange={(e) => setAlsoSibling(e.target.checked)} /> also {sibling.name}
               </label>
@@ -730,6 +868,72 @@ export function NotebookBar({ onNote }: { onNote: (text: string) => void }) {
             Cancel
           </button>
         </div>
+      )}
+      {tidyPlan && (
+        <Modal
+          title={`Remove ${plural(tidyPlan.orphans.length + tidyPlan.duplicates.reduce((n, d) => n + d.extra, 0), "source")} from Google?`}
+          onClose={() => setTidyPlan(null)}
+          actions={
+            <>
+              <button className="btn outline" type="button" onClick={() => setTidyPlan(null)}>
+                Cancel
+              </button>
+              <button className="btn danger-fill" type="button" onClick={() => void runTidy(tidyPlan)}>
+                Remove
+              </button>
+            </>
+          }
+        >
+          {tidyPlan.duplicates.length > 0 && (
+            <>
+              <p className="muted" style={{ marginTop: 0 }}>
+                In the notebook more than once. The newest copy stays; the older ones go.
+              </p>
+              <ul className="nb-orphans">
+                {tidyPlan.duplicates.map((d) => (
+                  <li key={d.name}>
+                    {d.name}
+                    {d.extra > 1 ? ` (${d.extra} older copies)` : ""}
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+          {tidyPlan.orphans.length > 0 && (
+            <>
+              <p className="muted" style={tidyPlan.duplicates.length ? undefined : { marginTop: 0 }}>
+                Sent from notes that no longer exist under that name (deleted or renamed).
+              </p>
+              <ul className="nb-orphans">
+                {tidyPlan.orphans.map((n) => (
+                  <li key={n}>{n}</li>
+                ))}
+              </ul>
+            </>
+          )}
+          <p className="muted">Your notes are not touched.</p>
+        </Modal>
+      )}
+      {clearing && (
+        <Modal
+          title={`Remove all sources from ${paneTitle ? `“${paneTitle}”` : "this Gemini notebook"}?`}
+          onClose={() => setClearing(false)}
+          actions={
+            <>
+              <button className="btn outline" type="button" onClick={() => setClearing(false)}>
+                Cancel
+              </button>
+              <button className="btn danger-fill" type="button" onClick={() => void runClear()}>
+                Remove all
+              </button>
+            </>
+          }
+        >
+          <p className="muted" style={{ marginTop: 0 }}>
+            Every source in it is deleted in Google, also ones added there or from Moodle. Your notes are not touched; Add note
+            and Add course send them again.
+          </p>
+        </Modal>
       )}
       {deck && (
         <Modal title="Cards" wide onClose={() => { setDeck(null); setReport(null); }}>

@@ -1061,6 +1061,7 @@ export default function App() {
       {route.view === "home" && (
         <HomeView
           reloadKey={homeReload}
+          studyOpen={nbOpen && !ask}
           onToast={toast}
           onOpenSearch={() => setSearchOpen(true)}
           onBlankNote={(paged) => {
@@ -1125,6 +1126,15 @@ export default function App() {
           onOpenLicense={() => {
             setSettingsTab("license");
             setSettingsOpen(true);
+          }}
+          moodleOnHome={settings?.moodle_enabled !== false}
+          onOpenMoodle={() => {
+            if (premiumOff()) {
+              toast(messages.premiumOff);
+              openLicense();
+              return;
+            }
+            setMoodleFloat({ path: "", name: "Moodle", preserve: false });
           }}
           onOpenCourseMoodle={(path, name) => {
             if (premiumOff()) {

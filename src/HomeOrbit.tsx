@@ -7,7 +7,7 @@ import type { HomeTile, RecentNote } from "./api";
 import { buildHome, COL_GAP, OUTER_PAD, type ClusterView, type LayoutGroup, nameHue, type Zone } from "./homeLayout";
 import { relativeDay } from "./relativeDate";
 import { coverGradient } from "./ui";
-import { IcBook, IcDoc } from "./icons";
+import { IcBook, IcDoc, IcLink } from "./icons";
 
 import type { DropTarget } from "./homeEdit";
 export type { DropTarget };
@@ -20,6 +20,8 @@ type Props = {
   recent: Record<string, RecentNote[]>;
   /** Trial over: look and open only. */
   locked: boolean;
+  /** Mark notebooks linked to a Gemini notebook (only while the Study pane is open). */
+  showGeminiLinks?: boolean;
   onOpen: (tile: HomeTile) => void;
   onOpenNote: (notebookPath: string | null, notePath: string) => void;
   onTileMenu: (tile: HomeTile, x: number, y: number) => void;
@@ -573,6 +575,11 @@ export function HomeOrbit(props: Props) {
         <div className="tile-cover" style={{ background: coverGradient(t.name) }}>
           {cover(t, 34)}
           {t.missing && <span className="tile-badge">missing</span>}
+          {props.showGeminiLinks && !t.missing && t.gemini_url && (
+            <span className="tile-gnb" title={t.gemini_title ? `Gemini notebook: ${t.gemini_title}` : "Linked to a Gemini notebook"} aria-label="Linked to a Gemini notebook">
+              <IcLink size={11} />
+            </span>
+          )}
         </div>
         <div className="tile-name">{name || "Untitled"}</div>
         {satellites(t)}

@@ -1,6 +1,7 @@
 mod atomic;
 mod commands;
 mod chat_model;
+mod clip_keep;
 mod export;
 mod render_export;
 mod md_import;
@@ -214,6 +215,7 @@ pub fn run() {
             attachments::clipboard_image,
             attachments::media_open,
             attachments::media_save_as,
+            attachments::media_save_to_downloads,
             commands::save_settings,
             commands::get_home,
             commands::save_home,
@@ -291,12 +293,15 @@ pub fn run() {
             gnb_podcast::gnb_podcast_ready,
             gnb_podcast::gnb_podcast_download,
             gnotebook::gnb_remember,
+            gnotebook::gnb_unlink,
+            gnotebook::gnb_tidy_scan,
+            gnotebook::gnb_clear_sources,
+            gnotebook::gnb_tidy,
             gnotebook::gnb_linked,
             gnotebook::gnb_open_linked,
             gnotebook::gnb_listen,
             gnotebook::gnb_audio_options,
             gnotebook::gnb_audio_set,
-            gnotebook::gnb_audio_choose,
             gnotebook::gnb_audio_menu,
             gnotebook::gnb_audio_pick,
             gnotebook::gnb_audio_generate,

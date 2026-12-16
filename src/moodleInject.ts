@@ -1000,6 +1000,36 @@ export const WEEK_SCRIPT = `(async () => {
     await post({ type: "login-required" });
     return;
   }
+  // Where the course page was left (a submenu, a file): it is remembered per page and held when the
+  // page comes back, instead of jumping to the current week. The script runs more than once per
+  // page, so the saved place is read once per page load and kept on window.
+  const posKey = "pl.moodle.pos:" + location.pathname + location.search;
+  if (!window.__plPosHook) {
+    window.__plPosHook = true;
+    window.addEventListener("pagehide", () => {
+      try { sessionStorage.setItem(posKey, JSON.stringify({ y: Math.round(window.scrollY) })); } catch (e) {}
+    });
+  }
+  if (window.__plKeep === undefined) {
+    window.__plKeep = null;
+    try {
+      const v = JSON.parse(sessionStorage.getItem(posKey) || "null");
+      if (v && typeof v.y === "number") window.__plKeep = v.y;
+    } catch (e) {}
+    if (window.__plKeep != null) {
+      // The page may still be laying out: hold the place for a few seconds, unless the user scrolls.
+      const y = window.__plKeep;
+      let stopped = false;
+      let tries = 0;
+      const stop = () => { stopped = true; };
+      for (const ev of ["wheel", "touchstart", "keydown", "mousedown"]) window.addEventListener(ev, stop, { once: true, passive: true });
+      const timer = setInterval(() => {
+        if (stopped || tries++ > 24) { clearInterval(timer); return; }
+        window.scrollTo(0, y);
+      }, 250);
+    }
+  }
+  const returning = window.__plKeep != null;
   const fold = (s) => String(s || "").normalize("NFD").replace(/\\p{M}/gu, "").replace(/ß/g, "ss").toLowerCase();
   const months = { januar:1, jan:1, january:1, februar:2, feb:2, february:2, marz:3, mrz:3, mar:3, march:3, april:4, apr:4, mai:5, may:5, juni:6, jun:6, june:6, juli:7, jul:7, july:7, august:8, aug:8, september:9, sep:9, sept:9, oktober:10, okt:10, october:10, oct:10, november:11, nov:11, dezember:12, dez:12, december:12, dec:12 };
   const yearOf = (y) => {
@@ -1255,10 +1285,12 @@ export const WEEK_SCRIPT = `(async () => {
     await openSection(picked);
     if (stale()) return;
     const title = titleOf(picked).slice(0, 240);
-    try { picked.scrollIntoView({ block: "start", behavior: "smooth" }); } catch (e) {}
-    picked.style.outline = "2px solid #6d4fc4";
-    picked.style.outlineOffset = "2px";
-    setTimeout(() => { picked.style.outline = ""; picked.style.outlineOffset = ""; }, 1600);
+    if (!returning) {
+      try { picked.scrollIntoView({ block: "start", behavior: "smooth" }); } catch (e) {}
+      picked.style.outline = "2px solid #6d4fc4";
+      picked.style.outlineOffset = "2px";
+      setTimeout(() => { picked.style.outline = ""; picked.style.outlineOffset = ""; }, 1600);
+    }
     if (!stale()) await post({ type: "week", title: title, confidence: confidence });
   };
   let lastCount = -1;

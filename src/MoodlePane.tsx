@@ -6,7 +6,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api, HomeTile } from "./api";
 import { messages } from "./copy/messages";
 import { IcBack, IcClose, IcDock, IcFloat, IcHistory, IcHome, IcReload } from "./icons";
-import type { Imported } from "./media";
+import { saveToDownloads, type Imported } from "./media";
 import { bestMatch, score, titleFits, unifiedCourseName } from "./moodleMatch";
 import { COURSE_SCRIPT, ENGLISH_SCRIPT, FILE_ACTIONS_SCRIPT, WEEK_SCRIPT, customLookScript, fileGrabScript, type LookColors } from "./moodleInject";
 import { acceptMoodleDragFile, beginMoodleDrag, endMoodleDrag, failMoodleDrag, insertMoodleFile, moodleWebviewHeld, moveMoodleDrag, releaseMoodleHold, shapeMoodleDrag } from "./moodleBridge";
@@ -199,6 +199,19 @@ export function MoodlePane({
   const [status, setStatus] = useState("Opening Moodle…");
   const [banner, setBanner] = useState<Imported | null>(null);
   const [recent, setRecent] = useState<Recent[]>(loadRecent);
+  const statusTimer = useRef(0);
+  /** Copies a download into the Downloads folder and says where it went, for a few seconds. */
+  const toDownloads = async (file: Imported) => {
+    window.clearTimeout(statusTimer.current);
+    try {
+      const path = await saveToDownloads(file.key, file.name);
+      const shown = path.split(/[\\/]/).pop() ?? file.name;
+      setStatus(`Saved to Downloads as ${shown}.`);
+    } catch (e) {
+      setStatus(e instanceof Error ? e.message : String(e));
+    }
+    statusTimer.current = window.setTimeout(() => setStatus((s) => (s.startsWith("Saved to Downloads") ? "" : s)), 4000);
+  };
   const [recentOpen, setRecentOpen] = useState(false);
   useCoverNative(recentOpen, ".moodle-recent");
   const [filePage, setFilePage] = useState(false);
@@ -384,10 +397,13 @@ export function MoodlePane({
     setStatus("Opening Moodle…");
     (async () => {
       let id: number | null = null;
-      try {
-        id = await invoke<number | null>("get_notebook_moodle", { path: notebookPath });
-      } catch {
-        id = null;
+      // "" is the Home window: no notebook, so no course is remembered for it.
+      if (notebookPath) {
+        try {
+          id = await invoke<number | null>("get_notebook_moodle", { path: notebookPath });
+        } catch {
+          id = null;
+        }
       }
       if (dead) return;
       savedId.current = id && id > 0 ? id : null;
@@ -770,6 +786,11 @@ export function MoodlePane({
   const linkCourse = (id: number) => {
     didAuto.current = true;
     wantAuto.current = false;
+    if (!notebookPath) {
+      // Home window: the course is only opened, nothing is linked.
+      setChosen(id);
+      return;
+    }
     savedId.current = id;
     setLinkedId(id);
     setChosen(id);
@@ -948,6 +969,9 @@ export function MoodlePane({
                     </button>
                     <button type="button" className="btn" title="Send it to your Gemini notebook" onClick={() => void addAsSource(r)}>
                       As source
+                    </button>
+                    <button type="button" className="btn" title="Save a copy in your Downloads folder" onClick={() => void toDownloads(r)}>
+                      Save
                     </button>
                   </div>
                 ))}
@@ -1187,6 +1211,15 @@ export function MoodlePane({
             }}
           >
             Add as source
+          </button>
+          <button
+            type="button"
+            className="btn"
+            title="Save a copy in your Downloads folder"
+            // The banner stays: saving a copy is often followed by Add to note.
+            onClick={() => void toDownloads(banner)}
+          >
+            Save to Downloads
           </button>
           <button type="button" className="btn" onClick={() => setBanner(null)}>
             Dismiss

@@ -41,6 +41,9 @@ pub struct NotebookData {
     /// Where the pane was inside that notebook, so reopening lands in the same place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_view: Option<GeminiView>,
+    /// The linked Gemini notebook's own title, for menus and confirmations. No account data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_title: Option<String>,
 }
 
 /// The tab (`sources` | `chat` | `studio`) and the open source's title. No account, no scroll offset.
@@ -160,6 +163,7 @@ pub fn ensure_notebook(path: &Path) -> Result<()> {
             moodle_course_id: None,
             gemini_notebook_url: None,
             gemini_view: None,
+            gemini_title: None,
         };
         save_notebook_data(path, &data)?;
     }
@@ -800,11 +804,15 @@ mod gemini_view_tests {
         let old = r#"{"format":"paperlike-notebook","version":1,"gemini_notebook_url":"https://notebook.google.com/notebook/abc"}"#;
         let data: NotebookData = serde_json::from_str(old).unwrap();
         assert_eq!(data.gemini_view, None);
+        assert_eq!(data.gemini_title, None);
         let mut data = data;
         data.gemini_view = Some(GeminiView { tab: Some("studio".into()), source: Some("Week 5.pdf".into()) });
+        data.gemini_title = Some("Mechanics WS26".into());
         let back: NotebookData = serde_json::from_str(&serde_json::to_string(&data).unwrap()).unwrap();
         assert_eq!(back.gemini_view, data.gemini_view);
-        assert!(!serde_json::to_string(&NotebookData { gemini_view: None, ..back }).unwrap().contains("gemini_view"));
+        assert_eq!(back.gemini_title, data.gemini_title);
+        let bare = serde_json::to_string(&NotebookData { gemini_view: None, gemini_title: None, ..back }).unwrap();
+        assert!(!bare.contains("gemini_view") && !bare.contains("gemini_title"));
     }
 
     #[test]

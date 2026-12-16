@@ -386,6 +386,18 @@ textarea.field-textarea:focus, .feedback-box:focus, .brief-prompt-text:focus {
   padding: 2px 8px;
   box-shadow: var(--shadow-sm);
 }
+/* A notebook linked to a Gemini notebook: a small, quiet mark in the cover's corner. */
+.tile-gnb {
+  position: absolute;
+  bottom: 8px; right: 8px;
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface, #fff) 85%, transparent);
+  color: var(--accent);
+  box-shadow: var(--shadow-sm);
+  pointer-events: auto;
+}
 /* ─── Orbit Home: clusters, pairs, planets, recent notes, Continue (ui-flows §1.2) ─── */
 
 .orbit { padding: 20px 30px 20px; margin: 0 auto; }
@@ -6932,7 +6944,10 @@ body.analyzing .analyze-mark { visibility: hidden !important; }
   font-weight: 600;
 }
 .nb-link.is-linked svg { color: var(--accent); }
+/* Linked, but the pane shows another Gemini notebook: outlined, not filled. */
+.nb-link.is-linked.is-elsewhere { background: transparent; font-weight: 500; color: var(--ink-2); }
 .nb-link:hover:not(:disabled) { border-color: var(--accent); }
+.nb-orphans { margin: 0; padding-left: 18px; max-height: 240px; overflow: auto; font-size: 13px; }
 .nb-link-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nb-sheet {
   flex: 1 1 100%;

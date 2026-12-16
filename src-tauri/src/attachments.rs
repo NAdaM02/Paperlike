@@ -301,9 +301,51 @@ pub async fn media_save_as(key: String, dest: String) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
+/// `name` in `dir`, or `name (2)`, `name (3)`, … when that is taken: nothing is overwritten.
+fn free_name(dir: &Path, name: &str) -> std::path::PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let p = Path::new(name);
+    let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string());
+    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (2..10_000).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|c| !c.exists()).unwrap_or(first)
+}
+
+/// Saves a stored file (a Moodle download) into the user's Downloads folder under its own name,
+/// and returns where it went.
+#[tauri::command]
+pub async fn media_save_to_downloads(app: tauri::AppHandle, key: String, name: String) -> Result<String, String> {
+    use tauri::Manager;
+    let dir = app.path().download_dir().map_err(|_| "Couldn't find your Downloads folder.".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir).map_err(|_| "Couldn't open your Downloads folder.".to_string())?;
+        let dest = free_name(&dir, &safe_name(&name));
+        crate::atomic::atomic_write_with(&dest, false, |w| media::copy_to_writer(&key, w))
+            .map_err(|_| format!("Couldn't save {name} to Downloads."))?;
+        Ok(dest.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_taken_name_gets_a_number() {
+        let dir = std::env::temp_dir().join(format!("pl-free-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(free_name(&dir, "Week 5.pdf"), dir.join("Week 5.pdf"));
+        std::fs::write(dir.join("Week 5.pdf"), b"x").unwrap();
+        std::fs::write(dir.join("Week 5 (2).pdf"), b"x").unwrap();
+        assert_eq!(free_name(&dir, "Week 5.pdf"), dir.join("Week 5 (3).pdf"));
+        std::fs::write(dir.join("README"), b"x").unwrap();
+        assert_eq!(free_name(&dir, "README"), dir.join("README (2)"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn names_windows_accepts() {

@@ -1,12 +1,13 @@
 //! The podcast half of the Gemini Notebook pane: wait for a finished Audio Overview, then catch
 //! its download (audio only) into the media store. The page knowledge is in `notebook_page.js`.
 
-use crate::gnotebook::{call, click, pane, pause, show_tab};
+use crate::gnotebook::{call, click, drive, pane, pause, show_tab};
 use serde_json::{json, Value};
 
 /// Titles of the audio overviews already listed, so a new one can be told apart.
 #[tauri::command]
 pub async fn gnb_audio_titles(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    let _pane = drive("looking at Studio")?;
     let view = pane(&app)?;
     show_tab(&view, "studio").await?;
     let items = call(&view, "audioItems()").await?;
@@ -34,6 +35,7 @@ fn ready_titles(items: &Value) -> Vec<String> {
 /// Finished Audio Overviews, so one can be added to a note without generating another.
 #[tauri::command]
 pub async fn gnb_audio_ready(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    let _pane = drive("looking at Studio")?;
     let view = pane(&app)?;
     show_tab(&view, "studio").await?;
     Ok(ready_titles(&call(&view, "audioItems()").await?))
@@ -49,6 +51,7 @@ fn new_ready(items: &Value, known: &[String]) -> Option<String> {
 
 #[tauri::command]
 pub async fn gnb_podcast_ready(app: tauri::AppHandle, known: Vec<String>) -> Result<Option<String>, String> {
+    let _pane = drive("looking at Studio")?;
     let view = pane(&app)?;
     show_tab(&view, "studio").await?;
     Ok(new_ready(&call(&view, "audioItems()").await?, &known))
@@ -57,6 +60,7 @@ pub async fn gnb_podcast_ready(app: tauri::AppHandle, known: Vec<String>) -> Res
 /// Downloads the overview called `title` through its menu. The file arrives as a `gnb-download` event.
 #[tauri::command]
 pub async fn gnb_podcast_download(app: tauri::AppHandle, title: String) -> Result<(), String> {
+    let _pane = drive("downloading an overview")?;
     let view = pane(&app)?;
     show_tab(&view, "studio").await?;
     let close = call(&view, "closeDialog()").await?;

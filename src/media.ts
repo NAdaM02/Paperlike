@@ -75,6 +75,11 @@ export function saveMediaAs(key: string, dest: string) {
   return invoke<void>("media_save_as", { key, dest });
 }
 
+/** Saves a stored file into the Downloads folder under its name (never overwriting); returns the path. */
+export function saveToDownloads(key: string, name: string) {
+  return invoke<string>("media_save_to_downloads", { key, name });
+}
+
 /** Natural size of a picture URL. */
 export function imageSizeOf(url: string): Promise<{ width: number; height: number }> {
   return new Promise((resolve, reject) => {

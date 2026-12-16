@@ -17,6 +17,26 @@
   };
   const buttons = (root = document) => all("button, [role=button]", root);
   const withIcon = (name, root) => buttons(root).find((b) => icon(b) === name);
+  /** Visible leaf elements (no child elements) outside the chat whose trimmed, lower-cased text is in
+   * `wanted`, first one per text. Text is compared before anything is measured: measuring every
+   * element of the page forces layout thousands of times, which made each look cost tens of ms. */
+  const leaves = (wanted) => {
+    const out = new Map();
+    if (!wanted.size) return out;
+    for (const e of document.body.querySelectorAll("*")) {
+      if (e.children.length) continue;
+      const t = (e.textContent || "").trim().toLowerCase();
+      if (!t || !wanted.has(t) || out.has(t) || e.closest("chat-message") || !vis(e)) continue;
+      out.set(t, e);
+    }
+    return out;
+  };
+  const leaf = (name) => leaves(new Set([name.trim().toLowerCase()])).get(name.trim().toLowerCase()) || null;
+  const sourceRows = () => all("[data-testid=source-item]");
+  const rowTitle = (r) => {
+    const t = r.querySelector("[data-testid=source-item-title]");
+    return ((t && (t.getAttribute("aria-label") || t.textContent)) || "").trim();
+  };
   const tabs = { sources: "notebook-mobile-tab-source", chat: "notebook-mobile-tab-chat", studio: "notebook-mobile-tab-studio" };
 
   const api = {
@@ -90,14 +110,43 @@
     },
     /** The "more" button of the source called `name` in the Sources list (found by its title text). */
     sourceRow(name) {
-      const want = name.trim().toLowerCase();
-      const leaf = all("*").find((e) => e.children.length === 0 && (e.textContent || "").trim().toLowerCase() === want && !e.closest("chat-message"));
-      let row = leaf;
+      let row = leaf(name);
       for (let i = 0; i < 8 && row; i++, row = row.parentElement) {
         const more = [...row.querySelectorAll("button")].find((b) => vis(b) && icon(b) === "more_vert");
         if (more) return { ok: true, ...centre(more) };
       }
       return { ok: false, why: "source not listed" };
+    },
+    /** The titles of the Sources list, in the order shown (the sort the page is set to). Null when the
+     * rows cannot be found (the page changed), so callers fall back to looking by name. Checked
+     * against the live page on 2026-12-15: rows are `[data-testid=source-item]`, the exact name is the
+     * `aria-label` of `[data-testid=source-item-title]`. */
+    sourceTitles() {
+      const rows = sourceRows();
+      if (!rows.length) return this.sourcesEmpty() === true ? [] : null;
+      return rows.map(rowTitle);
+    },
+    /** The "more" button of a row of the Sources list: the `nth` row called `name` (in list order;
+     * -1 is the last one), or with no name the `nth` row of the list. */
+    sourceMoreAt(name, nth) {
+      let rows = sourceRows();
+      if (name != null) {
+        const want = name.trim().toLowerCase();
+        rows = rows.filter((r) => rowTitle(r).toLowerCase() === want);
+      }
+      const r = nth < 0 ? rows[rows.length - 1] : rows[nth];
+      if (!r) return { ok: false, why: "source not listed" };
+      const more = r.querySelector("[data-testid=source-item-more-button]") || [...r.querySelectorAll("button")].find((b) => vis(b) && icon(b) === "more_vert");
+      return more ? { ok: true, ...centre(more) } : { ok: false, why: "no menu button on the source" };
+    },
+    /** The Sources list's sort button (icon `sort`). */
+    sortButton() {
+      const b = withIcon("sort");
+      return b ? { ok: true, ...centre(b) } : { ok: false, why: "no sort button" };
+    },
+    /** The open sort menu's choices in order (Recent, Title, Type), with the one in use ticked. */
+    sortChoices() {
+      return all("[role=menuitem]").map((m, k) => ({ k, checked: [...m.querySelectorAll("mat-icon")].some((i) => i.textContent.trim() === "check"), ...centre(m) }));
     },
     /** True when the notebook has no sources at all: "0 sources", or the Sources panel is up (its
      * Add sources button shows) with no source checkboxes in it. Null when that cannot be told. */
@@ -109,20 +158,13 @@
     },
     /** For each name: is a source of that name in the list? (One pass, for deletions made in Google's own page.) */
     sourcesListed(names) {
-      const texts = new Set();
-      for (const e of all("*")) {
-        if (e.children.length === 0 && !e.closest("chat-message")) {
-          const t = (e.textContent || "").trim().toLowerCase();
-          if (t) texts.add(t);
-        }
-      }
-      return names.map((n) => texts.has(n.trim().toLowerCase()));
+      const found = leaves(new Set(names.map((n) => n.trim().toLowerCase())));
+      return names.map((n) => found.has(n.trim().toLowerCase()));
     },
     /** The Sources list row called `name`: click it to open that source. */
     openSource(name) {
-      const want = name.trim().toLowerCase();
-      const leaf = all("*").find((e) => e.children.length === 0 && (e.textContent || "").trim().toLowerCase() === want && !e.closest("chat-message"));
-      return leaf ? { ok: true, ...centre(leaf) } : { ok: false, why: "source not listed" };
+      const e = leaf(name);
+      return e ? { ok: true, ...centre(e) } : { ok: false, why: "source not listed" };
     },
     /** "Delete" in the open source menu (icon delete). */
     menuDelete() {

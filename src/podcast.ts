@@ -4,6 +4,10 @@ import { track, update, finish, fail } from "./activity";
 import { openQuizNote } from "./quizHistory";
 import { makeFileObject } from "./fileChip";
 import type { Imported } from "./media";
+import { isPaneBusy } from "./gnbWatch";
+
+/** What the podcast row says while another step has the pane (it simply tries again later). */
+const BUSY_LINE = "Waiting for Gemini Notebook to finish another step.";
 
 const ID = "podcast";
 const KEY = "pl.gnb.podcasts";
@@ -144,7 +148,12 @@ async function download(title: string): Promise<Done> {
       }, 120_000);
     });
   });
-  await api.gnbPodcastDownload(title);
+  try {
+    await api.gnbPodcastDownload(title);
+  } catch (e) {
+    if (isPaneBusy(e)) return { key: "", name: title, mime: "", size: 0, error: BUSY_LINE };
+    throw e;
+  }
   return got;
 }
 
@@ -260,7 +269,7 @@ async function run(job: PodcastJob, openPane: boolean) {
       try {
         ready = await api.gnbPodcastReady(job.known);
       } catch (e) {
-        update(ID, { detail: e instanceof Error ? e.message : String(e) });
+        update(ID, { detail: isPaneBusy(e) ? BUSY_LINE : e instanceof Error ? e.message : String(e) });
         await new Promise((r) => setTimeout(r, POLL_MS));
         continue;
       }
